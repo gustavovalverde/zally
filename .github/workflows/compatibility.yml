@@ -97,6 +97,7 @@ jobs:
 
   testnet-reads:
     name: Public Testnet reads
+    if: vars.ZINDER_TESTNET_ENDPOINT != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -110,7 +111,7 @@ jobs:
         env:
           ZALLY_TEST_LIVE: "1"
           ZALLY_NETWORK: testnet
-          ZINDER_ENDPOINT: https://testnet.zinder.zfnd.org:443
+          ZINDER_ENDPOINT: ${{ vars.ZINDER_TESTNET_ENDPOINT }}
         run: |
           cargo nextest run --locked -p zally-chain --features zinder \
             --test live_zinder_source --profile=ci-live --run-ignored=only --no-tests=fail

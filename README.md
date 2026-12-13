@@ -47,7 +47,8 @@ Use the same [Git release tag](https://github.com/gustavovalverde/zally/releases
 for each Zally crate in your application's `Cargo.toml`. Enable `zinder` on
 `zally-wallet` for the native Zinder wallet transport. The [live Testnet
 probe](docs/runbooks/live-test-setup.md#public-testnet) syncs an unfunded wallet
-and reads a settled tree state. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
+and reads a settled tree state from a native `WalletQuery` endpoint that you
+supply. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
 shows how to open the chain source, use age sealing and SQLite, and create and
 sync a wallet.
 
@@ -74,7 +75,11 @@ script and external consumer build use Python 3.11 or later.
 For a dependency update, change the manifest and lockfile together. The
 [compatibility workflow](.github/workflows/compatibility.yml) checks the
 dependency policy, compares public Rust types against the base revision, and
-compiles Zinder's wallet consumer against your checkout. The
+compiles Zinder's wallet consumer against your checkout. When the repository
+Actions variable `ZINDER_TESTNET_ENDPOINT` names a public native `WalletQuery`
+Testnet endpoint, the workflow also runs the live Testnet reads in the
+[live-test setup](docs/runbooks/live-test-setup.md#public-testnet); without it,
+that optional job is skipped. The
 [dependency policy ADR](docs/adrs/0006-librustzcash-ironwood-version-floor.md)
 explains which Zcash crates move together.
 

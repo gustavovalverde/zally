@@ -20,8 +20,12 @@ Zally uses Zinder's native `WalletQuery` gRPC implementation through
 `zinder-client`, `zinder-core`, and the resolved `zinder-proto` to 0.29.0.
 Use Rust 1.100 or later and a server at native contract revision 8 or later.
 Hosts that connect with `ZinderChainSource::connect_remote` supply the endpoint
-and network. The Foundation native endpoints are `https://testnet.zinder.zfnd.org`
-on Testnet and `https://zinder.zfnd.org` on Mainnet. Hosts that pass their own
+and network. The endpoint must serve native `WalletQuery`. The Zcash Foundation
+does not host a native `WalletQuery` endpoint, and its [public Zinder
+hosts](https://github.com/ZcashFoundation/zinder/blob/v0.40.1/docs/reference/public-endpoints.md)
+serve only the lightwalletd protocol, which Zally does not use. Run your own
+Zinder deployment with the `wallet` preset, or use another operator's native
+endpoint. Hosts that pass their own
 client to `from_chain_index` on the chain source or submitter must build that
 handle with `zinder-client = "=0.29.0"`. The wallet database schema is unchanged.
 
@@ -122,18 +126,18 @@ The repo defines two nextest profiles:
 
 ## Public Testnet
 
-Run the probe against the Foundation Testnet endpoint:
+The probe needs a native `WalletQuery` Testnet endpoint. To run your own node
+and indexer, follow the [Zinder Testnet deployment
+guide](https://github.com/ZcashFoundation/zinder/blob/v0.29.0/docs/runbooks/deploying.md#quickstart-with-docker-compose).
+Wait for the native query reader to become ready. Its native address is
+`http://127.0.0.1:19102` in the Compose quickstart. To use another operator's
+endpoint, use its native `WalletQuery` address instead.
 
 ```sh
-export ZINDER_ENDPOINT=https://testnet.zinder.zfnd.org:443
+export ZINDER_ENDPOINT=http://127.0.0.1:19102
 export ZALLY_NETWORK=testnet
 cargo run --locked -p zally-wallet --features zinder --example live-zinder-probe
 ```
-
-To use your own node and indexer, follow the [Zinder Testnet deployment
-guide](https://github.com/ZcashFoundation/zinder/blob/v0.29.0/docs/runbooks/deploying.md#quickstart-with-docker-compose).
-Wait for the native query reader to become ready and set `ZINDER_ENDPOINT`
-to its native address, `http://127.0.0.1:19102` in the Compose quickstart.
 
 The example creates a temporary, unfunded wallet. Look for
 `live_zinder_sync_outcome` with a scanned height and `live_zinder_tree_state`
@@ -145,19 +149,26 @@ ZALLY_TEST_LIVE=1 cargo nextest run --locked -p zally-chain --features zinder \
   --test live_zinder_source --profile=ci-live --run-ignored=only --no-tests=fail
 ```
 
-The hosted compatibility workflow reports these two reads in its separate
-Testnet job. To fund an embedded wallet and follow one payment to settlement,
+The hosted compatibility workflow runs these two reads in its optional
+`Public Testnet reads` job. The job reads the endpoint from the repository
+Actions variable `ZINDER_TESTNET_ENDPOINT`, which must name a public native
+`WalletQuery` Testnet endpoint that accepts requests without credentials, such
+as `https://testnet-wallet.example.com:443`. Actions variables are not secrets,
+and the endpoint can appear in workflow logs, so never put credentials in it.
+When the variable is unset or empty, the job is skipped and every other check
+still runs. To fund an embedded wallet and follow one payment to settlement,
 use the [Zspend Testnet walkthrough in Zpay](https://github.com/gustavovalverde/zpay/blob/5cc13dd7eb9d9b6b36455272ac367fdda87de196/docs/runbooks/zspend-testnet-payment.md).
 
 ## Mainnet (gated behind explicit acknowledgement)
 
-Mainnet runs require an extra acknowledgement environment variable on top of `ZALLY_TEST_LIVE=1`:
+Mainnet runs require an extra acknowledgement environment variable on top of `ZALLY_TEST_LIVE=1`.
+Export `ZINDER_ENDPOINT` as the native `WalletQuery` address of a Mainnet Zinder
+deployment, then run:
 
 ```sh
 ZALLY_TEST_LIVE=1 \
   ZALLY_TEST_ALLOW_MAINNET=1 \
   ZALLY_NETWORK=mainnet \
-  ZINDER_ENDPOINT=https://zinder.zfnd.org \
   cargo nextest run --locked -p zally-chain --features zinder \
     --test live_zinder_source --profile=ci-live --run-ignored=only
 ```
