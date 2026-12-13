@@ -101,8 +101,8 @@ bip0039 = { version = "0.14", features = ["all-languages"] }
 hex = "0.4"
 
 # Cryptography and key sealing.
-# age 0.11 adds RUSTSEC-2026-0173 and 0.12 adds RUSTSEC-2026-0387.
-age = "0.10"
+# `legacy` keeps the X25519 recipient that existing sealed seeds and identity sidecars use.
+age = { version = "0.13", features = ["legacy"] }
 secrecy = "0.10"
 zeroize = "1.9"
 rand = "0.10"

@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use age::secrecy::ExposeSecret;
-use age::x25519::{Identity, Recipient};
+use age::x25519::Identity;
 use age::{Decryptor, Encryptor};
 use async_trait::async_trait;
 
@@ -91,8 +91,7 @@ fn seal_blocking(
     seed_bytes: &[u8],
 ) -> Result<(), SealingError> {
     let identity = load_or_create_identity(identity_path)?;
-    let recipient = identity.to_public();
-    write_encrypted_seed(seed_path, &recipient, seed_bytes)
+    write_encrypted_seed(seed_path, &identity, seed_bytes)
 }
 
 fn unseal_blocking(seed_path: &Path, identity_path: &Path) -> Result<SeedMaterial, SealingError> {
@@ -112,15 +111,12 @@ fn unseal_blocking(seed_path: &Path, identity_path: &Path) -> Result<SeedMateria
         Decryptor::new(ciphertext.as_slice()).map_err(|e| SealingError::DecryptionFailed {
             reason: e.to_string(),
         })?;
-    let recipients_decryptor = match decryptor {
-        Decryptor::Recipients(rd) => rd,
-        Decryptor::Passphrase(_) => {
-            return Err(SealingError::DecryptionFailed {
-                reason: "expected recipient-encrypted age file, found passphrase".into(),
-            });
-        }
-    };
-    let mut reader = recipients_decryptor
+    if decryptor.is_scrypt() {
+        return Err(SealingError::DecryptionFailed {
+            reason: "expected recipient-encrypted age file, found passphrase".into(),
+        });
+    }
+    let mut reader = decryptor
         .decrypt(std::iter::once(&identity as &dyn age::Identity))
         .map_err(|e| SealingError::DecryptionFailed {
             reason: e.to_string(),
@@ -143,6 +139,10 @@ fn load_or_create_identity(identity_path: &Path) -> Result<Identity, SealingErro
     if exists {
         load_identity(identity_path)
     } else {
+        #[allow(
+            deprecated,
+            reason = "sealed seeds and identity sidecars use the X25519 recipient format"
+        )]
         let identity = Identity::generate();
         let encoded = identity.to_string();
         write_atomic(identity_path, encoded.expose_secret().as_bytes())?;
@@ -165,14 +165,13 @@ fn load_identity(identity_path: &Path) -> Result<Identity, SealingError> {
 
 fn write_encrypted_seed(
     seed_path: &Path,
-    recipient: &Recipient,
+    identity: &Identity,
     seed_bytes: &[u8],
 ) -> Result<(), SealingError> {
-    let encryptor =
-        Encryptor::with_recipients(vec![Box::new(recipient.clone())]).ok_or_else(|| {
-            SealingError::EncryptionFailed {
-                reason: "age recipient set is empty".into(),
-            }
+    let recipient = identity.to_public();
+    let encryptor = Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+        .map_err(|e| SealingError::EncryptionFailed {
+            reason: e.to_string(),
         })?;
     let mut ciphertext = Vec::new();
     let mut writer =
@@ -245,6 +244,118 @@ mod tests {
         ));
         let outcome = sealing.unseal_seed().await;
         assert!(matches!(outcome, Err(SealingError::NoSealedSeed)));
+        Ok(())
+    }
+
+    fn io_failure(err: impl std::fmt::Display) -> SealingError {
+        SealingError::WriteFailed {
+            reason: err.to_string(),
+        }
+    }
+
+    async fn sealed_fixture(
+        dir: &tempfile::TempDir,
+    ) -> Result<(AgeFileSealing, PathBuf, PathBuf), SealingError> {
+        let seed_path = dir.path().join("wallet.age");
+        let sealing = AgeFileSealing::new(AgeFileSealingOptions::at_path(seed_path.clone()));
+        let seed = SeedMaterial::from_mnemonic(&Mnemonic::generate(), "");
+        sealing.seal_seed(&seed).await?;
+        let identity_path = sealing.identity_path();
+        Ok((sealing, seed_path, identity_path))
+    }
+
+    #[tokio::test]
+    async fn age_file_keeps_x25519_identity_and_recipient_format() -> Result<(), SealingError> {
+        let dir = tempfile::tempdir().map_err(io_failure)?;
+        let (_, seed_path, identity_path) = sealed_fixture(&dir).await?;
+
+        let identity_text = std::fs::read_to_string(&identity_path).map_err(io_failure)?;
+        assert!(identity_text.starts_with("AGE-SECRET-KEY-1"));
+        let ciphertext = std::fs::read(&seed_path).map_err(io_failure)?;
+        assert!(ciphertext.starts_with(b"age-encryption.org/v1\n"));
+        let x25519_stanza_count = ciphertext
+            .split(|byte| *byte == b'\n')
+            .filter(|line| line.starts_with(b"-> X25519 "))
+            .count();
+        assert_eq!(x25519_stanza_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn age_file_unseal_with_foreign_identity_fails() -> Result<(), SealingError> {
+        let dir = tempfile::tempdir().map_err(io_failure)?;
+        let (sealing, _, identity_path) = sealed_fixture(&dir).await?;
+
+        let other_dir = tempfile::tempdir().map_err(io_failure)?;
+        let (_, _, other_identity_path) = sealed_fixture(&other_dir).await?;
+        std::fs::copy(&other_identity_path, &identity_path).map_err(io_failure)?;
+
+        let outcome = sealing.unseal_seed().await;
+        assert!(matches!(
+            outcome,
+            Err(SealingError::DecryptionFailed { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn age_file_unseal_with_tampered_ciphertext_fails() -> Result<(), SealingError> {
+        let dir = tempfile::tempdir().map_err(io_failure)?;
+        let (sealing, seed_path, _) = sealed_fixture(&dir).await?;
+
+        let mut ciphertext = std::fs::read(&seed_path).map_err(io_failure)?;
+        if let Some(last_byte) = ciphertext.last_mut() {
+            *last_byte ^= 0x01;
+        }
+        std::fs::write(&seed_path, &ciphertext).map_err(io_failure)?;
+
+        let outcome = sealing.unseal_seed().await;
+        assert!(matches!(
+            outcome,
+            Err(SealingError::DecryptionFailed { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn age_file_unseal_without_identity_fails() -> Result<(), SealingError> {
+        let dir = tempfile::tempdir().map_err(io_failure)?;
+        let (sealing, _, identity_path) = sealed_fixture(&dir).await?;
+        std::fs::remove_file(&identity_path).map_err(io_failure)?;
+
+        let outcome = sealing.unseal_seed().await;
+        assert!(matches!(
+            outcome,
+            Err(SealingError::AgeIdentityFailed { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn age_file_unseal_with_passphrase_file_fails() -> Result<(), SealingError> {
+        let dir = tempfile::tempdir().map_err(io_failure)?;
+        let (sealing, seed_path, _) = sealed_fixture(&dir).await?;
+
+        let mut recipient =
+            age::scrypt::Recipient::new(age::secrecy::SecretString::from("synthetic".to_owned()));
+        recipient.set_work_factor(1);
+        let encryptor =
+            Encryptor::with_recipients(std::iter::once(&recipient as _)).map_err(|e| {
+                SealingError::EncryptionFailed {
+                    reason: e.to_string(),
+                }
+            })?;
+        let mut ciphertext = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut ciphertext).map_err(io_failure)?;
+        writer.write_all(&[0_u8; 64]).map_err(io_failure)?;
+        writer.finish().map_err(io_failure)?;
+        std::fs::write(&seed_path, &ciphertext).map_err(io_failure)?;
+
+        let outcome = sealing.unseal_seed().await;
+        assert!(matches!(
+            outcome,
+            Err(SealingError::DecryptionFailed { .. })
+        ));
         Ok(())
     }
 }
