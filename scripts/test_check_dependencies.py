@@ -21,7 +21,7 @@ spec.loader.exec_module(check_dependencies)
 BEFORE_EXPIRY = datetime(2026, 12, 13, tzinfo=timezone.utc)
 DENY_CONFIG = """[advisories]
 ignore = [
-    "RUSTSEC-2024-0370",
+    "RUSTSEC-2026-0374",
 ]
 
 [licenses]

@@ -15,6 +15,7 @@ import tomllib
 ADVISORY_ID = "RUSTSEC-2026-0459"
 WORKSPACE_VERSION = "0.3.0"
 EXPIRES_AT = datetime(2027, 1, 13, tzinfo=timezone.utc)
+EXPIRY_UTC = EXPIRES_AT.strftime("%Y-%m-%d %H:%M UTC")
 SQLITE_PACKAGE = {
     "name": "libsqlite3-sys",
     "version": "0.35.0",
@@ -24,7 +25,7 @@ SQLITE_PACKAGE = {
 IGNORE_OPENING = "ignore = [\n"
 IGNORE_ENTRY = (
     f'    {{ id = "{ADVISORY_ID}", reason = "Owner-approved for Zally '
-    f'{WORKSPACE_VERSION} until 2027-01-13 00:00 UTC; see ADR-0006" }},\n'
+    f'{WORKSPACE_VERSION} until {EXPIRY_UTC} under ADR-0006" }},\n'
 )
 
 
@@ -50,7 +51,7 @@ def main():
         return status
     print(
         f"Rechecking all dependency policy with {ADVISORY_ID} excepted for Zally "
-        f"{WORKSPACE_VERSION} until 2027-01-13 00:00 UTC.",
+        f"{WORKSPACE_VERSION} until {EXPIRY_UTC}.",
         flush=True,
     )
     with TemporaryDirectory() as directory:
@@ -77,7 +78,7 @@ def read_workspace_versions():
 def excepted_config(now, is_shallow, workspace_versions, lockfile, deny_config):
     """Return deny.toml text that ignores only the advisory, or raise ExceptionRefused."""
     if now >= EXPIRES_AT:
-        raise ExceptionRefused("it expired at 2027-01-13 00:00 UTC")
+        raise ExceptionRefused(f"it expired at {EXPIRY_UTC}")
     if is_shallow:
         raise ExceptionRefused("the checkout is shallow; use a full checkout")
     if workspace_versions != {WORKSPACE_VERSION}:

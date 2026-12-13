@@ -33,18 +33,18 @@ The `0.11.0-pre.0` prereleases encoded unified viewing keys and unified addresse
 
 9. **Account identity is pinned to ZIP 316 Revision 0.** An `AccountId` is the UUID v5 of the account's UFVK encoded at Revision 0 for the wallet's network, whatever revision the upstream default encoder selects. A UFVK with no Revision 0 encoding fails account resolution instead of deriving a second identity. Golden tests pin the UFVK encodings, `AccountId` values, and Unified Address encodings for a fixed seed on every network, and an earlier-release wallet database must open with its identity and exposed addresses unchanged.
 
-10. **RUSTSEC-2026-0459 has one time-bounded exception.** The wallet cohort bundles `libsqlite3-sys` 0.35.0, whose SQLite is affected by [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html). A wallet process can disclose memory when it opens a database and write-ahead log that an untrusted party could write. The exception does not fix this: the bundled SQLite remains affected. Operators keep each wallet database and its write-ahead log in a directory that only the wallet operator can write, and do not open copies from untrusted sources.
+10. **RUSTSEC-2026-0459 has one time-bounded exception.** The wallet cohort bundles `libsqlite3-sys` 0.35.0, whose SQLite is affected by [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html). A wallet process can disclose memory when it opens a database and write-ahead log that an untrusted party could write. Operators keep each wallet database and its write-ahead log in a directory that only the wallet operator can write, and do not open copies from untrusted sources.
 
-    `python3 scripts/check-dependencies.py` replaces `cargo deny check` as the dependency policy gate while the exception lasts. The script first runs the standard policy check unchanged. When that check fails, the script rechecks every policy with only this advisory ignored, and only if all of these hold:
+    `python3 scripts/check-dependencies.py` replaces `cargo deny check` as the dependency policy gate while the exception lasts. The script first runs the standard policy check unchanged. If that check fails, the script rechecks every policy with only this advisory ignored. All of these conditions must hold for the recheck.
 
     - The current time is before 2027-01-13 00:00 UTC.
     - Every workspace crate is at version 0.3.0.
-    - `Cargo.lock` holds exactly one `libsqlite3-sys`: version 0.35.0 from crates.io with checksum `133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f`.
-    - The checkout is a full clone, not a shallow one.
+    - `Cargo.lock` contains one copy of `libsqlite3-sys` 0.35.0 from crates.io with checksum `133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f`.
+    - The checkout has full Git history.
 
     Otherwise the standard result stands. The exception therefore ends at 2027-01-13 00:00 UTC or at the first workspace version change, whichever comes first. `deny.toml` does not list the advisory, so `cargo deny check` keeps reporting it. Any other policy failure fails both checks.
 
-    Zally removes the exception and the script when a published release of the wallet SQLite cohort resolves to a `libsqlite3-sys` release that the advisory does not list as affected. The [upstream coordination issue](https://github.com/zcash/librustzcash/issues/3276) tracks that release. Continuing past the expiry without that release requires a new owner-approved amendment.
+    Remove the exception and its script when the published wallet dependencies can use `libsqlite3-sys` 0.39.0 or later. The [upstream discussion](https://github.com/zcash/librustzcash/issues/3276) explains which dependencies must move together. Continuing past the expiry without that release requires a new owner-approved amendment.
 
 ## Consequences
 

@@ -54,6 +54,7 @@ jobs:
         with:
           tool: cargo-machete@0.10.1,cargo-deny@0.22.2
       - run: cargo machete
+      - run: python3 -B scripts/test_check_dependencies.py
       - run: python3 scripts/check-dependencies.py
 
   public-api:
