@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Accepted on 2026-07-04; amended on 2026-07-27, 2026-10-14, 2026-10-27, 2026-11-20, and 2026-11-28 |
+| Status | Accepted on 2026-07-04; amended on 2026-07-27, 2026-10-14, 2026-10-27, 2026-11-20, 2026-11-28, and 2026-12-13 |
 | Product | Zally |
 | Domain | librustzcash dependency versioning, source topology, NU7 network plumbing |
 | Related | [ADR-0001 Workspace crate boundaries](0001-workspace-crate-boundaries.md); [ADR-0001 Zinder-only ChainSource](0001-zinder-only-chain-source.md); [Public interfaces](../architecture/public-interfaces.md) |
@@ -33,6 +33,19 @@ The `0.11.0-pre.0` prereleases encoded unified viewing keys and unified addresse
 
 9. **Account identity is pinned to ZIP 316 Revision 0.** An `AccountId` is the UUID v5 of the account's UFVK encoded at Revision 0 for the wallet's network, whatever revision the upstream default encoder selects. A UFVK with no Revision 0 encoding fails account resolution instead of deriving a second identity. Golden tests pin the UFVK encodings, `AccountId` values, and Unified Address encodings for a fixed seed on every network, and an earlier-release wallet database must open with its identity and exposed addresses unchanged.
 
+10. **RUSTSEC-2026-0459 has one time-bounded exception.** The wallet cohort bundles `libsqlite3-sys` 0.35.0, whose SQLite is affected by [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html). A wallet process can disclose memory when it opens a database and write-ahead log that an untrusted party could write. The exception does not fix this: the bundled SQLite remains affected. Operators keep each wallet database and its write-ahead log in a directory that only the wallet operator can write, and do not open copies from untrusted sources.
+
+    `python3 scripts/check-dependencies.py` replaces `cargo deny check` as the dependency policy gate while the exception lasts. The script first runs the standard policy check unchanged. When that check fails, the script rechecks every policy with only this advisory ignored, and only if all of these hold:
+
+    - The current time is before 2027-01-13 00:00 UTC.
+    - Every workspace crate is at version 0.3.0.
+    - `Cargo.lock` holds exactly one `libsqlite3-sys`: version 0.35.0 from crates.io with checksum `133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f`.
+    - The checkout is a full clone, not a shallow one.
+
+    Otherwise the standard result stands. The exception therefore ends at 2027-01-13 00:00 UTC or at the first workspace version change, whichever comes first. `deny.toml` does not list the advisory, so `cargo deny check` keeps reporting it. Any other policy failure fails both checks.
+
+    Zally removes the exception and the script when a published release of the wallet SQLite cohort resolves to a `libsqlite3-sys` release that the advisory does not list as affected. The [upstream coordination issue](https://github.com/zcash/librustzcash/issues/3276) tracks that release. Continuing past the expiry without that release requires a new owner-approved amendment.
+
 ## Consequences
 
 - The wallet plane builds from registry-hosted stable releases and does not depend on a librustzcash checkout or custom Orchard and Merkle-tree forks.
@@ -40,6 +53,7 @@ The `0.11.0-pre.0` prereleases encoded unified viewing keys and unified addresse
 - Dependency refreshes move the concrete family together. `cargo update --dry-run -v`, the duplicate-package tree, the full all-targets check, and the repository validation gate are required evidence for each move.
 - The RustCrypto packages and the selected `zcash_script 0.6` line follow upstream dependency constraints. They are not independent Zally pins to update in isolation.
 - Opening a wallet database written by an earlier release applies the wallet migrations added since that release. The upgrade from `zcash_client_sqlite 0.22.0-rc.4` adds 18 migrations, and one of them, `fix_bad_ironwood_change_flagging`, can change the `is_change` flag that Zally reports on Ironwood receives.
+- While the RUSTSEC-2026-0459 exception lasts, `cargo deny check` fails on that advisory and the dependency gate is `python3 scripts/check-dependencies.py`. After the exception ends, the gate fails until the wallet SQLite cohort moves to an unaffected release or a new amendment applies. `python3 scripts/test_check_dependencies.py` runs the script's offline tests.
 - The live wallet round trip remains the integration proof for funding, shielding, owner-scoped PCZT abandonment, standard send, and PCZT-signed send.
 
 ## Alternatives considered
@@ -65,3 +79,4 @@ The `0.11.0-pre.0` prereleases encoded unified viewing keys and unified addresse
 - 2026-11-20: Pinned Zinder client/core 0.21.0, retained native contract revision 8, and raised Rust to 1.100. Advanced only the required `zcash_primitives` 0.31.1 and `zcash_transparent` 0.11.1 patches; retained the wallet SDK and database cohort.
 - 2026-11-23: Advanced the Zinder client crates to 0.23.0 and retained the revision-8 native server floor.
 - 2026-11-28: Advanced the Zinder client crates to 0.29.0 and kept the revision-8 server floor. Advanced the published shardtree and incrementalmerkletree patch releases.
+- 2026-12-13: Added the RUSTSEC-2026-0459 exception for Zally 0.3.0 and the locked `libsqlite3-sys` 0.35.0, expiring at 2027-01-13 00:00 UTC or the first workspace version change. It replaces the release-preparation exception that ended when the v0.3.0 tag was created.

@@ -28,7 +28,7 @@ cargo machete
 
 The PR validation gate matches this command.
 
-For v0.3.0 release work, see the [scoped dependency policy check](CHANGELOG.md#sqlite-security).
+Until the RUSTSEC-2026-0459 exception in [ADR-0006](docs/adrs/0006-librustzcash-ironwood-version-floor.md) decision 10 ends, run `python3 scripts/check-dependencies.py` in place of `cargo deny check`.
 
 ## Live node tests
 

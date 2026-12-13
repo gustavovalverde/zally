@@ -33,8 +33,14 @@ Live-node tests (T3) run on demand:
 ZALLY_TEST_LIVE=1 ZALLY_NETWORK=regtest cargo nextest run --profile=ci-live --run-ignored=all
 ```
 
-The [v0.3.0 release notes](CHANGELOG.md#sqlite-security) describe the scoped SQLite
-exception and the policy command for that release.
+`cargo deny check` reports RUSTSEC-2026-0459 for the bundled SQLite. Until the
+[ADR-0006 exception](docs/adrs/0006-librustzcash-ironwood-version-floor.md)
+ends, run `python3 scripts/check-dependencies.py` from a full checkout in its
+place. The exception ends at 2027-01-13 00:00 UTC or when any workspace crate
+leaves version 0.3.0, whichever comes first. Any other policy failure still
+fails the command. The bundled SQLite remains affected. Keep each wallet
+database and its write-ahead log in a directory that only the wallet operator
+can write.
 
 ## Integrate Zally
 
