@@ -75,13 +75,13 @@ script and external consumer build use Python 3.11 or later.
 For a dependency update, change the manifest and lockfile together. The
 [compatibility workflow](.github/workflows/compatibility.yml) checks the
 dependency policy, compares public Rust types against the base revision, and
-compiles Zinder's wallet consumer against your checkout. When the repository
-Actions variable `ZINDER_TESTNET_ENDPOINT` names a public native `WalletQuery`
-Testnet endpoint, the workflow also runs the live Testnet reads in the
-[live-test setup](docs/runbooks/live-test-setup.md#public-testnet); without it,
-that optional job is skipped. The
+compiles Zinder's wallet consumer against your checkout. The
 [dependency policy ADR](docs/adrs/0006-librustzcash-ironwood-version-floor.md)
 explains which Zcash crates move together.
+
+The optional [live Testnet reads](docs/runbooks/live-test-setup.md#public-testnet)
+run only when the repository Actions variable `ZINDER_TESTNET_ENDPOINT` is set.
+Use a public native `WalletQuery` address without credentials.
 
 See [AGENTS.md](AGENTS.md) for pull request conventions and the
 [changelog](CHANGELOG.md) for changes and upgrade instructions by tag.

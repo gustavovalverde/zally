@@ -24,9 +24,8 @@ and network. The endpoint must serve native `WalletQuery`. The Zcash Foundation
 does not host a native `WalletQuery` endpoint, and its [public Zinder
 hosts](https://github.com/ZcashFoundation/zinder/blob/v0.40.1/docs/reference/public-endpoints.md)
 serve only the lightwalletd protocol, which Zally does not use. Run your own
-Zinder deployment with the `wallet` preset, or use another operator's native
-endpoint. Hosts that pass their own
-client to `from_chain_index` on the chain source or submitter must build that
+Zinder deployment with the `wallet` preset or use another operator's native
+endpoint. Hosts that pass their own client to `from_chain_index` on the chain source or submitter must build that
 handle with `zinder-client = "=0.29.0"`. The wallet database schema is unchanged.
 
 Run the funded conformance test only against a disposable Regtest node. It spends
@@ -156,14 +155,16 @@ Actions variable `ZINDER_TESTNET_ENDPOINT`, which must name a public native
 as `https://testnet-wallet.example.com:443`. Actions variables are not secrets,
 and the endpoint can appear in workflow logs, so never put credentials in it.
 When the variable is unset or empty, the job is skipped and every other check
-still runs. To fund an embedded wallet and follow one payment to settlement,
+still runs.
+
+To fund an embedded wallet and follow one payment to settlement,
 use the [Zspend Testnet walkthrough in Zpay](https://github.com/gustavovalverde/zpay/blob/5cc13dd7eb9d9b6b36455272ac367fdda87de196/docs/runbooks/zspend-testnet-payment.md).
 
 ## Mainnet (gated behind explicit acknowledgement)
 
 Mainnet runs require an extra acknowledgement environment variable on top of `ZALLY_TEST_LIVE=1`.
-Export `ZINDER_ENDPOINT` as the native `WalletQuery` address of a Mainnet Zinder
-deployment, then run:
+Before running the command, export `ZINDER_ENDPOINT` with the native
+`WalletQuery` address of a Mainnet Zinder deployment.
 
 ```sh
 ZALLY_TEST_LIVE=1 \
