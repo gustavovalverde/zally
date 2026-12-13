@@ -22,7 +22,7 @@ The default validation gate (every PR; matches [README §Validation gate](README
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: strict lint gate.
 - `cargo nextest run --profile=ci`: T0 unit and T1 integration tests.
 - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps`: validate rustdoc.
-- `cargo deny check`: dependency policy.
+- `python3 scripts/check-dependencies.py`: dependency policy, including the time-limited SQLite exception in [ADR-0006](docs/adrs/0006-librustzcash-ironwood-version-floor.md).
 - `cargo machete`: unused dependencies.
 
 Live (T3) tests run on demand:
