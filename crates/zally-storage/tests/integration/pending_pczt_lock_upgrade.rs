@@ -1,4 +1,4 @@
-//! An upgrade keeps PCZT input reservations across a rebuild.
+//! An upgrade preserves the account and input reservations of pending PCZTs across a rebuild.
 //!
 //! A pending PCZT keeps the remaining lifetime of its lock, and an earlier ledger row with no
 //! matching lock stays unreserved. Earlier releases deleted an extracted PCZT's rows and left
@@ -11,7 +11,7 @@
 //! unmines the spend.
 //!
 //! Most fixtures use transparent outputs to exercise the same upstream lock store as shielded
-//! notes.
+//! notes. An owner with no matching lock has no account binding.
 
 use std::path::Path;
 
@@ -44,6 +44,8 @@ const OWNER: [u8; 32] = [0x51; 32];
 const SPEND_MINED_HEIGHT: u32 = 15;
 /// The Zally PCZT field that names the owner of the PCZT's input locks.
 const PCZT_LOCK_OWNER_KEY: &str = "org.zfnd.zally/pczt-lock-owner/v1";
+const UNLOCKED_TX_ID: [u8; 32] = [0x63; 32];
+const UNLOCKED_OWNER: [u8; 32] = [0x53; 32];
 
 /// The pending PCZT input table as releases before its lock expiry column created it.
 const EARLIER_PENDING_PCZT_INPUTS_SQL: &str = "CREATE TABLE ext_zally_pending_pczt_inputs (\
@@ -56,6 +58,10 @@ const EARLIER_PENDING_PCZT_INPUTS_SQL: &str = "CREATE TABLE ext_zally_pending_pc
 
 /// A pending PCZT input's transaction ID and the lock expiry height the ledger recorded for it.
 type RecordedLockExpiry = ([u8; 32], Option<u32>);
+
+/// A pending PCZT input's transaction ID and the key identity and upstream account the ledger
+/// recorded for its owner.
+type RecordedAccount = ([u8; 32], Option<Vec<u8>>, Option<Vec<u8>>);
 
 type UpstreamWallet = WalletDb<
     rusqlite::Connection,
@@ -107,25 +113,25 @@ async fn check_recovered_lock(write: TransparentWrite) -> Result<(), TestError> 
         LockOwner::new(OWNER),
         LOCK_EXPIRY_HEIGHT.into(),
     )?;
-    let ledger = rusqlite::Connection::open(&db_path)?;
-    for tx_id in [HELD_TX_ID, RELEASED_TX_ID] {
-        ledger.execute(
-            "INSERT INTO ext_zally_pending_pczt_inputs \
-                 (lock_owner, pool_code, tx_id_bytes, output_index) \
-             VALUES (?1, 0, ?2, 0)",
-            [OWNER.as_slice(), tx_id.as_slice()],
-        )?;
-    }
-    drop(ledger);
+    record_earlier_ledger_rows(&db_path)?;
 
     let storage = open(&db_path, network).await?;
     assert_eq!(
         recorded_lock_expiry_heights(&db_path)?,
         vec![
             (HELD_TX_ID, Some(LOCK_EXPIRY_HEIGHT)),
-            (RELEASED_TX_ID, None)
+            (RELEASED_TX_ID, None),
+            (UNLOCKED_TX_ID, None),
         ],
         "opening records the expiry of the lock the wallet still holds, and no other"
+    );
+    let creating_account = upstream_account(&db_path, network)?;
+    let expected_accounts = owner_accounts(account_id, creating_account);
+    assert_eq!(
+        recorded_accounts(&db_path)?,
+        expected_accounts,
+        "opening records the account for every input of an owner whose lock the wallet still \
+         holds, and for no other owner"
     );
 
     storage.recreate_with_account(&seed, birthday).await?;
@@ -143,13 +149,28 @@ async fn check_recovered_lock(write: TransparentWrite) -> Result<(), TestError> 
     assert!(upstream_wallet(&db_path, network)?.unlock_output(&held, LockOwner::new(OWNER))?);
     drop(storage);
 
-    let _reopened = open(&db_path, network).await?;
+    assert_ne!(upstream_account(&db_path, network)?, creating_account);
     assert_eq!(
-        locked_outputs(&db_path, network)?,
+        recorded_accounts(&db_path)?,
+        expected_accounts,
+        "the rebuild keeps the account the reservation was created for"
+    );
+
+    check_reopened_lock_owner(&db_path, network, held).await
+}
+
+async fn check_reopened_lock_owner(
+    db_path: &Path,
+    network: Network,
+    held: OutputRef,
+) -> Result<(), TestError> {
+    let _reopened = open(db_path, network).await?;
+    assert_eq!(
+        locked_outputs(db_path, network)?,
         vec![held],
         "reopening relocks only the input whose lock expiry the ledger recorded"
     );
-    let mut upstream = upstream_wallet(&db_path, network)?;
+    let mut upstream = upstream_wallet(db_path, network)?;
     assert!(
         matches!(
             upstream.lock_outputs(&[held], LockOwner::new([0x52; 32]), 200.into()),
@@ -693,6 +714,25 @@ async fn owned_utxos(
         .collect())
 }
 
+/// Pending PCZT inputs as the earlier ledger recorded them: two for the owner whose lock the
+/// wallet holds on one of them, and one for an owner that holds no lock.
+fn record_earlier_ledger_rows(db_path: &Path) -> Result<(), TestError> {
+    let ledger = rusqlite::Connection::open(db_path)?;
+    for (owner, tx_id) in [
+        (OWNER, HELD_TX_ID),
+        (OWNER, RELEASED_TX_ID),
+        (UNLOCKED_OWNER, UNLOCKED_TX_ID),
+    ] {
+        ledger.execute(
+            "INSERT INTO ext_zally_pending_pczt_inputs \
+                 (lock_owner, pool_code, tx_id_bytes, output_index) \
+             VALUES (?1, 0, ?2, 0)",
+            [owner.as_slice(), tx_id.as_slice()],
+        )?;
+    }
+    Ok(())
+}
+
 fn transparent_output(tx_id: [u8; 32]) -> OutputRef {
     OutputRef::new(
         zcash_protocol::TxId::from_bytes(tx_id),
@@ -883,6 +923,37 @@ fn record_mined_spend(
         )?;
     }
     Ok(())
+}
+
+/// The `zcash_client_sqlite` UUID of the wallet's only account.
+fn upstream_account(db_path: &Path, network: Network) -> Result<uuid::Uuid, TestError> {
+    upstream_wallet(db_path, network)?
+        .get_account_ids()?
+        .first()
+        .map(zcash_client_sqlite::AccountUuid::expose_uuid)
+        .ok_or(TestError::Fixture("the wallet has no account"))
+}
+
+/// The account each test input records once opening finds its owner's lock: the key identity
+/// and the upstream account that created the reservation.
+fn owner_accounts(account_id: AccountId, creating_account: uuid::Uuid) -> Vec<RecordedAccount> {
+    let account_id = Some(account_id.as_uuid().as_bytes().to_vec());
+    let creating_account = Some(creating_account.as_bytes().to_vec());
+    vec![
+        (HELD_TX_ID, account_id.clone(), creating_account.clone()),
+        (RELEASED_TX_ID, account_id, creating_account),
+        (UNLOCKED_TX_ID, None, None),
+    ]
+}
+
+fn recorded_accounts(db_path: &Path) -> Result<Vec<RecordedAccount>, TestError> {
+    let ledger = rusqlite::Connection::open(db_path)?;
+    let mut statement = ledger.prepare(
+        "SELECT tx_id_bytes, account_id, account_uuid FROM ext_zally_pending_pczt_inputs \
+         ORDER BY tx_id_bytes",
+    )?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn recorded_lock_expiry_heights(db_path: &Path) -> Result<Vec<RecordedLockExpiry>, TestError> {

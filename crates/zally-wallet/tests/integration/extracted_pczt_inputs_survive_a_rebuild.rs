@@ -180,6 +180,18 @@ async fn a_rebuilt_wallet_keeps_the_note_of_a_pczt_extracted_after_its_abandonme
         is_note_held(&base.wallet, &payment).await?,
         "the rescan finds the note reserved while the extracted transaction can be mined"
     );
+    assert_eq!(
+        base.wallet.extract_pczt(&signed).await?,
+        tx_id,
+        "the reservation recovered from the spend identifies the signing account"
+    );
+    base.wallet.reset_to_birthday(base.chain.as_ref()).await?;
+    rescan_finds_the_note(&base, shielding_tx_id).await?;
+    assert_eq!(
+        base.wallet.extract_pczt(&signed).await?,
+        tx_id,
+        "retrying extraction keeps the original signing account across a second rebuild"
+    );
     let submitter = Arc::new(transaction_id_submitter(base.network));
     drive_to_tip(&base, &submitter, SAPLING_SPEND_TIP_HEIGHT).await?;
     assert_eq!(

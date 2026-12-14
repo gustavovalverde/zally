@@ -37,6 +37,7 @@ mod observe_emits_scan_progress;
 mod observe_pending_receives;
 mod open_or_create_account_round_trip;
 mod open_without_seal_returns_no_sealed_seed;
+mod pczt_signed_before_a_rebuild_submits_after_it;
 mod pczt_signer_export_round_trip;
 mod pczt_signer_keeps_signed_and_foreign_orchard_actions;
 mod pczt_signer_keeps_signed_and_foreign_sapling_spends;

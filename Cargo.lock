@@ -4400,6 +4400,7 @@ dependencies = [
  "nonempty",
  "orchard",
  "pczt",
+ "postcard",
  "prost",
  "rand 0.10.4",
  "rusqlite",

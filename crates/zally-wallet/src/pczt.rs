@@ -190,6 +190,10 @@ impl Wallet {
     /// through the transaction's expiry across a birthday rebuild. The caller still owns
     /// submission.
     ///
+    /// After rebuilding the same account, a reserved PCZT signed before the rebuild can
+    /// still be extracted. SQLite checks the signing account and transaction ID before
+    /// updating account references on a private copy. The retained PCZT stays unchanged.
+    ///
     /// A PCZT that can never be mined fails with [`WalletError::TransactionUnmineable`]
     /// before its transaction is stored, and the inputs held for it are released.
     /// The verdict is safe only while this wallet is the PCZT's sole broadcaster.

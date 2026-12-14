@@ -47,6 +47,8 @@ If another system broadcasts the payment, use `wallet.extract_pczt(&proven).awai
 
 ## Recover a transfer
 
+After rebuilding the same wallet from its birthday, let it rescan the inputs. Use the original proposal and the signer’s response to finish a still-mineable transfer. The wallet verifies the original account and preserves the signed bytes, including when you retry an earlier extraction. Check whether the payment has already been mined before submitting it. If it cannot associate the proposal with the rebuilt account, check the [upgrade instructions](upgrade-wallet-database.md#outstanding-signing-requests) and reconcile the earlier payment before creating another one.
+
 | Condition | Action |
 | --- | --- |
 | The signer declines or the transfer is cancelled before extraction | Once you know the payment cannot be broadcast elsewhere, call `wallet.abandon_pczt(&original).await?` to release its inputs. |
