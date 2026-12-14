@@ -95,6 +95,7 @@ A name must survive a change of its implementation.
 | `Memo` | `zally-core` | ZIP-302 memo wrapper. Refuses construction over 512 bytes. |
 | `TransparentGapLimit` | `zally-core` | BIP-44 gap-limit policy (`external`, `internal`, `ephemeral`). Zally raises the external/ephemeral defaults above the upstream `GapLimits::default()` to avoid Sapling-diversifier-driven first-reservation failures on a randomly-seeded fresh wallet. |
 | `Wallet` | `zally-wallet` | The operator-facing handle. Async API. |
+| `ShieldedReceiveMemo` | `zally-wallet` | The memo the wallet holds for a shielded receive: `NotRetrieved`, `Empty`, `Text`, or `Opaque` (SYNC-15). `Debug` names the variant only. |
 | `AccountBalance` | `zally-wallet` | Per-pool balance snapshot anchored to the persisted visible tip; network-tagged with mature/immature transparent split. |
 | `ExposedAddress` | `zally-wallet` | Previously-derived Unified Address in derivation order, with diversifier index and transparent-receiver flag. |
 | `PendingTransparentInputs` | `zally-wallet` | Snapshot of transparent outpoints locked by wallet-owned broadcasts not yet observed mined. |
@@ -118,10 +119,12 @@ A name must survive a change of its implementation.
 | `SyncObservation` | `zally-wallet` | The wallet's most recent verification of its committed chain state. Freshness comes from a checked scan or an initial recheck of the persisted tip, reported in `SyncSnapshot::last_observation`. |
 | `WalletStorage` | `zally-storage` | Trait abstraction over librustzcash's `WalletRead` + `WalletWrite`. |
 | `TransactionHistoryListing` | `zally-storage` | Rows, anchor, and watermarks returned by `WalletStorage::list_transaction_history`, with `TransactionHistoryEntry`, `TransactionHistoryAnchor`, `TransactionHistoryPosition`, and `TransactionHistoryContinuation`. |
+| `ReceivedShieldedNoteId` | `zally-storage` | Identifies a received note by network, account, pool, transaction, output index, and mined height. |
 | `PendingBroadcastTransaction` | `zally-storage` | A wallet-owned broadcast whose fate the chain has not settled: transaction ID, stored bytes, and mined height. Returned by `WalletStorage::list_pending_broadcast_transactions`. |
 | `ProposalRejectionKind` | `zally-storage`, re-exported by `zally-wallet` | Why a proposal or its transaction could not be built, with its posture. Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`; see the [error vocabulary](../reference/error-vocabulary.md#proposalrejectionkind). |
 | `ShieldedBlockLimit` | `zally-storage`, re-exported by `zally-wallet` | The ZIP 218 per-block limit a proposal exceeded: Orchard actions, Ironwood actions, Sapling spends and outputs, or all shielded pools together. Carried by `ProposalRejectionKind::ShieldedLimitExceeded`. |
-| `ChainSource` | `zally-chain` | Trait for compact-block reads, tree state, transparent UTXO lookups. |
+| `ChainSource` | `zally-chain` | Trait for compact-block reads, tree state, transparent UTXO lookups, and the mined full transactions a caller asks for (CHAIN-9). |
+| `MinedTransaction` | `zally-chain` | Network, transaction ID, `BlockId`, and the serialized transaction. Construction checks the ID and rejects trailing bytes. `Debug` omits the bytes. |
 | `ChainEventCursor` | `zally-chain` | Opaque cursor for resuming chain-event streams without exposing backend internals. |
 | `ChainEventStreamStart` | `zally-chain` | Explicit chain-event subscription start position (`AfterCursor` \| `EarliestRetained` \| `LiveTail`). |
 | `ChainEventEnvelope` | `zally-chain` | Cursor-bound chain event consumed by sync drivers. |
@@ -273,6 +276,13 @@ Binding the idempotency key before submission made these breaking changes:
 
 Storage backends implement `WalletStorage::get_account_ufvk` to support both viewing-key exports. Backends without this operation return `StorageError::OperationUnsupported` (`requires_operator`) by default.
 
+Existing chain and storage implementations can adopt memo retrieval independently.
+
+- `ChainSource::mined_transaction` fails with `ChainSourceError::OperationUnsupported` unless the source implements it.
+- `WalletStorage::find_shielded_receive_memo` and `WalletStorage::record_shielded_receive_transaction` fail with `StorageError::OperationUnsupported` unless the backend implements them.
+
+`Wallet::read_text_memo` reads sent and received outputs. When several shielded pools have an output at the same index, it returns `None`. Use the pool-specific receive methods in SYNC-15 to distinguish those notes.
+
 ## Capability surface
 
 The contract surface Zally publishes, grouped by domain. Each item is a guarantee the public API enforces.
@@ -305,6 +315,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **CHAIN-5**: A chain-event subscription states its start position explicitly through `ChainEventStreamStart` (`AfterCursor` | `EarliestRetained` | `LiveTail`); there is no implicit empty-cursor default.
 - **CHAIN-6**: `parse_transaction_expiry_height` parses a serialized transaction through the same librustzcash family as the chain plane and returns its `BlockHeight` without pulling a storage backend into the caller.
 - **CHAIN-7**: `parse_transaction_header` returns a transaction's `TransactionHeader`, and `TransactionHeader::from_pczt_global` builds one from a PCZT's global fields. `TransactionHeader::check_mineable(network, tip_height)` judges the block after the tip with `BranchId::for_height` and `TxVersion::valid_in_branch`: it rejects a transaction that expired, that commits to a consensus branch the chain has left, or whose version the branch no longer accepts. A transaction committed to a branch that activates later is not rejected.
+- **CHAIN-9**: `ChainSource::mined_transaction(epoch, tx_id)` returns a `MinedTransaction` with the exact bytes of a transaction mined in a canonical block the epoch makes visible, and that block's height and hash. It returns `None` for a transaction in no such block, including one only in the mempool; a source that cannot prove that absence fails with `ChainSourceError::TransactionAbsenceUnprovable` instead. A source that keeps no bytes for a mined transaction fails with `ChainSourceError::TransactionBytesUnavailable`; `ZinderChainSource` keeps them only when the Zinder ingest `raw_blob_policy` retains transactions. Bytes that do not parse, that carry trailing bytes, or that encode another transaction fail with `ChainSourceError::MalformedTransaction`. Asking reveals interest in the transaction to the source's operator, so only an explicit caller request asks (SYNC-15). The source does not retry.
 
 ### Sync and scanning (SYNC)
 
@@ -322,6 +333,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **SYNC-12**: A transaction a rewind removed from the chain is a pending broadcast again and is settled only by the SYNC-10 verdict, including after a rebuild. `SyncDriver::with_submitter` resubmits a reverted withdrawal once while the next block can include it.
 - **SYNC-13**: A chain source whose visible tip has not moved for `SyncDriverOptions::visible_tip_stall_limit_ms` halts the driver (`SyncDriverPhase::SourceHalted`), and new spends fail with `WalletError::ChainSourceHalted` until the tip moves. `WalletEvent::SourceHalted` and `WalletEvent::SourceRecovered` report entering and leaving the halt.
 - **SYNC-14**: With `WalletOptions::minimum_source_reorg_window_blocks` set (1,000 by default, the deepest reorg Zebra produces), `Wallet::sync` and `Wallet::scan_queued_range` read `ChainSource::reorg_window_blocks` right before a SYNC-10 verdict would record a broadcast unmineable, and record nothing unless the read meets the minimum, so no key is freed and no hold reopened; a failed or timed-out read holds the verdict too. After a read showed the window too shallow, each call reads it again, so the spend refusal lifts without a driver once the source meets the minimum. `SyncDriver` also reads the window when it starts, each time it reopens the chain-event stream, and on every polling wakeup until a read succeeds. New spends fail with `WalletError::SourceReorgWindowUnverified` while a driver has not read the window, and with `WalletError::SourceReorgWindowTooShallow` while the last read showed a smaller one. `WalletEvent::SourceReorgWindowTooShallow` and `WalletEvent::SourceReorgWindowSufficient` mark a shortfall's start and end. Scanning continues, and closing the driver lifts its spend refusal. See [ADR-0005](../adrs/0005-wallet-sync-resume-anchor-cadence.md) decision 12.
+- **SYNC-15**: Compact blocks omit memos. `Wallet::get_shielded_receive_memo(account_id, receive)` reads a listed receipt locally and reports `ShieldedReceiveMemo::NotRetrieved` until the wallet has the full transaction. Only an explicit `Wallet::sync_shielded_receive_memo(account_id, receive, chain)` requests missing bytes through CHAIN-9. This reveals the transaction ID to the source. The wallet verifies the account, pool, output index, and mined height before making a request. It checks the block hash, transaction ID, and decrypted output before storing the transaction as received. A reorg during lookup can return the restartable `WalletError::ShieldedReceiveBlockDiverged`. Each chain read is bounded by `WalletOptions::source_lookup_timeout_ms` and runs once. A failed lookup leaves the receipt unchanged. `Wallet::read_text_memo` continues to read both sent and received outputs and returns `None` if an index is ambiguous across pools. See [ADR-0011](../adrs/0011-shielded-receive-memo-retrieval.md).
 
 ### Spending (SPEND)
 

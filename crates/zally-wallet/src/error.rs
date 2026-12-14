@@ -419,6 +419,34 @@ pub enum WalletError {
     /// Posture: [`FailurePosture::NotRetryable`].
     #[error("transaction history cursor bytes are malformed")]
     TransactionHistoryCursorInvalid,
+
+    /// The account holds no received note matching the shielded receive: no note in its pool
+    /// at its output index of `tx_id`, mined at its height.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: pass a receive the account's
+    /// [`crate::Wallet::list_shielded_receives`] returns.
+    #[error("account received no matching note in transaction {tx_id}")]
+    ShieldedReceiveNotFound {
+        /// Transaction the receive names.
+        tx_id: TxId,
+    },
+
+    /// The chain source does not hold the receive's transaction in the block the wallet
+    /// recorded for it, or the wallet's block at `mined_height` changed while the source was
+    /// read. The wallet stored nothing.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]: sync, list the receives again, and retry
+    /// with the receive as now recorded.
+    #[error(
+        "transaction {tx_id} is not in the block the wallet holds at height {}",
+        mined_height.as_u32()
+    )]
+    ShieldedReceiveBlockDiverged {
+        /// Transaction the receive names.
+        tx_id: TxId,
+        /// Height the receive was recorded at.
+        mined_height: BlockHeight,
+    },
 }
 
 impl WalletError {
@@ -439,7 +467,8 @@ impl WalletError {
             | Self::SourceReorgWindowUnverified { .. }
             | Self::PendingBroadcastUnsettled { .. }
             | Self::BroadcastUnconfirmed { .. } => FailurePosture::Retryable,
-            Self::TransactionHistoryCursorStale { .. } => FailurePosture::Restartable,
+            Self::TransactionHistoryCursorStale { .. }
+            | Self::ShieldedReceiveBlockDiverged { .. } => FailurePosture::Restartable,
             Self::UnverifiedScanChunk { source, .. }
             | Self::TransparentUtxoRefreshIncomplete { source, .. } => source.posture(),
             Self::ProposalRejected { kind, .. } => kind.posture(),
@@ -460,6 +489,7 @@ impl WalletError {
             | Self::PaymentDisclosureSourceMissing { .. }
             | Self::TargetExpiryStale { .. }
             | Self::TreeRootsDiverged { .. }
+            | Self::ShieldedReceiveNotFound { .. }
             | Self::TransactionHistoryCursorScopeMismatch
             | Self::TransactionHistoryCursorInvalid => FailurePosture::NotRetryable,
         }
@@ -521,6 +551,16 @@ impl From<StorageError> for WalletError {
             StorageError::TransactionHistoryAnchorReorganized { anchor_height } => {
                 Self::TransactionHistoryCursorStale { anchor_height }
             }
+            StorageError::ShieldedReceiveNotFound { tx_id } => {
+                Self::ShieldedReceiveNotFound { tx_id }
+            }
+            StorageError::ShieldedReceiveBlockDiverged {
+                tx_id,
+                mined_height,
+            } => Self::ShieldedReceiveBlockDiverged {
+                tx_id,
+                mined_height,
+            },
             other => Self::Storage(other),
         }
     }
@@ -631,6 +671,37 @@ mod tests {
         ] {
             assert_eq!(refused.posture(), FailurePosture::NotRetryable);
         }
+    }
+
+    #[test]
+    fn shielded_receive_storage_errors_keep_their_meaning_and_posture() {
+        let tx_id = TxId::from_bytes([3; 32]);
+        let mined_height = BlockHeight::from(15);
+        let not_found = WalletError::from(StorageError::ShieldedReceiveNotFound { tx_id });
+        assert!(matches!(
+            not_found,
+            WalletError::ShieldedReceiveNotFound { tx_id: found } if found == tx_id
+        ));
+        assert_eq!(not_found.posture(), FailurePosture::NotRetryable);
+        let diverged = WalletError::from(StorageError::ShieldedReceiveBlockDiverged {
+            tx_id,
+            mined_height,
+        });
+        assert!(matches!(
+            diverged,
+            WalletError::ShieldedReceiveBlockDiverged { mined_height: height, .. }
+                if height == mined_height
+        ));
+        assert_eq!(diverged.posture(), FailurePosture::Restartable);
+        let mismatch = WalletError::from(StorageError::ShieldedReceiveTransactionMismatch {
+            tx_id,
+            reason: "x".into(),
+        });
+        assert!(matches!(
+            mismatch,
+            WalletError::Storage(StorageError::ShieldedReceiveTransactionMismatch { .. })
+        ));
+        assert_eq!(mismatch.posture(), FailurePosture::RequiresOperator);
     }
 
     #[test]

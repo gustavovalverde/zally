@@ -17,6 +17,26 @@ pub enum TransactionParseError {
         /// Underlying transaction decoder description.
         reason: String,
     },
+
+    /// The bytes continue past the end of the transaction they encode.
+    ///
+    /// Posture: not retryable. The same bytes always carry the same excess.
+    #[error("{trailing_byte_count} bytes follow the encoded transaction")]
+    TrailingBytes {
+        /// Number of bytes after the end of the transaction.
+        trailing_byte_count: usize,
+    },
+
+    /// The bytes encode a transaction other than the one they were offered as.
+    ///
+    /// Posture: not retryable. The same bytes always encode the same transaction.
+    #[error("bytes encode transaction {parsed_tx_id}, not {expected_tx_id}")]
+    TransactionIdMismatch {
+        /// Transaction the bytes were offered as.
+        expected_tx_id: TxId,
+        /// Transaction the bytes encode.
+        parsed_tx_id: TxId,
+    },
 }
 
 impl TransactionParseError {
@@ -24,7 +44,9 @@ impl TransactionParseError {
     #[must_use]
     pub const fn posture(&self) -> FailurePosture {
         match self {
-            Self::Read { .. } => FailurePosture::NotRetryable,
+            Self::Read { .. } | Self::TrailingBytes { .. } | Self::TransactionIdMismatch { .. } => {
+                FailurePosture::NotRetryable
+            }
         }
     }
 }
@@ -243,6 +265,33 @@ fn read_transaction(raw_tx_bytes: &[u8]) -> Result<Transaction, TransactionParse
     })
 }
 
+/// Reads a transaction that must span every byte of `raw_tx_bytes` and carry `expected_tx_id`.
+pub(crate) fn check_exact_transaction(
+    raw_tx_bytes: &[u8],
+    expected_tx_id: TxId,
+) -> Result<(), TransactionParseError> {
+    let mut unread = raw_tx_bytes;
+    let transaction = Transaction::read(&mut unread, BranchId::Nu5).map_err(|err| {
+        TransactionParseError::Read {
+            reason: err.to_string(),
+        }
+    })?;
+    if !unread.is_empty() {
+        return Err(TransactionParseError::TrailingBytes {
+            trailing_byte_count: unread.len(),
+        });
+    }
+    let parsed_tx_id = TxId::from_bytes(*transaction.txid().as_ref());
+    if parsed_tx_id == expected_tx_id {
+        Ok(())
+    } else {
+        Err(TransactionParseError::TransactionIdMismatch {
+            expected_tx_id,
+            parsed_tx_id,
+        })
+    }
+}
+
 /// Parses serialized Zcash transaction bytes and returns their canonical transaction id.
 ///
 /// The linked librustzcash reader applies the version-appropriate transaction-id digest,
@@ -265,7 +314,7 @@ pub fn parse_transaction_id(raw_tx_bytes: &[u8]) -> Result<TxId, TransactionPars
 )]
 mod tests {
     use super::{
-        TransactionHeader, TransactionParseError, UnmineableReason,
+        TransactionHeader, TransactionParseError, UnmineableReason, check_exact_transaction,
         parse_transaction_expiry_height, parse_transaction_header, parse_transaction_id,
     };
     use zally_core::{BlockHeight, BranchId, Network};
@@ -530,8 +579,45 @@ mod tests {
     fn rejects_malformed_transaction_bytes() {
         let error = parse_transaction_expiry_height(&[0_u8; 4])
             .expect_err("malformed transaction bytes must fail");
-        let TransactionParseError::Read { reason } = error;
-        assert_ne!(reason, "");
+        assert!(matches!(
+            error,
+            TransactionParseError::Read { ref reason } if !reason.is_empty()
+        ));
+    }
+
+    #[test]
+    fn exact_transaction_accepts_its_own_bytes() {
+        let raw_tx_bytes = build_minimal_v5(10);
+        let tx_id = parse_transaction_id(&raw_tx_bytes).expect("parse minimal v5 transaction id");
+        assert!(check_exact_transaction(&raw_tx_bytes, tx_id).is_ok());
+    }
+
+    #[test]
+    fn exact_transaction_refuses_trailing_bytes() {
+        let mut raw_tx_bytes = build_minimal_v5(10);
+        let tx_id = parse_transaction_id(&raw_tx_bytes).expect("parse minimal v5 transaction id");
+        raw_tx_bytes.extend_from_slice(&[0, 0]);
+        assert!(matches!(
+            check_exact_transaction(&raw_tx_bytes, tx_id),
+            Err(TransactionParseError::TrailingBytes {
+                trailing_byte_count: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn exact_transaction_refuses_another_transaction() {
+        let raw_tx_bytes = build_minimal_v5(10);
+        let other_tx_id =
+            parse_transaction_id(&build_minimal_v5(11)).expect("parse minimal v5 transaction id");
+        let error = check_exact_transaction(&raw_tx_bytes, other_tx_id)
+            .expect_err("bytes of another transaction must fail");
+        assert!(matches!(
+            error,
+            TransactionParseError::TransactionIdMismatch { expected_tx_id, .. }
+                if expected_tx_id == other_tx_id
+        ));
+        assert_eq!(error.posture(), zally_core::FailurePosture::NotRetryable);
     }
 
     #[test]

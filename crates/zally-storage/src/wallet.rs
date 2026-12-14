@@ -2,9 +2,11 @@
 
 use async_trait::async_trait;
 use zally_core::{
-    AccountId, BlockHash, BlockHeight, CompactBlockArtifact, HoldId, IdempotencyKey, Network,
-    OutPoint, TreeStateArtifact, TxId, Zatoshis,
+    AccountId, BlockHash, BlockHeight, CompactBlockArtifact, HoldId, IdempotencyKey, MemoBytes,
+    Network, OutPoint, TreeStateArtifact, TxId, Zatoshis,
 };
+
+use crate::ReceivedShieldedNoteId;
 
 /// The storage backend behind a wallet handle.
 ///
@@ -1323,26 +1325,74 @@ pub trait WalletStorage: Send + Sync + 'static {
         })
     }
 
-    /// Returns the decoded text memo for a shielded note the wallet owns.
+    /// Reads the text memo of one sent or received shielded output from storage.
     ///
-    /// Returns `Ok(Some(text))` only when the memo encodes a UTF-8 string per
-    /// ZIP 302's text-memo case (first byte `0x00..=0xF4`, trailing zeros stripped,
-    /// remainder decodes as UTF-8). Empty memos (`0xF6` padding), arbitrary
-    /// memos (`0xF5`, `0xFF`), future-reserved memos (`0xF7..=0xFE`), and notes
-    /// the wallet does not know all return `Ok(None)`. Callers that surface
-    /// memos to the public must only project the text variant; the other
-    /// variants are opaque by construction and unsafe to render as strings.
+    /// ZIP 302 empty, arbitrary, future, or invalid text memos return `Ok(None)`, as do
+    /// unknown outputs and memos absent from compact scans. Indices are local to a pool.
+    /// If multiple pools have an output at this index, the call returns `Ok(None)`.
     ///
-    /// `tx_id` and `output_index` together identify the note; the implementation
-    /// resolves across Sapling, Orchard, and Ironwood without requiring the caller to know
-    /// which pool the note lives on.
+    /// Use [`WalletStorage::find_shielded_receive_memo`] to specify the pool and account.
     ///
-    /// `not_retryable` on schema errors; `retryable` on transient I/O.
+    /// `not_retryable` on schema errors. `retryable` on transient I/O.
     async fn read_text_memo(
         &self,
         tx_id: TxId,
         output_index: u16,
     ) -> Result<Option<String>, StorageError>;
+
+    /// Returns the memo stored for the shielded note `note` names, or `None` while the wallet
+    /// holds no memo bytes for it.
+    ///
+    /// Compact blocks carry no memos, so a note found by scanning has none until
+    /// [`WalletStorage::record_shielded_receive_transaction`] stores its full transaction.
+    /// Reads storage only.
+    ///
+    /// Fails with [`StorageError::ShieldedReceiveNotFound`] unless `note.account_id` received
+    /// a note in `note.protocol` at `note.output_index` of `note.tx_id` mined at
+    /// `note.mined_height`, so a note at the same index in another pool never answers.
+    ///
+    /// The default implementation returns [`StorageError::OperationUnsupported`].
+    ///
+    /// An unknown account, missing note, or network mismatch is `not_retryable`.
+    /// Transient I/O is `retryable`. Unsupported storage requires operator action.
+    async fn find_shielded_receive_memo(
+        &self,
+        note: ReceivedShieldedNoteId,
+    ) -> Result<Option<MemoBytes>, StorageError> {
+        let _ = note;
+        Err(StorageError::OperationUnsupported {
+            operation: "find_shielded_receive_memo",
+        })
+    }
+
+    /// Stores the full transaction of the shielded note `note` names and returns the note's
+    /// memo.
+    ///
+    /// `raw_tx_bytes` must be exactly the serialization of `note.tx_id`, and `block_hash` the
+    /// hash of the block the caller confirmed holds it at `note.mined_height`. In the same
+    /// storage step as the write, the call checks that the wallet still holds that block at
+    /// that height and still records the note there, so a reorg rewind that landed while the
+    /// caller read the transaction fails with [`StorageError::ShieldedReceiveBlockDiverged`]
+    /// and writes nothing. Before storing a transaction, verify that the decrypted note at
+    /// that output is the one the wallet scanned. A mismatch must leave the entire wallet
+    /// unchanged. Received transactions enter no broadcast, idempotency, or hold ledger.
+    ///
+    /// The default implementation returns [`StorageError::OperationUnsupported`].
+    ///
+    /// An unknown account, missing note, or network mismatch is `not_retryable`.
+    /// A block divergence is `restartable`. An inconsistent transaction or unsupported
+    /// storage returns `requires_operator`. Transient I/O is `retryable`.
+    async fn record_shielded_receive_transaction(
+        &self,
+        note: ReceivedShieldedNoteId,
+        block_hash: BlockHash,
+        raw_tx_bytes: Vec<u8>,
+    ) -> Result<MemoBytes, StorageError> {
+        let _ = (note, block_hash, raw_tx_bytes);
+        Err(StorageError::OperationUnsupported {
+            operation: "record_shielded_receive_transaction",
+        })
+    }
 
     /// Persists a fresh dispense reservation row, enforcing the
     /// "amount sum stays within spendable" invariant inside a single sqlite transaction.

@@ -341,6 +341,53 @@ pub enum StorageError {
     /// [`FailurePosture::NotRetryable`]. Use the position from this wallet's previous page.
     #[error("transaction history position belongs to a different network")]
     TransactionHistoryNetworkMismatch,
+
+    /// No shielded note the account received matches the requested pool, output index, and
+    /// mined height of `tx_id`.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]. A note named with another pool's index, another
+    /// height, or another account never matches; list the account's receives again for the
+    /// note as the wallet now records it.
+    #[error("no shielded receive matches transaction {tx_id} in that pool, output, and height")]
+    ShieldedReceiveNotFound {
+        /// Transaction the caller named.
+        tx_id: TxId,
+    },
+
+    /// The block the wallet holds at `mined_height` is not the block the caller confirmed holds
+    /// `tx_id`, or the wallet holds no block there.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]. A reorg replaced or rewound the block, in the
+    /// chain source or in the wallet, possibly while the caller read the transaction. Nothing
+    /// was written. Sync, list the account's receives again, and retry with the receive as the
+    /// wallet now records it.
+    #[error("the block at height {mined_height} holding transaction {tx_id} changed")]
+    ShieldedReceiveBlockDiverged {
+        /// Transaction of the receive.
+        tx_id: TxId,
+        /// Height the receive was recorded at.
+        mined_height: BlockHeight,
+    },
+
+    /// The transaction bytes supplied for a shielded receive are not exactly `tx_id`, or the
+    /// transaction they encode does not carry the receive's note.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]. The wallet's record of the receive
+    /// contradicts the transaction, so the chain data it scanned or the bytes it was given are
+    /// wrong. The receive's memo stays unretrieved.
+    #[error("transaction {tx_id} does not back the shielded receive: {reason}")]
+    ShieldedReceiveTransactionMismatch {
+        /// Transaction of the receive.
+        tx_id: TxId,
+        /// What did not match.
+        reason: String,
+    },
+
+    /// The note belongs to a different network.
+    ///
+    /// [`FailurePosture::NotRetryable`]. Use the network of the wallet that listed the note.
+    #[error("shielded receive belongs to another network")]
+    ShieldedReceiveNetworkMismatch,
 }
 
 impl StorageError {
@@ -349,6 +396,7 @@ impl StorageError {
     pub const fn posture(&self) -> FailurePosture {
         match self {
             Self::NotOpened
+            | Self::ShieldedReceiveNetworkMismatch
             | Self::TransactionHistoryNetworkMismatch
             | Self::AccountNotFound
             | Self::AccountAlreadyExists
@@ -364,19 +412,21 @@ impl StorageError {
             | Self::TransparentOutputValueOutOfRange { .. }
             | Self::InsufficientFunds { .. }
             | Self::HoldNotFound
-            | Self::HoldRequestConflict => FailurePosture::NotRetryable,
+            | Self::HoldRequestConflict
+            | Self::ShieldedReceiveNotFound { .. } => FailurePosture::NotRetryable,
             Self::MigrationFailed { .. }
             | Self::OperationUnsupported { .. }
             | Self::DatabaseLocked { .. }
             | Self::ProverUnavailable
             | Self::ShieldedPoolUnsupported { .. }
-            | Self::RowValueOutOfRange { .. } => FailurePosture::RequiresOperator,
+            | Self::RowValueOutOfRange { .. }
+            | Self::ShieldedReceiveTransactionMismatch { .. } => FailurePosture::RequiresOperator,
             Self::ChainReorgDetected { .. } | Self::BlockingTaskFailed { .. } => {
                 FailurePosture::Retryable
             }
-            Self::ScanFrontierReceded { .. } | Self::TransactionHistoryAnchorReorganized { .. } => {
-                FailurePosture::Restartable
-            }
+            Self::ScanFrontierReceded { .. }
+            | Self::ShieldedReceiveBlockDiverged { .. }
+            | Self::TransactionHistoryAnchorReorganized { .. } => FailurePosture::Restartable,
             Self::SqliteFailed { posture, .. } | Self::ProposalBuildFailed { posture, .. } => {
                 *posture
             }
@@ -467,6 +517,27 @@ mod tests {
             let _ = e.posture();
             let _ = e.is_retryable();
         }
+    }
+
+    #[test]
+    fn shielded_memo_errors_distinguish_new_requests_from_reorgs() {
+        let tx_id = TxId::from_bytes([0; 32]);
+        for error in [
+            StorageError::ShieldedReceiveNetworkMismatch,
+            StorageError::ShieldedReceiveNotFound { tx_id },
+        ] {
+            assert_eq!(error.posture(), FailurePosture::NotRetryable);
+        }
+        let diverged = StorageError::ShieldedReceiveBlockDiverged {
+            tx_id,
+            mined_height: BlockHeight::from(5),
+        };
+        assert_eq!(diverged.posture(), FailurePosture::Restartable);
+        let mismatch = StorageError::ShieldedReceiveTransactionMismatch {
+            tx_id,
+            reason: "wrong transaction".into(),
+        };
+        assert_eq!(mismatch.posture(), FailurePosture::RequiresOperator);
     }
 
     #[test]

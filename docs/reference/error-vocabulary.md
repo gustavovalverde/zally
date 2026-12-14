@@ -51,6 +51,8 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `TransactionHistoryCursorScopeMismatch` | `not_retryable` | A transaction-history cursor was issued for another account or network. |
 | `TransactionHistoryCursorInvalid` | `not_retryable` | `TransactionHistoryCursor::from_bytes` received bytes that are not a cursor this release encodes. |
 | `SyncDriverFailed` | Carries `FailurePosture` | The sync driver failed outside a wallet operation. Cancellation surfaces `Retryable`; panic surfaces `RequiresOperator`. |
+| `ShieldedReceiveNotFound` | `not_retryable` | The account received no note in the receive's pool at its output index of the transaction, mined at its height. Pass a receive the account's `Wallet::list_shielded_receives` returns. |
+| `ShieldedReceiveBlockDiverged` | `restartable` | `Wallet::sync_shielded_receive_memo` found the transaction outside the block the wallet recorded for the receive, or the wallet's block at that height changed during the lookup. Nothing was stored. Sync, list the receives again, and retry. |
 
 ## ChainSourceError
 
@@ -74,6 +76,9 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `BlockingTaskFailed` | `retryable` | A `spawn_blocking` task panicked or was cancelled. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root query path on this chain source. |
 | `Indexer(IndexerError)` | Mirrors `IndexerError::retry_policy` | Lossless pass-through of a `zinder-client` error. |
+| `OperationUnsupported` | `requires_operator` | The source does not implement the named `ChainSource` method, such as `mined_transaction`; use a source that does. |
+| `TransactionBytesUnavailable` | `requires_operator` | The source holds the transaction in a canonical block but keeps no bytes for it. A Zinder deployment keeps them only when its ingest `raw_blob_policy` retains transactions. |
+| `MalformedTransaction` | `requires_operator` | The source served bytes that are not exactly the requested transaction; `source` is the `TransactionParseError`. |
 
 ## SubmitterError
 
@@ -92,6 +97,8 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | Variant | Posture | Meaning |
 |---------|---------|---------|
 | `Read` | `not_retryable` | Serialized transaction bytes could not be decoded. |
+| `TrailingBytes` | `not_retryable` | Bytes follow a complete transaction. |
+| `TransactionIdMismatch` | `not_retryable` | The bytes encode a transaction other than the expected one. |
 
 ## UnmineableReason
 
@@ -127,6 +134,10 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 | `ProposalRejected` | Follows `ProposalRejectionKind` | librustzcash refused to build a proposal or transaction; `kind` says why. |
 | `ProposalBuildFailed` | Carries `FailurePosture` | Zally could not finish a proposal artifact librustzcash built, such as serializing a PCZT. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root write path in this storage backend. |
+| `ShieldedReceiveNotFound` | `not_retryable` | No note the account received matches the requested pool, output index, and mined height of the transaction. |
+| `ShieldedReceiveBlockDiverged` | `restartable` | The block the wallet holds at the receive's height is not the block the caller confirmed holds the transaction, or the wallet holds none there. Nothing was written. |
+| `ShieldedReceiveNetworkMismatch` | `not_retryable` | The storage request names a note on another network. Use a note listed by this wallet. |
+| `ShieldedReceiveTransactionMismatch` | `requires_operator` | The bytes given for a receive are not exactly its transaction, or the transaction gives the account no note at the receive's output. The receive's memo stays unretrieved. |
 | `TransactionHistoryAnchorReorganized` | `restartable` | A continued transaction-history listing is pinned to a block the wallet no longer holds at that height, or is no longer fully scanned through. |
 | `TransactionHistoryNetworkMismatch` | `not_retryable` | The position came from a different network. Use a position issued by this wallet. |
 

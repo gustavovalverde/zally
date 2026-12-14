@@ -415,18 +415,17 @@ impl Wallet {
         Ok(rows.into_iter().map(translate_received_note).collect())
     }
 
-    /// Returns the decoded text memo for a shielded note the wallet owns.
+    /// Reads the text memo of one sent or received shielded output from storage.
     ///
-    /// Returns `Ok(Some(text))` only when the memo encodes a UTF-8 string per
-    /// ZIP 302's text-memo case. Empty memos, arbitrary memos, future-reserved
-    /// memos, and notes the wallet does not know all return `Ok(None)`. The
-    /// implementation resolves across Sapling, Orchard, and Ironwood transparently.
+    /// ZIP 302 empty, arbitrary, future, or invalid text memos return `Ok(None)`, as do
+    /// unknown outputs and memos absent from compact scans. Indices are local to a pool.
+    /// If multiple pools have an output at this index, the call returns `Ok(None)`.
     ///
-    /// Callers that surface memos to a public audience should only project
-    /// the text variant: the other variants are opaque by construction and
-    /// unsafe to render as strings.
+    /// For an incoming payment, [`Wallet::get_shielded_receive_memo`] identifies the pool
+    /// and distinguishes missing bytes from an empty memo. To retrieve missing bytes from
+    /// a trusted source, call [`Wallet::sync_shielded_receive_memo`].
     ///
-    /// `not_retryable` on schema errors; `retryable` on transient I/O.
+    /// `not_retryable` on schema errors. `retryable` on transient I/O.
     pub async fn read_text_memo(
         &self,
         tx_id: TxId,

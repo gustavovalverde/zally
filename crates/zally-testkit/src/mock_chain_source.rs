@@ -19,6 +19,9 @@
 //! - report a transaction mined at the lowest canonical block, at or below the visible tip,
 //!   that [`MockChainSourceHandle::mine_transactions`] put it in, and every other transaction
 //!   not found,
+//! - serve a mined transaction's full bytes through [`ChainSource::mined_transaction`] once
+//!   [`MockChainSourceHandle::serve_transaction_bytes`] supplies them, and record every
+//!   transaction asked for in [`MockChainSourceHandle::mined_transaction_requests`],
 //! - serve a transparent receiver's unspent set via
 //!   [`MockChainSourceHandle::serve_transparent_utxos`]; every other receiver has none.
 //!
@@ -45,7 +48,7 @@ use zally_chain::{
     BlockHeightRange, BlockId, ChainEpoch, ChainEpochCommitted, ChainEpochId, ChainEvent,
     ChainEventCursor, ChainEventCursorRecovery, ChainEventEnvelope, ChainEventEnvelopeStream,
     ChainEventStreamStart, ChainRangeReverted, ChainSource, ChainSourceError, CompactBlockStream,
-    ShieldedPool, SubtreeIndex, SubtreeRoot, TransactionStatus, TransparentUtxo,
+    MinedTransaction, ShieldedPool, SubtreeIndex, SubtreeRoot, TransactionStatus, TransparentUtxo,
 };
 use zally_core::{
     BlockHash, BlockHeight, CompactBlockArtifact, CompactChainMetadata, CompactTransaction,
@@ -85,6 +88,8 @@ struct MockState {
     hanging_subscription_count: u32,
     reorg_window_blocks: u32,
     transaction_status_mode: MockTransactionStatusMode,
+    transaction_bytes_by_id: HashMap<TxId, Vec<u8>>,
+    mined_transaction_requests: Vec<TxId>,
 }
 
 /// Commitment trees as they stand after one mined block.
@@ -125,6 +130,21 @@ impl MockState {
         self.mined_blocks
             .get(&height)
             .and_then(|blocks| blocks.iter().rev().find(|block| block.branch_tag == tag))
+    }
+
+    /// Height of the lowest canonical block at or below the visible tip that holds `tx_id`.
+    fn canonical_height_of(&self, tx_id: TxId) -> Option<u32> {
+        self.mined_blocks
+            .range(..=self.visible_tip_height.as_u32())
+            .map(|(height, _)| *height)
+            .find(|height| {
+                self.canonical_mined_block(*height).is_some_and(|block| {
+                    block
+                        .transactions
+                        .iter()
+                        .any(|transaction| transaction.tx_id == tx_id)
+                })
+            })
     }
 
     /// Commitment trees after the highest canonical mined block at or below `height`.
@@ -262,6 +282,8 @@ impl MockChainSource {
                 hanging_subscription_count: 0,
                 reorg_window_blocks: DEFAULT_REORG_WINDOW_BLOCKS,
                 transaction_status_mode: MockTransactionStatusMode::Canonical,
+                transaction_bytes_by_id: HashMap::new(),
+                mined_transaction_requests: Vec::new(),
             })),
             event_tx,
         }
@@ -649,6 +671,23 @@ impl MockChainSourceHandle {
     pub fn set_transaction_status_mode(&self, mode: MockTransactionStatusMode) {
         self.state.lock().transaction_status_mode = mode;
     }
+
+    /// Serves `raw_tx_bytes` as the bytes of `tx_id` through [`ChainSource::mined_transaction`]
+    /// while a canonical block holds `tx_id`. The mock serves the bytes as given, so a test can
+    /// supply bytes of another transaction. Without bytes the mock answers a mined transaction
+    /// with [`ChainSourceError::TransactionBytesUnavailable`], as a source that keeps none does.
+    pub fn serve_transaction_bytes(&self, tx_id: TxId, raw_tx_bytes: Vec<u8>) {
+        self.state
+            .lock()
+            .transaction_bytes_by_id
+            .insert(tx_id, raw_tx_bytes);
+    }
+
+    /// Every transaction [`ChainSource::mined_transaction`] was asked for, in call order.
+    #[must_use]
+    pub fn mined_transaction_requests(&self) -> Vec<TxId> {
+        self.state.lock().mined_transaction_requests.clone()
+    }
 }
 
 fn chain_epoch_from_state(state: &MockState) -> ChainEpoch {
@@ -831,21 +870,7 @@ impl ChainSource for MockChainSource {
             }
             MockTransactionStatusMode::Hanging => return std::future::pending().await,
         };
-        let guard = self.state.lock();
-        let visible_tip_height = guard.visible_tip_height.as_u32();
-        let confirmed_at_height = guard
-            .mined_blocks
-            .range(..=visible_tip_height)
-            .map(|(height, _)| *height)
-            .find(|height| {
-                guard.canonical_mined_block(*height).is_some_and(|block| {
-                    block
-                        .transactions
-                        .iter()
-                        .any(|transaction| transaction.tx_id == tx_id)
-                })
-            });
-        drop(guard);
+        let confirmed_at_height = self.state.lock().canonical_height_of(tx_id);
         match (confirmed_at_height, absence_floor) {
             (Some(height), _) => Ok(TransactionStatus::Confirmed {
                 tx_id,
@@ -859,6 +884,30 @@ impl ChainSource for MockChainSource {
                 })
             }
         }
+    }
+
+    async fn mined_transaction(
+        &self,
+        chain_epoch: ChainEpoch,
+        tx_id: TxId,
+    ) -> Result<Option<MinedTransaction>, ChainSourceError> {
+        self.validate_epoch(chain_epoch)?;
+        let mut guard = self.state.lock();
+        guard.mined_transaction_requests.push(tx_id);
+        let Some(height) = guard.canonical_height_of(tx_id) else {
+            return Ok(None);
+        };
+        let block = BlockId {
+            height: BlockHeight::from(height),
+            hash: guard.block_hash_at(height),
+        };
+        let raw_tx_bytes = guard.transaction_bytes_by_id.get(&tx_id).cloned();
+        drop(guard);
+        let raw_tx_bytes =
+            raw_tx_bytes.ok_or(ChainSourceError::TransactionBytesUnavailable { tx_id })?;
+        MinedTransaction::new(chain_epoch.network(), tx_id, block, raw_tx_bytes)
+            .map(Some)
+            .map_err(|source| ChainSourceError::MalformedTransaction { tx_id, source })
     }
 
     async fn transparent_utxos(

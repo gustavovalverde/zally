@@ -53,7 +53,7 @@ use zcash_client_backend::proto::compact_formats::{
     CompactTxIn as UpstreamCompactTransparentInput, TxOut as UpstreamCompactTransparentOutput,
 };
 use zcash_client_backend::proto::service::TreeState as UpstreamTreeState;
-use zcash_client_backend::wallet::{LockOwner, NoteId, OutputRef, WalletTransparentOutput};
+use zcash_client_backend::wallet::{LockOwner, OutputRef, WalletTransparentOutput};
 use zcash_client_sqlite::AccountUuid;
 use zcash_client_sqlite::WalletDb;
 use zcash_client_sqlite::error::SqliteClientError;
@@ -921,6 +921,35 @@ fn read_stored_transaction(
         reason: format!("stored transaction does not parse: {err}"),
         posture: FailurePosture::NotRetryable,
     })
+}
+
+/// Parses the full transaction of a shielded receive: the bytes must be exactly the
+/// serialization of `tx_id`.
+fn read_received_transaction(
+    raw_tx_bytes: &[u8],
+    tx_id: TxId,
+) -> Result<zcash_primitives::transaction::Transaction, StorageError> {
+    let mismatch =
+        |reason: String| StorageError::ShieldedReceiveTransactionMismatch { tx_id, reason };
+    let mut unread = raw_tx_bytes;
+    let transaction = zcash_primitives::transaction::Transaction::read(
+        &mut unread,
+        zcash_protocol::consensus::BranchId::Nu5,
+    )
+    .map_err(|err| mismatch(format!("the bytes do not parse: {err}")))?;
+    if !unread.is_empty() {
+        return Err(mismatch(format!(
+            "{} bytes follow the transaction",
+            unread.len()
+        )));
+    }
+    let parsed_tx_id = TxId::from_bytes(*transaction.txid().as_ref());
+    if parsed_tx_id != tx_id {
+        return Err(mismatch(format!(
+            "the bytes encode transaction {parsed_tx_id}"
+        )));
+    }
+    Ok(transaction)
 }
 
 /// One carried send: its paying transaction and its steps in submission order.
@@ -3233,34 +3262,78 @@ impl WalletStorage for Sqlite {
         tx_id: TxId,
         output_index: u16,
     ) -> Result<Option<String>, StorageError> {
-        let upstream_tx_id = zcash_protocol::TxId::from_bytes(*tx_id.as_bytes());
-        self.with_db(move |db| {
-            // Caller does not know which pool the note lives on; try Sapling
-            // first (the dominant pool for current donations), then Orchard,
-            // then Ironwood. `get_memo` returns `Ok(None)` when the note is
-            // unknown to that pool, which lets the loop fall through. Once we
-            // find a memo on any pool we return immediately: a single (tx,
-            // output_index) pair belongs to at most one pool.
-            for protocol in [
-                ShieldedPool::Sapling,
-                ShieldedPool::Orchard,
-                ShieldedPool::Ironwood,
-            ] {
-                let note_id = NoteId::new(upstream_tx_id, protocol, output_index);
-                let memo = db
-                    .get_memo(note_id)
-                    .map_err(|err| StorageError::SqliteFailed {
-                        reason: format!("read_text_memo get_memo failed: {err}"),
-                        posture: FailurePosture::Retryable,
-                    })?;
-                if let Some(memo) = memo {
-                    return Ok(match memo {
-                        Memo::Text(text) => Some(text.to_string()),
-                        Memo::Empty | Memo::Future(_) | Memo::Arbitrary(_) => None,
-                    });
+        self.with_ledger(move |conn| text_memo_at_index(conn, tx_id, output_index))
+            .await
+    }
+
+    async fn find_shielded_receive_memo(
+        &self,
+        note: crate::ReceivedShieldedNoteId,
+    ) -> Result<Option<zally_core::MemoBytes>, StorageError> {
+        let network = self.options.network;
+        if note.network != network {
+            return Err(StorageError::ShieldedReceiveNetworkMismatch);
+        }
+        self.with_db_and_ledger(move |db, conn| {
+            let account_uuid = resolve_account_uuid(db, network, note.account_id)?;
+            match find_received_note_memo(conn, account_uuid, &note)? {
+                ReceivedNoteMemo::NoteNotFound => {
+                    Err(StorageError::ShieldedReceiveNotFound { tx_id: note.tx_id })
+                }
+                ReceivedNoteMemo::NotRetrieved => Ok(None),
+                ReceivedNoteMemo::Retrieved(memo_bytes) => {
+                    decode_stored_memo(&memo_bytes).map(Some)
                 }
             }
-            Ok(None)
+        })
+        .await
+    }
+
+    async fn record_shielded_receive_transaction(
+        &self,
+        note: crate::ReceivedShieldedNoteId,
+        block_hash: BlockHash,
+        raw_tx_bytes: Vec<u8>,
+    ) -> Result<zally_core::MemoBytes, StorageError> {
+        let network = self.options.network;
+        if note.network != network {
+            return Err(StorageError::ShieldedReceiveNetworkMismatch);
+        }
+        let params = network.to_parameters();
+        self.with_db_mut_and_ledger(move |db, ledger| {
+            let account_uuid = resolve_account_uuid(db, network, note.account_id)?;
+            let mined_height =
+                zcash_protocol::consensus::BlockHeight::from_u32(note.mined_height.as_u32());
+            let held_block_hash = WalletRead::get_block_hash(db, mined_height)
+                .map_err(|err| map_sqlite_error(&err))?
+                .map(|hash| BlockHash::from_bytes(hash.0));
+            if held_block_hash != Some(block_hash) {
+                return Err(StorageError::ShieldedReceiveBlockDiverged {
+                    tx_id: note.tx_id,
+                    mined_height: note.mined_height,
+                });
+            }
+            if find_received_note_memo(ledger, account_uuid, &note)?
+                == ReceivedNoteMemo::NoteNotFound
+            {
+                return Err(StorageError::ShieldedReceiveNotFound { tx_id: note.tx_id });
+            }
+            let transaction = read_received_transaction(&raw_tx_bytes, note.tx_id)?;
+            let ufvks = db
+                .get_unified_full_viewing_keys()
+                .map_err(|err| map_sqlite_error(&err))?;
+            let chain_height = db.chain_height().map_err(|err| map_sqlite_error(&err))?;
+            let decrypted = zcash_client_backend::decrypt_transaction(
+                &params,
+                Some(mined_height),
+                chain_height,
+                &transaction,
+                &ufvks,
+            );
+            let memo_bytes = scanned_receive_memo(ledger, account_uuid, &note, &decrypted)?;
+            db.store_decrypted_tx(decrypted)
+                .map_err(|err| map_sqlite_error(&err))?;
+            Ok(memo_bytes)
         })
         .await
     }
@@ -4083,6 +4156,245 @@ const RECEIVED_SHIELDED_NOTES_FOR_ACCOUNT_SQL: &str = "\
     LEFT JOIN blocks b ON b.height = t.mined_height \
     WHERE a.uuid = ?1 AND t.mined_height IS NOT NULL \
     ORDER BY mined_height ASC, txid ASC, output_index ASC, pool ASC";
+
+fn text_memo_at_index(
+    conn: &rusqlite::Connection,
+    tx_id: TxId,
+    output_index: u16,
+) -> Result<Option<String>, StorageError> {
+    // The upstream view merges both sides of self-payments and keeps pool indices distinct.
+    let mut stmt = conn
+        .prepare(
+            "SELECT memo FROM v_tx_outputs
+             WHERE transaction_id = (SELECT id_tx FROM transactions WHERE txid = ?1)
+               AND output_index = ?2 AND output_pool != 0
+             LIMIT 2",
+        )
+        .map_err(|err| memo_lookup_failed("prepare", &err))?;
+    let memos = stmt
+        .query_map(
+            rusqlite::params![tx_id.as_bytes().as_slice(), output_index],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .map_err(|err| memo_lookup_failed("query", &err))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| memo_lookup_failed("row", &err))?;
+    let [Some(memo_bytes)] = memos.as_slice() else {
+        return Ok(None);
+    };
+    Ok(match Memo::try_from(decode_stored_memo(memo_bytes)?) {
+        Ok(Memo::Text(text)) => Some(text.to_string()),
+        Ok(Memo::Empty | Memo::Future(_) | Memo::Arbitrary(_)) | Err(_) => None,
+    })
+}
+
+/// Memo of the note one account received in one pool, matched on every field of a
+/// [`crate::ReceivedShieldedNoteId`].
+const fn received_note_memo_sql(protocol: ShieldedPool) -> &'static str {
+    match protocol {
+        ShieldedPool::Sapling => {
+            "SELECT rn.memo FROM sapling_received_notes rn \
+             JOIN transactions t ON rn.transaction_id = t.id_tx \
+             JOIN accounts a ON rn.account_id = a.id \
+             WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.output_index = ?3 \
+               AND t.mined_height = ?4"
+        }
+        ShieldedPool::Orchard => {
+            "SELECT rn.memo FROM orchard_received_notes rn \
+             JOIN transactions t ON rn.transaction_id = t.id_tx \
+             JOIN accounts a ON rn.account_id = a.id \
+             WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.action_index = ?3 \
+               AND t.mined_height = ?4"
+        }
+        ShieldedPool::Ironwood => {
+            "SELECT rn.memo FROM ironwood_received_notes rn \
+             JOIN transactions t ON rn.transaction_id = t.id_tx \
+             JOIN accounts a ON rn.account_id = a.id \
+             WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.action_index = ?3 \
+               AND t.mined_height = ?4"
+        }
+    }
+}
+
+/// What the wallet holds of the memo of the note a [`crate::ReceivedShieldedNoteId`] names.
+#[derive(Debug, Eq, PartialEq)]
+enum ReceivedNoteMemo {
+    NoteNotFound,
+    NotRetrieved,
+    Retrieved(Vec<u8>),
+}
+
+fn find_received_note_memo(
+    conn: &rusqlite::Connection,
+    account_uuid: AccountUuid,
+    note: &crate::ReceivedShieldedNoteId,
+) -> Result<ReceivedNoteMemo, StorageError> {
+    let memo_bytes = conn
+        .query_row(
+            received_note_memo_sql(note.protocol),
+            rusqlite::params![
+                account_uuid.expose_uuid().as_bytes().as_slice(),
+                note.tx_id.as_bytes().as_slice(),
+                note.output_index,
+                note.mined_height.as_u32(),
+            ],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()
+        .map_err(|err| memo_lookup_failed("query", &err))?;
+    Ok(match memo_bytes {
+        None => ReceivedNoteMemo::NoteNotFound,
+        Some(None) => ReceivedNoteMemo::NotRetrieved,
+        Some(Some(memo_bytes)) => ReceivedNoteMemo::Retrieved(memo_bytes),
+    })
+}
+
+/// Whether one account holds the Sapling note with these plaintext fields at the output and
+/// mined height a [`crate::ReceivedShieldedNoteId`] names.
+const SCANNED_SAPLING_NOTE_SQL: &str = "\
+    SELECT EXISTS ( \
+        SELECT 1 FROM sapling_received_notes rn \
+        JOIN transactions t ON rn.transaction_id = t.id_tx \
+        JOIN accounts a ON rn.account_id = a.id \
+        WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.output_index = ?3 \
+          AND t.mined_height = ?4 AND rn.diversifier = ?5 AND rn.value = ?6 \
+          AND rn.rcm = ?7)";
+
+/// Orchard and Ironwood counterpart of [`SCANNED_SAPLING_NOTE_SQL`].
+const fn scanned_orchard_family_note_sql(pool: orchard::ValuePool) -> &'static str {
+    match pool {
+        orchard::ValuePool::Orchard => {
+            "SELECT EXISTS ( \
+                SELECT 1 FROM orchard_received_notes rn \
+                JOIN transactions t ON rn.transaction_id = t.id_tx \
+                JOIN accounts a ON rn.account_id = a.id \
+                WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.action_index = ?3 \
+                  AND t.mined_height = ?4 AND rn.diversifier = ?5 AND rn.value = ?6 \
+                  AND rn.rho = ?7 AND rn.rseed = ?8)"
+        }
+        orchard::ValuePool::Ironwood => {
+            "SELECT EXISTS ( \
+                SELECT 1 FROM ironwood_received_notes rn \
+                JOIN transactions t ON rn.transaction_id = t.id_tx \
+                JOIN accounts a ON rn.account_id = a.id \
+                WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.action_index = ?3 \
+                  AND t.mined_height = ?4 AND rn.diversifier = ?5 AND rn.value = ?6 \
+                  AND rn.rho = ?7 AND rn.rseed = ?8)"
+        }
+    }
+}
+
+/// The memo `decrypted` reveals for the note `note` names.
+///
+/// The transaction must give the account an incoming or internal note at that pool and
+/// output, and that note must be the one the wallet scanned there, so a source whose compact
+/// block misplaced the output cannot make the store rewrite or add notes.
+fn scanned_receive_memo(
+    ledger: &rusqlite::Connection,
+    account_uuid: AccountUuid,
+    note: &crate::ReceivedShieldedNoteId,
+    decrypted: &zcash_client_backend::data_api::DecryptedTransaction<
+        '_,
+        zcash_primitives::transaction::Transaction,
+        AccountUuid,
+    >,
+) -> Result<zally_core::MemoBytes, StorageError> {
+    let mismatch = |reason: &str| StorageError::ShieldedReceiveTransactionMismatch {
+        tx_id: note.tx_id,
+        reason: reason.to_owned(),
+    };
+    let no_received_note =
+        || mismatch("the transaction carries no note of the account at that output");
+    let account_uuid_bytes = *account_uuid.expose_uuid().as_bytes();
+    let tx_id_bytes = note.tx_id.as_bytes();
+    let mined_height = note.mined_height.as_u32();
+    let (is_scanned, memo_bytes) = match note.protocol {
+        ShieldedPool::Sapling => {
+            let output = decrypted
+                .sapling_outputs()
+                .iter()
+                .find(|output| is_received_output(output, account_uuid, note))
+                .ok_or_else(no_received_note)?;
+            let plaintext = output.note();
+            let is_scanned = ledger.query_row(
+                SCANNED_SAPLING_NOTE_SQL,
+                rusqlite::params![
+                    account_uuid_bytes.as_slice(),
+                    tx_id_bytes.as_slice(),
+                    note.output_index,
+                    mined_height,
+                    plaintext.recipient().diversifier().0.as_slice(),
+                    plaintext.value().inner(),
+                    plaintext.rcm().to_bytes().as_slice(),
+                ],
+                |row| row.get::<_, bool>(0),
+            );
+            (is_scanned, output.memo())
+        }
+        ShieldedPool::Orchard | ShieldedPool::Ironwood => {
+            let output = decrypted
+                .orchard_outputs()
+                .iter()
+                .chain(decrypted.ironwood_outputs())
+                .find(|output| is_received_output(output, account_uuid, note))
+                .ok_or_else(no_received_note)?;
+            let (plaintext, pool) = output.note();
+            let is_scanned = ledger.query_row(
+                scanned_orchard_family_note_sql(*pool),
+                rusqlite::params![
+                    account_uuid_bytes.as_slice(),
+                    tx_id_bytes.as_slice(),
+                    note.output_index,
+                    mined_height,
+                    plaintext.recipient().diversifier().as_array().as_slice(),
+                    plaintext.value().inner(),
+                    plaintext.rho().to_bytes().as_slice(),
+                    plaintext.rseed().as_bytes().as_slice(),
+                ],
+                |row| row.get::<_, bool>(0),
+            );
+            (is_scanned, output.memo())
+        }
+    };
+    if is_scanned.map_err(|err| memo_lookup_failed("note match", &err))? {
+        Ok(memo_bytes.clone())
+    } else {
+        Err(mismatch(
+            "the note at that output differs from the one the wallet scanned",
+        ))
+    }
+}
+
+/// Whether `output` is a note `account_uuid` received, not one it sent, at the pool and
+/// output `note` names.
+fn is_received_output<N>(
+    output: &zcash_client_backend::DecryptedOutput<N, AccountUuid>,
+    account_uuid: AccountUuid,
+    note: &crate::ReceivedShieldedNoteId,
+) -> bool {
+    output.value_pool() == note.protocol
+        && u32::try_from(output.index()) == Ok(note.output_index)
+        && *output.account() == account_uuid
+        && matches!(
+            output.transfer_type(),
+            zcash_client_backend::TransferType::Incoming
+                | zcash_client_backend::TransferType::AccountInternal
+        )
+}
+
+fn decode_stored_memo(memo_bytes: &[u8]) -> Result<zally_core::MemoBytes, StorageError> {
+    zally_core::MemoBytes::from_bytes(memo_bytes).map_err(|err| StorageError::RowValueOutOfRange {
+        column: "received_notes.memo",
+        raw: format!("{} bytes: {err}", memo_bytes.len()),
+    })
+}
+
+fn memo_lookup_failed(step: &str, err: &rusqlite::Error) -> StorageError {
+    StorageError::SqliteFailed {
+        reason: format!("shielded memo {step} failed: {err}"),
+        posture: sqlite_failure_posture(err),
+    }
+}
 
 type ReceivedShieldedNoteRowRaw = (
     Vec<u8>,
@@ -6031,6 +6343,28 @@ mod tests {
         let ledger = rusqlite::Connection::open_in_memory()?;
         ledger.execute_batch(LEDGER_SCHEMA_SQL)?;
         Ok(ledger)
+    }
+
+    #[test]
+    fn text_memo_indices_are_ambiguous_across_shielded_pools() -> Result<(), StorageError> {
+        let tx_id = TxId::from_bytes([0; 32]);
+        let conn = rusqlite::Connection::open_in_memory()
+            .map_err(|err| memo_lookup_failed("open", &err))?;
+        conn.execute_batch(
+            "CREATE TABLE transactions (id_tx INTEGER, txid BLOB);
+             CREATE TABLE v_tx_outputs (transaction_id INTEGER, output_pool INTEGER,
+                                        output_index INTEGER, memo BLOB);
+             INSERT INTO transactions VALUES (1, zeroblob(32));
+             INSERT INTO v_tx_outputs VALUES
+                 (1, 0, 0, NULL), (1, 2, 0, X'616263'), (1, 3, 1, X'78');",
+        )
+        .map_err(|err| memo_lookup_failed("fixture", &err))?;
+        assert_eq!(text_memo_at_index(&conn, tx_id, 0)?.as_deref(), Some("abc"));
+        conn.execute_batch("INSERT INTO v_tx_outputs VALUES (1, 3, 0, NULL)")
+            .map_err(|err| memo_lookup_failed("fixture", &err))?;
+        assert_eq!(text_memo_at_index(&conn, tx_id, 0)?, None);
+        assert_eq!(text_memo_at_index(&conn, tx_id, 1)?.as_deref(), Some("x"));
+        Ok(())
     }
 
     fn carried_send(paying_byte: u8) -> CarriedSend {

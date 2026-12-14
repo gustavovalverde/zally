@@ -9,6 +9,7 @@ use zally_core::{
 };
 
 use crate::error::ChainSourceError;
+use crate::transaction::{TransactionParseError, check_exact_transaction};
 
 /// Inclusive block-height range.
 ///
@@ -212,6 +213,83 @@ pub enum TransactionStatus {
     NotFound,
 }
 
+/// A transaction in a canonical block, with its exact serialized bytes.
+///
+/// [`MinedTransaction::new`] refuses bytes that are not exactly the serialization of the
+/// transaction they are offered as, so every value carries the transaction its `tx_id` names.
+/// `Debug` reports the size of the bytes, not the bytes.
+#[derive(Clone, Eq, PartialEq)]
+pub struct MinedTransaction {
+    network: Network,
+    tx_id: TxId,
+    block: BlockId,
+    raw_tx_bytes: Vec<u8>,
+}
+
+impl MinedTransaction {
+    /// Pairs `raw_tx_bytes` with the canonical `block` that holds transaction `tx_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransactionParseError`] when the bytes do not parse, continue past the end
+    /// of the transaction, or encode a transaction other than `tx_id`.
+    pub fn new(
+        network: Network,
+        tx_id: TxId,
+        block: BlockId,
+        raw_tx_bytes: Vec<u8>,
+    ) -> Result<Self, TransactionParseError> {
+        check_exact_transaction(&raw_tx_bytes, tx_id)?;
+        Ok(Self {
+            network,
+            tx_id,
+            block,
+            raw_tx_bytes,
+        })
+    }
+
+    /// The network of the canonical block containing this transaction.
+    #[must_use]
+    pub const fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Returns the transaction's identifier.
+    #[must_use]
+    pub const fn tx_id(&self) -> TxId {
+        self.tx_id
+    }
+
+    /// Returns the canonical block that holds the transaction.
+    #[must_use]
+    pub const fn block(&self) -> BlockId {
+        self.block
+    }
+
+    /// Returns the transaction's serialized bytes.
+    #[must_use]
+    pub fn raw_tx_bytes(&self) -> &[u8] {
+        &self.raw_tx_bytes
+    }
+
+    /// Consumes the value and returns the transaction's serialized bytes.
+    #[must_use]
+    pub fn into_raw_tx_bytes(self) -> Vec<u8> {
+        self.raw_tx_bytes
+    }
+}
+
+impl std::fmt::Debug for MinedTransaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MinedTransaction")
+            .field("network", &self.network)
+            .field("tx_id", &self.tx_id)
+            .field("block", &self.block)
+            .field("raw_tx_byte_count", &self.raw_tx_bytes.len())
+            .finish()
+    }
+}
+
 /// Chain-event variant the source emits.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -402,6 +480,30 @@ pub trait ChainSource: Send + Sync + 'static {
         chain_epoch: ChainEpoch,
         tx_id: TxId,
     ) -> Result<TransactionStatus, ChainSourceError>;
+
+    /// Returns transaction `tx_id` with its serialized bytes and the canonical block that holds
+    /// it, or `None` when no canonical block the epoch makes visible holds it, including while
+    /// it waits in the mempool.
+    ///
+    /// Asking for a transaction tells the source which transaction the wallet cares about, so
+    /// the wallet reads one only when its caller asks for it; sync never does. A source that
+    /// holds the transaction mined but keeps no bytes for it returns
+    /// [`ChainSourceError::TransactionBytesUnavailable`], and one whose bytes are not exactly
+    /// the transaction's serialization returns [`ChainSourceError::MalformedTransaction`]. An
+    /// absence the source cannot prove is an error, as for [`Self::transaction_status`].
+    ///
+    /// The default implementation returns [`ChainSourceError::OperationUnsupported`]. The
+    /// wallet does not retry this read; the error's posture tells the caller whether to.
+    async fn mined_transaction(
+        &self,
+        chain_epoch: ChainEpoch,
+        tx_id: TxId,
+    ) -> Result<Option<MinedTransaction>, ChainSourceError> {
+        let _ = (chain_epoch, tx_id);
+        Err(ChainSourceError::OperationUnsupported {
+            operation: "mined_transaction",
+        })
+    }
 
     /// Returns the complete unspent set for a transparent address at one chain epoch.
     ///

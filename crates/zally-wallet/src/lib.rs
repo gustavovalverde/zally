@@ -17,6 +17,7 @@ mod pending_transparent_inputs;
 mod received_note;
 mod reorg;
 mod retry;
+mod shielded_receive_memo;
 mod source_halt;
 mod source_reorg_window;
 mod spend;
@@ -41,6 +42,7 @@ pub use options::WalletOptions;
 pub use pending_transparent_inputs::{PendingTransparentInput, PendingTransparentInputs};
 pub use received_note::ShieldedReceiveRecord;
 pub use retry::{HasFailurePosture, RetryPolicy, with_retry};
+pub use shielded_receive_memo::ShieldedReceiveMemo;
 pub use source_halt::SourceHalt;
 pub use spend::{
     BroadcastOutcome, ParsedPayment, PaymentRequest, Proposal, ProposalPlan, SendOutcome,
