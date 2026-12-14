@@ -57,15 +57,15 @@ async fn hold_read_before_the_tip_fell_below_its_note_is_refused() -> Result<(),
     let funded = spendable_funded_chain().await?;
     let base = &funded.base;
     let read = read_hold_as_reserve_does(base, "tip-race").await?;
-    let read_tip = base
+    let read_tip_height = base
         .storage
         .find_visible_tip()
         .await?
         .ok_or(FixtureError::Fixture("the synced wallet records a tip"))?;
 
-    let tip_below_note = BlockHeight::from(funded.funding_height - 1);
+    let earlier_tip_height = BlockHeight::from(funded.funding_height - 1);
     base.storage
-        .record_chain_tips(tip_below_note, tip_below_note)
+        .record_chain_tips(earlier_tip_height, earlier_tip_height)
         .await?;
     let outcome = base
         .storage
@@ -81,7 +81,9 @@ async fn hold_read_before_the_tip_fell_below_its_note_is_refused() -> Result<(),
     );
     assert_eq!(active_hold_count(base).await?, 0);
 
-    base.storage.record_chain_tips(read_tip, read_tip).await?;
+    base.storage
+        .record_chain_tips(read_tip_height, read_tip_height)
+        .await?;
     base.storage
         .create_hold_within_spendable_notes(read)
         .await?;
@@ -104,13 +106,13 @@ async fn read_hold_as_reserve_does(
     base: &ChainWallet,
     request: &'static str,
 ) -> Result<HoldRecord, FixtureError> {
-    let next_block = base.storage.find_visible_tip().await?.map_or_else(
+    let next_block_height = base.storage.find_visible_tip().await?.map_or_else(
         || BlockHeight::from(0),
         |tip| BlockHeight::from(tip.as_u32() + 1),
     );
     let notes = base
         .storage
-        .list_spendable_shielded_notes(base.account_id, next_block)
+        .list_spendable_shielded_notes(base.account_id, next_block_height)
         .await?;
     let notes_zat = notes
         .iter()

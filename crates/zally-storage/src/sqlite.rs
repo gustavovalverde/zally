@@ -3436,8 +3436,8 @@ impl WalletStorage for Sqlite {
             );
             let spendable_notes =
                 select_spendable_shielded_notes(db, network, record.account_id, target_height)?;
-            let notes_zat = spendable_notes.iter().fold(0_u64, |total, note| {
-                total.saturating_add(note.value_zat.as_u64())
+            let notes_zat = spendable_notes.iter().fold(0_u64, |total_zat, note| {
+                total_zat.saturating_add(note.value_zat.as_u64())
             });
             let spendable_zat = notes_zat.min(record.spendable_for_check_zat.as_u64());
             insert_hold(ledger, record, spendable_zat)
@@ -6569,7 +6569,7 @@ fn select_spendable_shielded_notes(
     target_height: BlockHeight,
 ) -> Result<Vec<crate::wallet::UnspentShieldedNoteRow>, StorageError> {
     let account_uuid = resolve_account_uuid(db, network, account_id)?;
-    let target = zcash_client_backend::data_api::wallet::TargetHeight::from(
+    let target_height = zcash_client_backend::data_api::wallet::TargetHeight::from(
         zcash_protocol::consensus::BlockHeight::from(target_height.as_u32()),
     );
     let received = zcash_client_backend::data_api::InputSource::select_spendable_notes(
@@ -6581,7 +6581,7 @@ fn select_spendable_shielded_notes(
             zcash_protocol::ShieldedPool::Orchard,
             zcash_protocol::ShieldedPool::Ironwood,
         ],
-        target,
+        target_height,
         ConfirmationsPolicy::default(),
         &[],
         LockFilter::Policy(&LockedInputPolicy::Exclude),
@@ -6620,9 +6620,9 @@ fn insert_hold(
         return Err(StorageError::HoldRequestConflict);
     }
 
-    let active_sum = sum_active_reservations(&tx, &account_uuid_bytes)?;
-    if active_sum.saturating_add(amount_zat.as_u64()) > spendable_zat {
-        let available_zat = Zatoshis::try_from(spendable_zat.saturating_sub(active_sum))
+    let active_zat = sum_active_reservations(&tx, &account_uuid_bytes)?;
+    if active_zat.saturating_add(amount_zat.as_u64()) > spendable_zat {
+        let available_zat = Zatoshis::try_from(spendable_zat.saturating_sub(active_zat))
             .unwrap_or_else(|_| Zatoshis::zero());
         return Err(StorageError::InsufficientFunds {
             required_zat: amount_zat,
