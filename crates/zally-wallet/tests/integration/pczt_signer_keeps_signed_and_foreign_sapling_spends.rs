@@ -3,14 +3,21 @@
 //!
 //! The PCZT spends account notes in both scopes, a zero-value account note, and another party's
 //! note. Proofs use the bundled Sapling parameters, so the round trip needs no parameters on
-//! the host.
+//! the host. A spend that names the account in one key field and contradicts it in another, or
+//! names both account scopes, fails signing whether or not it is signed and whatever note
+//! fields it omits.
 
 use std::convert::Infallible;
 
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use pczt::roles::{
-    creator::Creator, io_finalizer::IoFinalizer, prover::Prover, redactor::Redactor as Strip,
-    tx_extractor::TransactionExtractor, updater::Updater, verifier::Verifier,
+    creator::Creator,
+    io_finalizer::IoFinalizer,
+    prover::Prover,
+    redactor::{Redactor as Strip, sapling::SpendRedactor},
+    tx_extractor::TransactionExtractor,
+    updater::Updater,
+    verifier::Verifier,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use sapling::{
@@ -41,6 +48,8 @@ const PAYMENT_ZAT: u64 = 100_000;
 const FEE_ZAT: u64 = 20_000;
 const CHANGE_ZAT: u64 =
     ACCOUNT_EXTERNAL_ZAT + FOREIGN_ZAT + ACCOUNT_CHANGE_ZAT - PAYMENT_ZAT - FEE_ZAT;
+/// ZIP 317 fee for two Sapling spends and one output.
+const TWO_SPEND_FEE_ZAT: u64 = 10_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_signer_signs_its_own_sapling_spends_and_keeps_earlier_signatures()
@@ -143,17 +152,13 @@ async fn a_foreign_spend_carrying_its_own_key_without_a_witness_is_left_for_its_
     let foreign = SaplingParty::new(network, 0x7e)?;
     let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
     let copy = Redactor::new(network).export_for_signer(&original)?;
-    let foreign_keyed = with_proof_generation_keys(
-        &copy,
-        &[(spends.foreign, foreign.external_proof_generation_key())],
-    )?;
-    let foreign_keyed = PcztBytes::from_pczt(
-        Strip::new(foreign_keyed.parse()?)
-            .redact_sapling_with(|mut sapling| {
-                sapling.redact_spend(spends.foreign, |mut spend| spend.clear_witness());
-            })
-            .finish(),
-        network,
+    let foreign_keyed = with_redacted_spend(
+        &with_proof_generation_keys(
+            &copy,
+            &[(spends.foreign, foreign.external_proof_generation_key())],
+        )?,
+        spends.foreign,
+        |mut spend| spend.clear_witness(),
     )?;
 
     let response = Signer::new(network)
@@ -184,24 +189,7 @@ async fn an_account_spend_that_does_not_verify_fails_signing() -> Result<(), Tes
     let network = Network::regtest();
     let account = SaplingParty::new(network, 0x3c)?;
     let foreign = SaplingParty::new(network, 0x7e)?;
-    let signer = Signer::new(network);
     let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
-
-    let (foreign_note_under_account_key, _) = sapling_pczt(
-        network,
-        vec![(
-            account.viewing_key().fvk().clone(),
-            foreign.external_note(FOREIGN_ZAT, 4),
-        )],
-        vec![(foreign.external_address(), FOREIGN_ZAT - 10_000)],
-    )?;
-    let other_party_key_on_account_note = with_proof_generation_keys(
-        &original,
-        &[(
-            spends.account_external,
-            foreign.external_proof_generation_key(),
-        )],
-    )?;
     let foreign_witness = sapling_witnesses(&original)?
         .get(spends.foreign)
         .cloned()
@@ -215,21 +203,191 @@ async fn an_account_spend_that_does_not_verify_fails_signing() -> Result<(), Tes
         network,
     )?;
 
-    for (inconsistent, expected) in [
-        (foreign_note_under_account_key, "WrongFvkForNote"),
-        (other_party_key_on_account_note, "WrongFvkForNote"),
-        (account_note_with_foreign_witness, "InvalidNullifier"),
+    let outcome = Signer::new(network)
+        .sign_with_seed(account_note_with_foreign_witness, &account.seed)
+        .await;
+    assert!(
+        matches!(
+            &outcome,
+            Err(PcztError::UpstreamFailed { reason, is_retryable: false })
+                if reason.contains("InvalidNullifier")
+        ),
+        "expected InvalidNullifier, got {outcome:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsigned_spend_that_contradicts_the_account_fails_signing() -> Result<(), TestError> {
+    let network = Network::regtest();
+    let account = SaplingParty::new(network, 0x3c)?;
+    let foreign = SaplingParty::new(network, 0x7e)?;
+    let redactor = Redactor::new(network);
+    let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
+    let copy = redactor.export_for_signer(&original)?;
+    let keyed_copy = |spend, key| with_proof_generation_keys(&copy, &[(spend, key)]);
+    let (account_key_on_foreign_note, foreign_note) =
+        account_key_on_foreign_note_pczt(network, &account, &foreign)?;
+    let external_key_on_change_note = keyed_copy(
+        spends.account_change,
+        account.external_proof_generation_key(),
+    )?;
+
+    for (contradiction, inconsistent, spend) in [
+        (
+            "the account's randomized key on another party's note",
+            redactor.export_for_signer(&account_key_on_foreign_note)?,
+            foreign_note,
+        ),
+        (
+            "another key's proof-generation key on an account note",
+            keyed_copy(
+                spends.account_external,
+                foreign.external_proof_generation_key(),
+            )?,
+            spends.account_external,
+        ),
+        (
+            "the external-scope key on an internal-scope note",
+            external_key_on_change_note.clone(),
+            spends.account_change,
+        ),
+        (
+            "the internal-scope key on an external-scope note",
+            keyed_copy(
+                spends.account_external,
+                account.internal_proof_generation_key()?,
+            )?,
+            spends.account_external,
+        ),
     ] {
-        let outcome = signer.sign_with_seed(inconsistent, &account.seed).await;
-        assert!(
-            matches!(
-                &outcome,
-                Err(PcztError::UpstreamFailed { reason, is_retryable: false })
-                    if reason.contains(expected)
+        for (note_fields, signer_copy) in [
+            ("every note field", inconsistent.clone()),
+            (
+                "no note value",
+                with_redacted_spend(&inconsistent, spend, |mut spend| spend.clear_value())?,
             ),
-            "expected {expected}, got {outcome:?}"
-        );
+            (
+                "no note seed",
+                with_redacted_spend(&inconsistent, spend, |mut spend| spend.clear_rseed())?,
+            ),
+        ] {
+            let case = format!("{contradiction} with {note_fields}");
+            assert_contradiction_fails_signing(signer_copy, &account, spend, &case).await;
+        }
     }
+
+    let foreign_response = Signer::new(network)
+        .sign_with_seed(external_key_on_change_note, &foreign.seed)
+        .await?;
+    let foreign_signed = sapling_spends(&foreign_response)?;
+    assert!(
+        foreign_signed[spends.foreign].signature.is_some(),
+        "the other party still signs its own spend"
+    );
+    assert!(
+        spends
+            .account()
+            .iter()
+            .all(|&index| foreign_signed[index].signature.is_none())
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_spend_that_contradicts_the_account_fails_signing() -> Result<(), TestError> {
+    let network = Network::regtest();
+    let account = SaplingParty::new(network, 0x3c)?;
+    let foreign = SaplingParty::new(network, 0x7e)?;
+    let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
+    let account_response = Signer::new(network)
+        .sign_with_seed(
+            Redactor::new(network).export_for_signer(&original)?,
+            &account.seed,
+        )
+        .await?;
+    let account_signed = sapling_spends(&account_response)?;
+    assert!(
+        spends
+            .account()
+            .iter()
+            .all(|&index| account_signed[index].signature.is_some())
+    );
+
+    for (contradiction, proof_generation_key, spend) in [
+        (
+            "another key's proof-generation key on an account note",
+            foreign.external_proof_generation_key(),
+            spends.account_external,
+        ),
+        (
+            "the external-scope key on an internal-scope note",
+            account.external_proof_generation_key(),
+            spends.account_change,
+        ),
+        (
+            "the internal-scope key on an external-scope note",
+            account.internal_proof_generation_key()?,
+            spends.account_zero_zat,
+        ),
+    ] {
+        let inconsistent =
+            with_proof_generation_keys(&account_response, &[(spend, proof_generation_key)])?;
+        let case = format!("signed spend with {contradiction}");
+        assert_contradiction_fails_signing(inconsistent, &account, spend, &case).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_spend_without_its_recipient_is_signed_only_with_its_own_key()
+-> Result<(), TestError> {
+    let network = Network::regtest();
+    let account = SaplingParty::new(network, 0x3c)?;
+    let foreign = SaplingParty::new(network, 0x7e)?;
+    let signer = Signer::new(network);
+    let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
+    let without_recipient = with_redacted_spend(
+        &Redactor::new(network).export_for_signer(&original)?,
+        spends.account_change,
+        |mut spend| spend.clear_recipient(),
+    )?;
+
+    let outcome = signer
+        .sign_with_seed(without_recipient.clone(), &account.seed)
+        .await;
+    let expected = format!(
+        "sapling spend {} names the account's keys but carries neither its recipient nor a \
+         proof-generation key",
+        spends.account_change
+    );
+    assert!(
+        matches!(
+            &outcome,
+            Err(PcztError::UpstreamFailed { reason, is_retryable: false })
+                if reason.contains(&expected)
+        ),
+        "nothing selects the scope of the key to derive: expected {expected:?}, got {outcome:?}"
+    );
+
+    let keyed = with_proof_generation_keys(
+        &without_recipient,
+        &[(
+            spends.account_change,
+            account.internal_proof_generation_key()?,
+        )],
+    )?;
+    let response = signer.sign_with_seed(keyed, &account.seed).await?;
+    let response_spends = sapling_spends(&response)?;
+    assert!(
+        spends
+            .account()
+            .iter()
+            .all(|&index| response_spends[index].signature.is_some()),
+        "the spend's own key selects its scope"
+    );
+    assert!(response_spends[spends.account_change].has_proof_generation_key);
+    assert!(response_spends[spends.foreign].signature.is_none());
     Ok(())
 }
 
@@ -349,6 +507,34 @@ fn two_party_sapling_pczt(
     ))
 }
 
+/// An IO-finalized PCZT spending an account note and, under the account's viewing key, the
+/// foreign party's note, returned with the bundle index of the foreign note's spend.
+fn account_key_on_foreign_note_pczt(
+    network: Network,
+    account: &SaplingParty,
+    foreign: &SaplingParty,
+) -> Result<(PcztBytes, usize), TestError> {
+    let account_viewing_key = account.viewing_key().fvk().clone();
+    let (pczt, positions) = sapling_pczt(
+        network,
+        vec![
+            (
+                account_viewing_key.clone(),
+                account.external_note(ACCOUNT_EXTERNAL_ZAT, 1),
+            ),
+            (account_viewing_key, foreign.external_note(FOREIGN_ZAT, 4)),
+        ],
+        vec![(
+            foreign.external_address(),
+            ACCOUNT_EXTERNAL_ZAT + FOREIGN_ZAT - TWO_SPEND_FEE_ZAT,
+        )],
+    )?;
+    let &[_, foreign_note] = positions.as_slice() else {
+        return Err(TestError::fixture("the PCZT has two Sapling spends"));
+    };
+    Ok((pczt, foreign_note))
+}
+
 fn note_to(recipient: PaymentAddress, amount_zat: u64, rseed_byte: u8) -> Note {
     recipient.create_note(
         NoteValue::from_raw(amount_zat),
@@ -459,6 +645,40 @@ fn with_proof_generation_keys(
         .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .finish();
     Ok(PcztBytes::from_pczt(keyed, network)?)
+}
+
+fn with_redacted_spend(
+    pczt: &PcztBytes,
+    index: usize,
+    redact: impl FnOnce(SpendRedactor<'_>),
+) -> Result<PcztBytes, TestError> {
+    let redacted = Strip::new(pczt.parse()?)
+        .redact_sapling_with(|mut sapling| sapling.redact_spend(index, redact))
+        .finish();
+    Ok(PcztBytes::from_pczt(redacted, pczt.network())?)
+}
+
+/// Asserts that `account` refuses to sign `pczt` because its spend at `spend` names the
+/// account's keys and contradicts them.
+async fn assert_contradiction_fails_signing(
+    pczt: PcztBytes,
+    account: &SaplingParty,
+    spend: usize,
+    case: &str,
+) {
+    let outcome = Signer::new(pczt.network())
+        .sign_with_seed(pczt, &account.seed)
+        .await;
+    let expected =
+        format!("sapling spend {spend} names the account's keys but does not match them");
+    assert!(
+        matches!(
+            &outcome,
+            Err(PcztError::UpstreamFailed { reason, is_retryable: false })
+                if reason.contains(&expected)
+        ),
+        "{case}: expected {expected:?}, got {outcome:?}"
+    );
 }
 
 /// Proves the PCZT with each spend owner's proof-generation key and extracts the transaction,

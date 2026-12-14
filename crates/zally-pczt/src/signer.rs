@@ -9,8 +9,8 @@
 //! A Sapling spend or an Orchard or Ironwood action that already carries a signature keeps it,
 //! and so does a transparent input whose key has already signed it validly.
 //! An unsigned Sapling spend the account controls but that lacks a proof-generation key
-//! receives the owning scope's key so the upstream signer can check its nullifier. The key is
-//! removed again before the PCZT is returned.
+//! receives the key of the scope its recipient names, so the upstream signer can check its
+//! nullifier. The key is removed again before the PCZT is returned.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -23,11 +23,12 @@ use pczt::roles::{
     signer::Signer as UpstreamSigner,
     updater::Updater,
     verifier::{
-        OrchardError as OrchardVerifierError, TransparentError as TransparentVerifierError,
-        Verifier,
+        OrchardError as OrchardVerifierError, SaplingError as SaplingVerifierError,
+        TransparentError as TransparentVerifierError, Verifier,
     },
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use sapling::ProofGenerationKey;
 use sapling::zip32::ExtendedSpendingKey;
 use secp256k1::{Message, PublicKey, SecretKey, ecdsa};
 use zally_core::{Network, TransparentGapLimit};
@@ -35,10 +36,13 @@ use zally_keys::SeedMaterial;
 use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{AccountPrivKey, NonHardenedChildIndex};
+use zip32::Scope;
 
 use crate::bytes::PcztBytes;
 use crate::error::PcztError;
-use crate::sapling_keys::{account_proof_generation_key, is_account_spend};
+use crate::sapling_keys::{
+    SaplingSpendOwnership, sapling_spend_ownership, scope_proof_generation_key,
+};
 
 /// Maximum number of non-hardened child indices to enumerate per scope when matching
 /// transparent inputs to wallet-owned keys.
@@ -79,22 +83,26 @@ impl Signer {
     /// any spend in the PCZT.
     ///
     /// The signer preserves existing shielded signatures for combination. Extraction
-    /// verifies them. For Orchard and Ironwood, the signing account must match every
-    /// available ownership field if it matches any. These fields are the full viewing
-    /// key, the spent note's recipient, and the randomized verification key when its
-    /// randomizer is present. Contradictions return [`PcztError::UpstreamFailed`]
+    /// verifies them. The signing account must match every available ownership field of a
+    /// spend if it matches any, whether or not the spend is signed. For Orchard and Ironwood
+    /// these fields are the full viewing key, the spent note's recipient, and the randomized
+    /// verification key when its randomizer is present. For Sapling they are the
+    /// proof-generation key, the spent note's recipient, and the randomized verification key
+    /// when its randomizer is present, and the recipient and proof-generation key must name
+    /// the same account scope. Contradictions return [`PcztError::UpstreamFailed`]
     /// (`not_retryable`). Spends belonging to other keys are left to their signers.
     ///
     /// The signer verifies existing transparent signatures for its own keys because
     /// extraction does not check them. It keeps valid signatures byte for byte and
     /// replaces invalid ones. This preserves signatures made with a randomized nonce.
     ///
-    /// An unsigned Sapling spend the account controls is signed only after its nullifier checks
-    /// out against the account's keys, which needs the spend's witness. A spend without a
-    /// proof-generation key, such as one in a [`crate::Redactor`] copy, is checked with the
-    /// account's key, and the returned PCZT omits that key again. An account spend that fails
-    /// the check returns [`PcztError::UpstreamFailed`] (`not_retryable`) instead of being
-    /// skipped.
+    /// When an unsigned Sapling spend the account controls carries its note's recipient,
+    /// value, and seed, it is signed only after its nullifier checks out against the
+    /// account's keys, which needs the spend's witness. A spend without a proof-generation
+    /// key, such as one in a [`crate::Redactor`] copy, is checked with the account's key for
+    /// the scope its recipient names, and the returned PCZT omits that key again. An account
+    /// spend with neither a proof-generation key nor a recipient, or that fails the check,
+    /// returns [`PcztError::UpstreamFailed`] (`not_retryable`) instead of being skipped.
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -161,31 +169,61 @@ struct AccountSaplingSpends {
     keyed: Vec<usize>,
 }
 
-/// Finds the Sapling spends the account controls and sets the owning scope's proof-generation
-/// key on each unsigned one that lacks a key, so the upstream signer can check its nullifier.
+/// Finds the Sapling spends the account controls and sets the proof-generation key of the scope
+/// its recipient names on each unsigned one that lacks a key, so the upstream signer can check
+/// its nullifier.
+///
+/// A spend that names the account in one key field and contradicts it in another is an error,
+/// whether or not it is signed. So is an unsigned account spend that carries neither a
+/// proof-generation key nor the recipient that selects the scope of the key to derive.
 fn key_account_sapling_spends(
     pczt: Pczt,
     sapling_key: &ExtendedSpendingKey,
 ) -> Result<(Pczt, AccountSaplingSpends), PcztError> {
     let mut account_spends = AccountSaplingSpends::default();
-    let keyed = Updater::new(pczt)
-        .update_sapling_with(|mut updater| {
-            let mut missing_keys = Vec::new();
-            for (index, spend) in updater.bundle().spends().iter().enumerate() {
-                if !is_account_spend(spend, sapling_key) {
-                    continue;
-                }
-                if spend.spend_auth_sig().is_some() {
-                    account_spends.signed_count += 1;
-                    continue;
-                }
+    let mut missing_keys = Vec::new();
+    let pczt = Verifier::new(pczt)
+        .with_sapling(|bundle| {
+            for (index, spend) in bundle.spends().iter().enumerate() {
+                let scope = match sapling_spend_ownership(spend, sapling_key) {
+                    SaplingSpendOwnership::Foreign => continue,
+                    SaplingSpendOwnership::Inconsistent => {
+                        return Err(SaplingVerifierError::Custom(PcztError::UpstreamFailed {
+                            reason: format!(
+                                "sapling spend {index} names the account's keys but does not \
+                                 match them"
+                            ),
+                            is_retryable: false,
+                        }));
+                    }
+                    SaplingSpendOwnership::Account { .. } if spend.spend_auth_sig().is_some() => {
+                        account_spends.signed_count += 1;
+                        continue;
+                    }
+                    SaplingSpendOwnership::Account { scope } => scope,
+                };
                 account_spends.unsigned.push(index);
-                if spend.proof_generation_key().is_none()
-                    && let Some(key) = account_proof_generation_key(spend, sapling_key)
-                {
+                if spend.proof_generation_key().is_none() {
+                    let key = derive_spend_proof_generation_key(index, scope, sapling_key)
+                        .map_err(SaplingVerifierError::Custom)?;
                     missing_keys.push((index, key));
                 }
             }
+            Ok(())
+        })
+        .map_err(|err| match err {
+            SaplingVerifierError::Custom(err) => err,
+            SaplingVerifierError::Parser(err) => PcztError::ParseFailed {
+                reason: format!("sapling bundle parse failed: {err:?}"),
+            },
+            SaplingVerifierError::Verifier(err) => PcztError::UpstreamFailed {
+                reason: format!("sapling bundle read failed: {err:?}"),
+                is_retryable: false,
+            },
+        })?
+        .finish();
+    let keyed = Updater::new(pczt)
+        .update_sapling_with(|mut updater| {
             for (index, proof_generation_key) in missing_keys {
                 updater.update_spend_with(index, |mut spend| {
                     spend.set_proof_generation_key(proof_generation_key)
@@ -200,6 +238,26 @@ fn key_account_sapling_spends(
         })?
         .finish();
     Ok((keyed, account_spends))
+}
+
+/// Derives the proof-generation key for the unsigned account spend at `index`, in the `scope`
+/// its recipient names.
+fn derive_spend_proof_generation_key(
+    index: usize,
+    scope: Option<Scope>,
+    sapling_key: &ExtendedSpendingKey,
+) -> Result<ProofGenerationKey, PcztError> {
+    let scope = scope.ok_or_else(|| PcztError::UpstreamFailed {
+        reason: format!(
+            "sapling spend {index} names the account's keys but carries neither its recipient \
+             nor a proof-generation key"
+        ),
+        is_retryable: false,
+    })?;
+    scope_proof_generation_key(sapling_key, scope).ok_or_else(|| PcztError::UpstreamFailed {
+        reason: "sapling internal-scope key derivation failed".to_owned(),
+        is_retryable: false,
+    })
 }
 
 fn remove_sapling_proof_generation_keys(pczt: Pczt, keyed_spends: &[usize]) -> Pczt {

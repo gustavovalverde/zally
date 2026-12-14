@@ -22,47 +22,62 @@ pub(crate) fn owned_proof_generation_key(
     }
 }
 
-/// Returns the proof-generation key that checks an account spend's nullifier.
-///
-/// Change and shielded notes belong to the internal scope, whose nullifier key differs from the
-/// external one. Any other spend gets the external key, so a note the account did not receive
-/// fails the nullifier check. Both scopes share the spend authorizing key.
-pub(crate) fn account_proof_generation_key(
-    spend: &Spend,
-    account_key: &ExtendedSpendingKey,
-) -> Option<ProofGenerationKey> {
-    let viewing_key = account_key.to_diversifiable_full_viewing_key();
-    let scope = spend
-        .recipient()
-        .as_ref()
-        .and_then(|recipient| receiving_scope(recipient, &viewing_key))
-        .unwrap_or(Scope::External);
-    scope_proof_generation_key(account_key, scope)
+/// How a Sapling spend relates to the account's keys.
+pub(crate) enum SaplingSpendOwnership {
+    /// Nothing in the spend names the account, as for another party's or a dummy spend.
+    Foreign,
+    /// The spend names the account, and every key field it carries agrees with the account.
+    /// `scope` is the account scope its recipient or proof-generation key names, if either is
+    /// present.
+    Account { scope: Option<Scope> },
+    /// The spend names the account in one key field and contradicts it in another, or its
+    /// recipient and proof-generation key name different account scopes.
+    Inconsistent,
 }
 
-/// Whether `spend` claims the account's authority.
+/// Classifies `spend` by the key fields it carries: the randomized verification key that its
+/// randomizer derives from the account's key, its note's recipient, and its proof-generation key.
 ///
-/// A spend claims it when its randomized verification key derives from the account's spend
-/// authorizing key, the account received its note, or it carries one of the account's
-/// proof-generation keys. Another party's spend and a dummy spend claim none of these. A claim
-/// does not make the spend consistent; the upstream signer checks that before signing.
-pub(crate) fn is_account_spend(spend: &Spend, account_key: &ExtendedSpendingKey) -> bool {
+/// A redacted field is no evidence either way. Both scopes share the spend authorizing key, so
+/// only the recipient and the proof-generation key name a scope.
+pub(crate) fn sapling_spend_ownership(
+    spend: &Spend,
+    account_key: &ExtendedSpendingKey,
+) -> SaplingSpendOwnership {
     let viewing_key = account_key.to_diversifiable_full_viewing_key();
-    let external = &viewing_key.fvk().vk;
-    let internal = viewing_key.to_internal_fvk().vk;
-    let has_account_randomized_key = spend
-        .alpha()
-        .as_ref()
-        .is_some_and(|alpha| external.ak().randomize(alpha) == *spend.rk());
-    let is_account_recipient = spend
+    let recipient_scope = spend
         .recipient()
         .as_ref()
-        .is_some_and(|recipient| receiving_scope(recipient, &viewing_key).is_some());
-    let has_account_proof_key = spend.proof_generation_key().as_ref().is_some_and(|key| {
-        let spend_viewing_key = key.to_viewing_key();
-        spend_viewing_key == *external || spend_viewing_key == internal
-    });
-    has_account_randomized_key || is_account_recipient || has_account_proof_key
+        .map(|recipient| receiving_scope(recipient, &viewing_key));
+    let proof_key_scope = spend
+        .proof_generation_key()
+        .as_ref()
+        .map(|key| proof_generation_key_scope(key, &viewing_key));
+    let key_fields = [
+        spend
+            .alpha()
+            .as_ref()
+            .map(|alpha| viewing_key.fvk().vk.ak().randomize(alpha) == *spend.rk()),
+        recipient_scope.map(|scope| scope.is_some()),
+        proof_key_scope.map(|scope| scope.is_some()),
+    ];
+    let has_matching_field = key_fields.contains(&Some(true));
+    let has_conflicting_field = key_fields.contains(&Some(false));
+    match (
+        has_matching_field,
+        has_conflicting_field,
+        recipient_scope.flatten(),
+        proof_key_scope.flatten(),
+    ) {
+        (false, ..) => SaplingSpendOwnership::Foreign,
+        (true, true, ..) => SaplingSpendOwnership::Inconsistent,
+        (true, false, Some(recipient), Some(proof_key)) if recipient != proof_key => {
+            SaplingSpendOwnership::Inconsistent
+        }
+        (true, false, recipient, proof_key) => SaplingSpendOwnership::Account {
+            scope: recipient.or(proof_key),
+        },
+    }
 }
 
 fn receiving_scope(
@@ -80,7 +95,21 @@ fn receiving_scope(
         })
 }
 
-fn scope_proof_generation_key(
+fn proof_generation_key_scope(
+    key: &ProofGenerationKey,
+    viewing_key: &DiversifiableFullViewingKey,
+) -> Option<Scope> {
+    let spend_viewing_key = key.to_viewing_key();
+    if spend_viewing_key == viewing_key.fvk().vk {
+        Some(Scope::External)
+    } else if spend_viewing_key == viewing_key.to_internal_fvk().vk {
+        Some(Scope::Internal)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn scope_proof_generation_key(
     account_key: &ExtendedSpendingKey,
     scope: Scope,
 ) -> Option<ProofGenerationKey> {
@@ -132,7 +161,10 @@ mod tests {
         for dummy in bundle.spends() {
             assert_eq!(dummy.value().map(|zat| zat.inner()), Some(0));
             assert!(dummy.proof_generation_key().is_some());
-            assert!(!is_account_spend(dummy, &account_key));
+            assert!(matches!(
+                sapling_spend_ownership(dummy, &account_key),
+                SaplingSpendOwnership::Foreign
+            ));
             assert!(owned_proof_generation_key(dummy, &account_key).is_none());
         }
         Ok(())
