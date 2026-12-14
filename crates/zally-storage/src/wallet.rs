@@ -35,6 +35,7 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_client_backend::zip321::TransactionRequest;
 use zcash_keys::address::UnifiedAddress;
+use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::ShieldedPool;
 use zip32::DiversifierIndex;
 
@@ -855,6 +856,22 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// [`StorageKind::Custom`]; first-party implementations override.
     fn kind(&self) -> StorageKind {
         StorageKind::Custom
+    }
+
+    /// Loads the Sapling proving parameters this storage proves and verifies with.
+    ///
+    /// `Wallet::prove_pczt` calls this only when it creates a Sapling proof. The default reads
+    /// `sapling-spend.params` and `sapling-output.params` from the platform-default parameter
+    /// directory. [`Sqlite`](crate::Sqlite) does the same unless paths were configured through
+    /// `SqliteOptions::with_sapling_proving_parameters`; it then reads only those files and
+    /// never falls back to the default directory. Both check each file's size and `BLAKE2b`
+    /// digest before loading it, and read about 50 MB on every call.
+    ///
+    /// `requires_operator`: fails with [`StorageError::ProverUnavailable`] when a file is
+    /// missing, unreadable, or not the expected parameters. The wallet reports any failure of
+    /// this method as `PcztError::ProverUnavailable`.
+    fn resolve_sapling_prover(&self) -> Result<LocalTxProver, StorageError> {
+        crate::sqlite::resolve_sapling_prover(None)
     }
 
     /// Scans `request.blocks` into the wallet, persisting decrypted notes and updating the

@@ -10,16 +10,19 @@
 //! The UFVK wallet tracks the funded account of a seeded wallet on the same mock chain. Its
 //! only note is the internal-scope Sapling note the seeded wallet shielded into, so a PCZT it
 //! proposes needs that scope's proof-generation key. The seeded wallet stands in for the
-//! trusted prover. Sapling proof creation needs the proving parameters in the
-//! platform-default location; without them, the seeded proof stops at
-//! `PcztError::ProverUnavailable`.
+//! trusted prover, and proves with the Sapling parameters its storage is configured with.
+//!
+//! A seeded wallet whose configured Sapling parameter file is missing or corrupt refuses to
+//! prove its own Sapling spend with `PcztError::ProverUnavailable` and keeps the inputs held,
+//! even when the platform-default location holds valid parameters. A PCZT whose Sapling proofs
+//! are all present, or one that fails a check, loads no parameters and gets its usual answer.
 
 use std::convert::Infallible;
 
-use pczt::roles::verifier::Verifier;
+use pczt::roles::{redactor::Redactor, verifier::Verifier};
 use zally_chain::UnmineableReason;
 use zally_core::{AccountId, BlockHeight, Network, PaymentRecipient};
-use zally_keys::SeedMaterial;
+use zally_keys::{AgeFileSealing, AgeFileSealingOptions, SeedMaterial};
 use zally_pczt::{PcztBytes, PcztError, Prover};
 use zally_storage::{Sqlite, SqliteOptions};
 use zally_testkit::TempWalletPath;
@@ -191,15 +194,7 @@ async fn a_ufvk_wallet_keeps_its_sapling_inputs_held_until_a_trusted_prover_prov
         );
     }
 
-    let proven = match base.wallet.prove_pczt(&created).await {
-        Ok(proven) => proven,
-        Err(WalletError::Pczt(PcztError::ProverUnavailable)) => {
-            wallet.abandon_pczt(&created).await?;
-            wallet.propose_pczt(payment, None).await?;
-            return Ok(());
-        }
-        Err(other) => return Err(other.into()),
-    };
+    let proven = base.wallet.prove_pczt(&created).await?;
     assert!(
         Prover::new(network).prove(proven.clone()).await.is_ok(),
         "the seed's internal-scope key proves the spend the UFVK wallet could not"
@@ -212,6 +207,80 @@ async fn a_ufvk_wallet_keeps_its_sapling_inputs_held_until_a_trusted_prover_prov
 
     wallet.abandon_pczt(&created).await?;
     wallet.propose_pczt(payment, None).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_refuses_to_prove_with_missing_or_corrupt_configured_sapling_parameters()
+-> Result<(), TestError> {
+    let funded = spendable_sapling_chain().await?;
+    let base = &funded.base;
+    let payment = self_payment(&base.wallet, base.account_id).await?;
+    let created = base.wallet.propose_pczt(payment.clone(), None).await?;
+    let proven = base.wallet.prove_pczt(&created).await?;
+    let anchorless = PcztBytes::from_pczt(
+        Redactor::new(created.parse()?)
+            .redact_sapling_with(|mut sapling| sapling.clear_anchor())
+            .finish(),
+        base.network,
+    )?;
+
+    let FundedChain { base, .. } = funded;
+    let ChainWallet {
+        temp,
+        wallet,
+        storage,
+        network,
+        ..
+    } = base;
+    drop((wallet, storage));
+    let spend_path = temp.dir().join(zcash_proofs::SAPLING_SPEND_NAME);
+    let output_path = temp.dir().join(zcash_proofs::SAPLING_OUTPUT_NAME);
+    let corrupt_output_path = temp.dir().join("corrupt-sapling-output.params");
+    std::fs::write(&corrupt_output_path, b"not Sapling output parameters")
+        .map_err(FixtureError::from)?;
+
+    for (spend, output, label) in [
+        (
+            temp.dir().join("missing-sapling-spend.params"),
+            output_path,
+            "missing spend file",
+        ),
+        (spend_path, corrupt_output_path, "corrupt output file"),
+    ] {
+        let storage = Sqlite::new(
+            SqliteOptions::for_network(network, temp.db_path())
+                .with_sapling_proving_parameters(spend, output),
+        );
+        let sealing = AgeFileSealing::new(AgeFileSealingOptions::at_path(temp.seed_path()));
+        let (wallet, _) = Wallet::builder(network, sealing, storage).open().await?;
+
+        let refused = wallet.prove_pczt(&created).await;
+        assert!(
+            matches!(
+                refused,
+                Err(WalletError::Pczt(PcztError::ProverUnavailable))
+            ),
+            "{label}: {refused:?}"
+        );
+        assert!(
+            is_note_held(&wallet, &payment).await?,
+            "{label}: the refused PCZT keeps holding the wallet's only note"
+        );
+        assert!(
+            wallet.prove_pczt(&proven).await.is_ok(),
+            "{label}: a PCZT whose Sapling proofs are all present loads no parameters"
+        );
+        let unprovable = wallet.prove_pczt(&anchorless).await;
+        assert!(
+            matches!(
+                unprovable,
+                Err(WalletError::Pczt(PcztError::UpstreamFailed { .. }))
+            ),
+            "{label}: a PCZT that fails a check is refused before parameters load: \
+             {unprovable:?}"
+        );
+    }
     Ok(())
 }
 

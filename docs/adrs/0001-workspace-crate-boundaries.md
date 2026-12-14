@@ -41,6 +41,8 @@ PCZT (Partially Created Zcash Transaction) is the boundary between transaction p
 
 `zally-pczt` is a peer crate so signer-only integrations can depend on PCZT and key material without importing wallet sync, storage, chain clients, or send orchestration.
 
+The wallet supplies its storage backend's Sapling prover to the PCZT role on demand. This keeps parameter selection consistent across ordinary and externally signed payments. `WalletStorage::resolve_sapling_prover` defaults to the platform's parameter directory so existing backends can keep that behavior. A standalone prover can use `Prover::with_sapling_prover` without depending on storage. Neither the wallet nor the role loads parameters for a proof that is already complete.
+
 The wallet host retains the original proposal and its lock-owner token. `Redactor::export_for_signer` gives a trusted signer a copy without that token, global proposal metadata, or Sapling proof-generation keys. The copy keeps the information required to verify each unsigned spend, including its Sapling witness where applicable. This can reveal account activity and note positions. The host must trust the signer with viewing authority and protect the exchange in both directions.
 
 The host combines the response with the retained original before extraction. It can still abandon the proposal if the signer declines. A complete transaction can be broadcast independently, so the host must rule out submission elsewhere before releasing those inputs. See [the external signing runbook](../runbooks/sweep-with-pczt.md).
@@ -96,3 +98,4 @@ Per [Public interfaces](../architecture/public-interfaces.md):
 ## Revision history
 
 - 2026-12-14. The PCZT boundary specifies which material stays with the wallet host and which the external signer receives.
+- 2026-12-14. Wallet PCZT proving uses the storage backend's Sapling parameters. The standalone role accepts a loader without a storage dependency.

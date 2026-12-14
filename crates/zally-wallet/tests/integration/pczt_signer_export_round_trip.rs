@@ -6,9 +6,9 @@
 //!
 //! The wallet runs on the [`ironwood_note_fixtures`](super::ironwood_note_fixtures) chain, or
 //! on the [`reorg_fixtures`](super::reorg_fixtures) chain to spend a Sapling note. The remote
-//! signer is simulated with [`Signer`] over the same seed. Sapling proof creation needs the
-//! proving parameters in the platform-default location; without them, the Sapling round trip
-//! stops at `PcztError::ProverUnavailable` after signing and combining.
+//! signer is simulated with [`Signer`] over the same seed. The Sapling chain's wallet proves
+//! with the Sapling parameters its storage is configured with, so the Sapling round trip
+//! proves, extracts, and submits whether or not the platform-default location holds any.
 
 use std::convert::Infallible;
 
@@ -190,11 +190,7 @@ async fn a_remote_signer_authorizes_a_funded_sapling_spend() -> Result<(), TestE
     );
 
     let authorized = Combiner::new().combine(vec![original, signer_response])?;
-    let proven = match base.wallet.prove_pczt(&authorized).await {
-        Ok(proven) => proven,
-        Err(WalletError::Pczt(PcztError::ProverUnavailable)) => return Ok(()),
-        Err(other) => return Err(other.into()),
-    };
+    let proven = base.wallet.prove_pczt(&authorized).await?;
     let signed_view = Redactor::new(network).export_for_signer(&proven)?;
     assert!(
         sapling_spend_fields(&signed_view)?
@@ -223,11 +219,7 @@ async fn a_sapling_spend_proven_before_signing_is_not_exported() -> Result<(), T
     let (funded, payment) = wallet_with_spendable_sapling_note().await?;
     let base = &funded.base;
     let original = base.wallet.propose_pczt(payment, None).await?;
-    let proven = match base.wallet.prove_pczt(&original).await {
-        Ok(proven) => proven,
-        Err(WalletError::Pczt(PcztError::ProverUnavailable)) => return Ok(()),
-        Err(other) => return Err(other.into()),
-    };
+    let proven = base.wallet.prove_pczt(&original).await?;
 
     assert!(matches!(
         Redactor::new(base.network).export_for_signer(&proven),

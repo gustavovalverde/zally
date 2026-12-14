@@ -141,7 +141,7 @@ enum WalletDbState {
 }
 
 #[derive(Clone, Debug)]
-struct SaplingProvingParameterPaths {
+pub(crate) struct SaplingProvingParameterPaths {
     spend: PathBuf,
     output: PathBuf,
 }
@@ -194,33 +194,38 @@ impl SqliteOptions {
     }
 
     fn resolve_sapling_prover(&self) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
-        let paths = self
-            .sapling_proving_parameter_paths
-            .clone()
-            .or_else(|| {
-                zcash_proofs::default_params_folder().map(|directory| {
-                    SaplingProvingParameterPaths {
-                        spend: directory.join(zcash_proofs::SAPLING_SPEND_NAME),
-                        output: directory.join(zcash_proofs::SAPLING_OUTPUT_NAME),
-                    }
-                })
-            })
-            .ok_or(StorageError::ProverUnavailable)?;
-        let spend_bytes = validated_sapling_parameter_bytes(
-            &paths.spend,
-            SAPLING_SPEND_PARAMETER_SIZE_BYTES,
-            SAPLING_SPEND_PARAMETER_BLAKE2B_HEX,
-        )?;
-        let output_bytes = validated_sapling_parameter_bytes(
-            &paths.output,
-            SAPLING_OUTPUT_PARAMETER_SIZE_BYTES,
-            SAPLING_OUTPUT_PARAMETER_BLAKE2B_HEX,
-        )?;
-        Ok(zcash_proofs::prover::LocalTxProver::from_bytes(
-            &spend_bytes,
-            &output_bytes,
-        ))
+        resolve_sapling_prover(self.sapling_proving_parameter_paths.as_ref())
     }
+}
+
+/// Loads Sapling proving parameters from `configured_paths`, or from the platform-default
+/// parameter directory when none are configured, after checking each file's size and digest.
+pub(crate) fn resolve_sapling_prover(
+    configured_paths: Option<&SaplingProvingParameterPaths>,
+) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
+    let paths = configured_paths
+        .cloned()
+        .or_else(|| {
+            zcash_proofs::default_params_folder().map(|directory| SaplingProvingParameterPaths {
+                spend: directory.join(zcash_proofs::SAPLING_SPEND_NAME),
+                output: directory.join(zcash_proofs::SAPLING_OUTPUT_NAME),
+            })
+        })
+        .ok_or(StorageError::ProverUnavailable)?;
+    let spend_bytes = validated_sapling_parameter_bytes(
+        &paths.spend,
+        SAPLING_SPEND_PARAMETER_SIZE_BYTES,
+        SAPLING_SPEND_PARAMETER_BLAKE2B_HEX,
+    )?;
+    let output_bytes = validated_sapling_parameter_bytes(
+        &paths.output,
+        SAPLING_OUTPUT_PARAMETER_SIZE_BYTES,
+        SAPLING_OUTPUT_PARAMETER_BLAKE2B_HEX,
+    )?;
+    Ok(zcash_proofs::prover::LocalTxProver::from_bytes(
+        &spend_bytes,
+        &output_bytes,
+    ))
 }
 
 fn validated_sapling_parameter_bytes(
@@ -1632,6 +1637,10 @@ impl WalletStorage for Sqlite {
 
     fn kind(&self) -> crate::wallet::StorageKind {
         crate::wallet::StorageKind::Sqlite
+    }
+
+    fn resolve_sapling_prover(&self) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
+        self.options.resolve_sapling_prover()
     }
 
     async fn scan_blocks(

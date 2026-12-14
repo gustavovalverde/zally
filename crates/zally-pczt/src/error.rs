@@ -71,11 +71,12 @@ pub enum PcztError {
 
     /// Sapling prover/verifying parameters are not available on disk.
     ///
-    /// `requires_operator`: download the Sapling spend/output parameters into the
+    /// `requires_operator`: fix the Sapling spend/output parameter files the prover was
+    /// configured with, or, when none were configured, download them into the
     /// platform-default `ZcashParams` directory.
     #[error(
-        "Sapling parameters are not available; install sapling-spend.params and \
-         sapling-output.params into the platform-default location"
+        "Sapling parameters are not available; provide valid sapling-spend.params and \
+         sapling-output.params at the configured paths or the platform-default location"
     )]
     ProverUnavailable,
 

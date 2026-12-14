@@ -100,6 +100,12 @@ impl Wallet {
     /// and any supplied keys before unsealing its seed to supply missing keys. A fully
     /// proven Sapling bundle keeps its redactions.
     ///
+    /// Sapling proofs use the parameters the wallet's storage resolves through
+    /// [`WalletStorage::resolve_sapling_prover`](zally_storage::WalletStorage::resolve_sapling_prover),
+    /// such as the paths configured on `SqliteOptions`. The wallet loads them only when it
+    /// creates a Sapling proof, after the checks above pass, so a PCZT whose Sapling proofs
+    /// are all present, or one with no Sapling spends or outputs, needs no parameters.
+    ///
     /// The returned PCZT remains unsigned unless it was already signed. For the local
     /// single-key path, call [`Wallet::prove_pczt`] and [`Wallet::sign_pczt`] before
     /// [`Wallet::extract_and_submit_pczt`]. Separating these roles keeps the API aligned
@@ -114,13 +120,16 @@ impl Wallet {
     /// [`WalletError::SpendingKeyUnavailable`] and keeps the inputs held. Have a trusted
     /// prover with the required key complete the proof before extraction.
     ///
-    /// `requires_operator` on missing Sapling proving parameters; `not_retryable` on
-    /// malformed PCZT contents, an unmineable PCZT, or a missing spending key; `retryable` on
-    /// transient sealing I/O.
+    /// `requires_operator` with [`PcztError::ProverUnavailable`] when those parameters are
+    /// missing or invalid, and the inputs stay held; `not_retryable` on malformed PCZT
+    /// contents, an unmineable PCZT, or a missing spending key; `retryable` on transient
+    /// sealing I/O.
     pub async fn prove_pczt(&self, pczt: &PcztBytes) -> Result<PcztBytes, WalletError> {
         validate_pczt_network(pczt.network(), self.network())?;
         self.reject_unmineable_pczt(pczt).await?;
-        let pczt_prover = Prover::new(self.network());
+        let wallet = self.clone();
+        let pczt_prover = Prover::new(self.network())
+            .with_sapling_prover(move || wallet.inner.storage.resolve_sapling_prover().ok());
         match pczt_prover.prove(pczt.clone()).await {
             Err(PcztError::SaplingProofGenerationKeyMissing { .. }) => {}
             proven => return Ok(proven?),

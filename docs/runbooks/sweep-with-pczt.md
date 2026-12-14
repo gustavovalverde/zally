@@ -12,6 +12,8 @@ Use this procedure to move a chosen amount to a verified receiver while the wall
 
 A wallet opened from a full viewing key can prove Orchard and Ironwood payments. If any Sapling spend or output needs a proof, the prover rebuilds the entire Sapling bundle's proofs. Check that the original has every Sapling spend's proof-generation key, or arrange for a trusted prover to complete the bundle. Keep the original until submission succeeds or you abandon the proposal.
 
+If the coordinator will prove a Sapling bundle, set both files with `SqliteOptions::with_sapling_proving_parameters` or install them in the platform-default directory. A missing or corrupt configured file stops proving with `ProverUnavailable`. Repair the file and retry with the original proposal. The inputs stay reserved.
+
 ## Exchange the proposal and signature
 
 Create a [`ProposalPlan`](../../crates/zally-wallet/src/spend.rs) for the agreed payment. On the wallet host, use [`Redactor`](../../crates/zally-pczt/src/redactor.rs) to make a copy for the signer.

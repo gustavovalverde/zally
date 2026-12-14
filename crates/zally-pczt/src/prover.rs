@@ -7,7 +7,8 @@
 //!
 //! Upstream Sapling proving creates the proof of every Sapling spend and output again once any
 //! of them lacks one. Before creating any proof, both methods check every Sapling input that no
-//! seed supplies, and only then whether a spend lacks its key.
+//! seed supplies, and only then whether a spend lacks its key. Sapling proving parameters load
+//! only once those checks pass and a Sapling proof is about to be created.
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -39,17 +40,52 @@ static ORCHARD_PROVING_KEY_FIXED_POST_NU6_2: OnceLock<orchard::circuit::ProvingK
 static ORCHARD_PROVING_KEY_POST_NU6_3: OnceLock<orchard::circuit::ProvingKey> = OnceLock::new();
 static IRONWOOD_PROVING_KEY: OnceLock<orchard::circuit::ProvingKey> = OnceLock::new();
 
+type SaplingProverLoader = Box<dyn Fn() -> Option<LocalTxProver> + Send + Sync>;
+
 /// Creates zero-knowledge proofs for a PCZT.
-#[derive(Debug)]
 pub struct Prover {
     network: Network,
+    load_sapling_prover: Option<SaplingProverLoader>,
+}
+
+impl fmt::Debug for Prover {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prover")
+            .field("network", &self.network)
+            .field(
+                "has_sapling_prover_loader",
+                &self.load_sapling_prover.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl Prover {
-    /// Constructs a prover for `network`.
+    /// Constructs a prover for `network` that loads Sapling proving parameters from the
+    /// platform-default parameter directory.
     #[must_use]
     pub fn new(network: Network) -> Self {
-        Self { network }
+        Self {
+            network,
+            load_sapling_prover: None,
+        }
+    }
+
+    /// Loads Sapling proving parameters through `load_sapling_prover` instead of the
+    /// platform-default parameter directory.
+    ///
+    /// Proving calls `load_sapling_prover` only when it is about to create Sapling proofs,
+    /// after every check passes, and never falls back to the default directory. A PCZT whose
+    /// Sapling proofs are all present, one without Sapling spends or outputs, and one that
+    /// fails a check load no parameters. When `load_sapling_prover` returns `None`, proving
+    /// fails with [`PcztError::ProverUnavailable`].
+    #[must_use]
+    pub fn with_sapling_prover<F>(mut self, load_sapling_prover: F) -> Self
+    where
+        F: Fn() -> Option<LocalTxProver> + Send + Sync + 'static,
+    {
+        self.load_sapling_prover = Some(Box::new(load_sapling_prover));
+        self
     }
 
     /// Returns the network this prover is bound to.
@@ -85,7 +121,10 @@ impl Prover {
     )]
     pub async fn prove(&self, pczt: PcztBytes) -> Result<PcztBytes, PcztError> {
         validate_network(&pczt, self.network)?;
-        PcztBytes::from_pczt(create_required_proofs(pczt.parse()?, None)?, self.network)
+        PcztBytes::from_pczt(
+            create_required_proofs(pczt.parse()?, None, || self.sapling_prover())?,
+            self.network,
+        )
     }
 
     /// Creates required Sapling, Orchard, and Ironwood proofs using keys derived from `seed`.
@@ -116,15 +155,28 @@ impl Prover {
     ) -> Result<PcztBytes, PcztError> {
         validate_network(&pczt, self.network)?;
         PcztBytes::from_pczt(
-            create_required_proofs(pczt.parse()?, Some((seed, self.network)))?,
+            create_required_proofs(pczt.parse()?, Some((seed, self.network)), || {
+                self.sapling_prover()
+            })?,
             self.network,
         )
+    }
+
+    fn sapling_prover(&self) -> Result<LocalTxProver, PcztError> {
+        self.load_sapling_prover
+            .as_ref()
+            .map_or_else(
+                LocalTxProver::with_default_location,
+                |load_sapling_prover| load_sapling_prover(),
+            )
+            .ok_or(PcztError::ProverUnavailable)
     }
 }
 
 fn create_required_proofs(
     pczt: pczt::Pczt,
     seed: Option<(&SeedMaterial, Network)>,
+    sapling_prover: impl FnOnce() -> Result<LocalTxProver, PcztError>,
 ) -> Result<pczt::Pczt, PcztError> {
     let consensus_branch_id = *pczt.global().consensus_branch_id();
     let mut prover = UpstreamProver::new(pczt);
@@ -159,8 +211,7 @@ fn create_required_proofs(
             })?;
     }
     if is_sapling_proving_required {
-        let sapling_prover =
-            LocalTxProver::with_default_location().ok_or(PcztError::ProverUnavailable)?;
+        let sapling_prover = sapling_prover()?;
         prover = prover
             .create_sapling_proofs(UnwrapErr(SysRng), &sapling_prover, &sapling_prover)
             .map_err(|err| PcztError::UpstreamFailed {
@@ -462,5 +513,41 @@ mod tests {
         let pczt = PcztBytes::from_serialized(vec![0_u8; 4], Network::Testnet);
         let outcome = prover.prove(pczt).await;
         assert!(matches!(outcome, Err(PcztError::ParseFailed { .. })));
+    }
+
+    #[tokio::test]
+    async fn rejected_pczts_load_no_sapling_parameters() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let prover = Prover::new(Network::Testnet).with_sapling_prover({
+            let load_count = Arc::clone(&load_count);
+            move || {
+                load_count.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        });
+        let seed = SeedMaterial::from_mnemonic(&Mnemonic::generate(), "");
+        let malformed = PcztBytes::from_serialized(vec![0_u8; 4], Network::Testnet);
+        let foreign = PcztBytes::from_serialized(vec![0_u8; 4], Network::Mainnet);
+
+        assert!(matches!(
+            prover.prove(malformed.clone()).await,
+            Err(PcztError::ParseFailed { .. })
+        ));
+        assert!(matches!(
+            prover.prove_with_seed(malformed, &seed).await,
+            Err(PcztError::ParseFailed { .. })
+        ));
+        assert!(matches!(
+            prover.prove(foreign).await,
+            Err(PcztError::NetworkMismatch { .. })
+        ));
+        assert_eq!(load_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            format!("{prover:?}"),
+            "Prover { network: Testnet, has_sapling_prover_loader: true }"
+        );
     }
 }
