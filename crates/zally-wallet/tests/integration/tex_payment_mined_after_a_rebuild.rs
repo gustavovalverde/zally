@@ -9,13 +9,14 @@
 //! scan recognizes the payment. The chain source is only a second guard: a source that reports
 //! a mined payment missing cannot free its key.
 
+use futures_util::FutureExt as _;
 use zally_core::{
     BlockHeight, CompactTransaction, CompactTransparentOutput, IdempotencyKey, TransparentGapLimit,
     TxId, Zatoshis,
 };
 use zally_storage::WalletStorage as _;
 use zally_testkit::{MockSubmitter, MockTransactionStatusMode};
-use zally_wallet::{RetryPolicy, Wallet, WalletError, WalletEvent, WalletEventStream};
+use zally_wallet::{RetryPolicy, WalletError, WalletEvent, WalletEventStream};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_transparent::address::Script;
@@ -47,7 +48,7 @@ async fn a_tex_payment_mined_in_one_block_keeps_its_key_after_a_rebuild() -> Res
         .pay_then_rebuild()
         .await?;
     paid.mine_both_steps(PayingStepForm::Complete)?;
-    let events = paid.settle_past_expiry().await?.published().await;
+    let events = published_events(paid.settle_past_expiry().await?)?;
 
     paid.assert_paid_once(&events).await?;
     paid.assert_recognized_by_the_scan(&events);
@@ -61,7 +62,7 @@ async fn a_mined_payment_the_scan_cannot_recognize_keeps_its_key() -> Result<(),
         .pay_then_rebuild()
         .await?;
     paid.mine_both_steps(PayingStepForm::WithoutTransparentInputs)?;
-    let events = paid.settle_past_expiry().await?.published().await;
+    let events = published_events(paid.settle_past_expiry().await?)?;
 
     assert!(
         !events.iter().any(|event| matches!(
@@ -84,7 +85,7 @@ async fn a_payment_past_the_rebuilt_ephemeral_gap_keeps_its_key_when_the_source_
     paid.assert_funding_step_pays_ephemeral_index(1)?;
     paid.mine_both_steps(PayingStepForm::Complete)?;
     paid.report_every_transaction_missing();
-    let events = paid.settle_past_expiry().await?.published().await;
+    let events = published_events(paid.settle_past_expiry().await?)?;
 
     paid.assert_paid_once(&events).await?;
     paid.assert_recognized_by_the_scan(&events);
@@ -103,7 +104,7 @@ async fn a_payment_far_past_the_default_ephemeral_gap_keeps_its_key_when_the_sou
     paid.assert_funding_step_pays_ephemeral_index(3 * gap)?;
     paid.mine_both_steps(PayingStepForm::Complete)?;
     paid.report_every_transaction_missing();
-    let events = paid.settle_past_expiry().await?.published().await;
+    let events = published_events(paid.settle_past_expiry().await?)?;
 
     paid.assert_paid_once(&events).await?;
     paid.assert_recognized_by_the_scan(&events);
@@ -118,7 +119,7 @@ async fn a_payment_recognized_after_a_rebuild_is_recognized_after_another()
         .pay_then_rebuild()
         .await?;
     paid.mine_both_steps(PayingStepForm::Complete)?;
-    let first = paid.settle_past_expiry().await?.published().await;
+    let first = published_events(paid.settle_past_expiry().await?)?;
     paid.assert_recognized_by_the_scan(&first);
     let base = &paid.wallet.funded.base;
     // A sync driver's reconciliation drops each step from the reverted-broadcast ledger once
@@ -131,7 +132,7 @@ async fn a_payment_recognized_after_a_rebuild_is_recognized_after_another()
 
     base.wallet.reset_to_birthday(base.chain.as_ref()).await?;
     paid.report_every_transaction_missing();
-    let second = paid.settle_past_expiry().await?.published().await;
+    let second = published_events(paid.settle_past_expiry().await?)?;
 
     paid.assert_paid_once(&second).await?;
     paid.assert_recognized_by_the_scan(&second);
@@ -156,7 +157,7 @@ async fn a_payment_the_scan_passed_without_its_funding_output_is_never_judged_un
     let events = paid.settle_past_expiry().await?;
     // By now the scan has recorded the funding output; a later verdict must still wait.
     base.wallet.sync(base.chain.as_ref()).await?;
-    let events = events.published().await;
+    let events = published_events(events)?;
 
     assert!(
         events.iter().any(|event| matches!(
@@ -363,9 +364,9 @@ impl PaidThenRebuilt {
     }
 
     /// Rescans past the payment's expiry with the settled tip there, so the verdict runs.
-    async fn settle_past_expiry(&self) -> Result<SubscribedEvents, FixtureError> {
+    async fn settle_past_expiry(&self) -> Result<WalletEventStream, FixtureError> {
         let base = &self.wallet.funded.base;
-        let events = SubscribedEvents::observe(&base.wallet);
+        let events = base.wallet.observe();
         base.chain_handle
             .advance_tip(BlockHeight::from(self.mined_height + BLOCKS_PAST_EXPIRY));
         sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
@@ -447,33 +448,19 @@ impl PaidThenRebuilt {
     }
 }
 
-/// A subscription to a wallet's events, read once the calls that publish them have returned.
-///
-/// A manual sync publishes its events before it returns, so the subscription already buffers
-/// them: reading the buffer sees each one without waiting on a task that drains it.
-struct SubscribedEvents(WalletEventStream);
-
-impl SubscribedEvents {
-    fn observe(wallet: &Wallet) -> Self {
-        Self(wallet.observe())
-    }
-
-    /// Every event the wallet published since the subscription opened.
-    async fn published(mut self) -> Vec<WalletEvent> {
-        let mut published = Vec::new();
-        while let Some(event) = tokio::task::unconstrained(async {
-            tokio::select! {
-                biased;
-                event = self.0.next() => event,
-                () = std::future::ready(()) => None,
-            }
-        })
-        .await
-        {
-            published.push(event);
+/// Manual sync publishes before it returns. Drain only the events already queued, without
+/// mistaking a cooperative scheduling yield for an empty queue.
+fn published_events(mut events: WalletEventStream) -> Result<Vec<WalletEvent>, FixtureError> {
+    let mut published = Vec::new();
+    while let Some(Some(event)) = tokio::task::unconstrained(events.next()).now_or_never() {
+        if matches!(event, WalletEvent::Lagged { .. }) {
+            return Err(FixtureError::Fixture(
+                "the TEX event subscription lost events",
+            ));
         }
-        published
+        published.push(event);
     }
+    Ok(published)
 }
 
 fn idempotency_key(key: &str) -> Result<IdempotencyKey, FixtureError> {

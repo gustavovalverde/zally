@@ -3,15 +3,15 @@
 //!
 //! Wallet events report entering and leaving the halt.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use zally_chain::{
     BlockHeightRange, ChainEpoch, ChainEventEnvelopeStream, ChainEventStreamStart, ChainSource,
-    ChainSourceError, CompactBlockStream, MinedTransaction, ShieldedPool, SubtreeIndex,
-    SubtreeRoot, TransactionStatus, TransparentUtxo,
+    ChainSourceError, CompactBlockStream, ShieldedPool, SubtreeIndex, SubtreeRoot,
+    TransactionStatus, TransparentUtxo,
 };
 use zally_core::{BlockHeight, IdempotencyKey, Network, TreeStateArtifact, TxId, Zatoshis};
 use zally_storage::WalletStorage as _;
@@ -217,7 +217,7 @@ async fn next_source_halt_event(
 struct StallProbeGate {
     inner: Arc<MockChainSource>,
     held_height: watch::Sender<Option<u32>>,
-    driver: Mutex<Option<Arc<SyncHandle>>>,
+    driver: Mutex<Weak<SyncHandle>>,
 }
 
 impl StallProbeGate {
@@ -225,7 +225,7 @@ impl StallProbeGate {
         Arc::new(Self {
             inner,
             held_height: watch::Sender::new(Some(height)),
-            driver: Mutex::new(None),
+            driver: Mutex::new(Weak::new()),
         })
     }
 
@@ -239,7 +239,7 @@ impl StallProbeGate {
             )?
             .sync_continuously(),
         );
-        *self.driver.lock() = Some(Arc::clone(&handle));
+        *self.driver.lock() = Arc::downgrade(&handle);
         self.held_height.send_modify(|_| {});
         Ok(handle)
     }
@@ -254,7 +254,7 @@ impl StallProbeGate {
 
     async fn close_driver(&self, handle: Arc<SyncHandle>) -> Result<(), FixtureError> {
         self.release();
-        drop(self.driver.lock().take());
+        *self.driver.lock() = Weak::new();
         let handle = Arc::into_inner(handle)
             .ok_or(FixtureError::Fixture("the driver handle is still shared"))?;
         handle.close().await?;
@@ -263,13 +263,13 @@ impl StallProbeGate {
 
     /// Holds reads from the driver's start until its handle is recorded, so a probe never
     /// slips past a gate that cannot yet read the driver's phase.
-    fn holds_epoch_reads(&self) -> bool {
+    fn is_holding_epoch_reads(&self) -> bool {
         let Some(height) = *self.held_height.borrow() else {
             return false;
         };
         self.driver
             .lock()
-            .as_ref()
+            .upgrade()
             .is_none_or(|handle| is_caught_up_at(&handle.status_snapshot(), height))
     }
 }
@@ -282,7 +282,7 @@ impl ChainSource for StallProbeGate {
 
     async fn current_epoch(&self) -> Result<ChainEpoch, ChainSourceError> {
         let mut held_height = self.held_height.subscribe();
-        while self.holds_epoch_reads() {
+        while self.is_holding_epoch_reads() {
             if held_height.changed().await.is_err() {
                 break;
             }
@@ -324,14 +324,6 @@ impl ChainSource for StallProbeGate {
         tx_id: TxId,
     ) -> Result<TransactionStatus, ChainSourceError> {
         self.inner.transaction_status(chain_epoch, tx_id).await
-    }
-
-    async fn mined_transaction(
-        &self,
-        chain_epoch: ChainEpoch,
-        tx_id: TxId,
-    ) -> Result<Option<MinedTransaction>, ChainSourceError> {
-        self.inner.mined_transaction(chain_epoch, tx_id).await
     }
 
     async fn transparent_utxos(
