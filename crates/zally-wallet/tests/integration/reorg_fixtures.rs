@@ -96,7 +96,22 @@ pub(crate) async fn chain_wallet_with_gap_limit(
     options: WalletOptions,
     gap_limit: TransparentGapLimit,
 ) -> Result<ChainWallet, FixtureError> {
-    let network = regtest_with_nu7_from_height_one();
+    chain_wallet_on(
+        regtest_with_nu7_from_height_one(),
+        tip_height,
+        options,
+        gap_limit,
+    )
+    .await
+}
+
+/// Same as [`chain_wallet_with_gap_limit`], on a caller-supplied network.
+pub(crate) async fn chain_wallet_on(
+    network: Network,
+    tip_height: u32,
+    options: WalletOptions,
+    gap_limit: TransparentGapLimit,
+) -> Result<ChainWallet, FixtureError> {
     let temp = TempWalletPath::create()?;
     let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
     let spend_path = temp.dir().join(zcash_proofs::SAPLING_SPEND_NAME);
@@ -176,7 +191,24 @@ pub(crate) async fn funded_chain_worth(
     gap_limit: TransparentGapLimit,
     funding_zat: u64,
 ) -> Result<FundedChain, FixtureError> {
-    let base = chain_wallet_with_gap_limit(
+    funded_chain_on(
+        regtest_with_nu7_from_height_one(),
+        pre_funding_tip,
+        gap_limit,
+        funding_zat,
+    )
+    .await
+}
+
+/// Same as [`funded_chain_worth`], on a caller-supplied network.
+pub(crate) async fn funded_chain_on(
+    network: Network,
+    pre_funding_tip: u32,
+    gap_limit: TransparentGapLimit,
+    funding_zat: u64,
+) -> Result<FundedChain, FixtureError> {
+    let base = chain_wallet_on(
+        network,
         pre_funding_tip.saturating_sub(100),
         WalletOptions::default(),
         gap_limit,

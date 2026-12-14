@@ -2005,18 +2005,7 @@ impl WalletStorage for Sqlite {
                 None,
             )?;
             check_zip218_limits(&params, &proposal)?;
-            let first_step = proposal.steps().first();
-            let balance = first_step.balance();
-            let payment_count = first_step.transaction_request().payments().len();
-            let target_height: zcash_protocol::consensus::BlockHeight =
-                proposal.min_target_height().into();
-
-            Ok(crate::wallet::ProposalSummary {
-                total_zat: Zatoshis::from(balance.total()),
-                fee_zat: Zatoshis::from(balance.fee_required()),
-                min_target_height: BlockHeight::from(u32::from(target_height)),
-                output_count: payment_count,
-            })
+            summarize_proposal(db, &params, &proposal)
         })
         .await
     }
@@ -2079,9 +2068,9 @@ impl WalletStorage for Sqlite {
             let account_uuid = resolve_account_uuid(db, network, account_id)?;
             let proposal =
                 propose_transfer_proposal(db, &params, account_uuid, request, None, None)?;
-            let summary = summarize_payments_proposal(&proposal)?;
+            refuse_more_than_one_transaction(&proposal)?;
             check_zip218_limits(&params, &proposal)?;
-            Ok(summary)
+            summarize_proposal(db, &params, &proposal)
         })
         .await
     }
@@ -2111,7 +2100,7 @@ impl WalletStorage for Sqlite {
                 Some(lock_request),
             )?;
             let built_transaction = (|| {
-                summarize_payments_proposal(&proposal)?;
+                refuse_more_than_one_transaction(&proposal)?;
                 check_zip218_limits(&params, &proposal)?;
                 create_one_transaction(db, &params, &prover, &spending_keys, &proposal)
             })();
@@ -5429,44 +5418,102 @@ where
     .map_err(|err| classify_proposal_build_error(&err))
 }
 
-/// Summarizes a proposal that pays a whole payment request in one transaction, or refuses
-/// one that needs more.
+/// Refuses a proposal that pays a payment request with more than one transaction.
 ///
 /// A ZIP 320 TEX payment makes librustzcash split the request: the first transaction pays
 /// every other recipient and the second pays the TEX address. The send's idempotency key binds
 /// only the last transaction, so a released second step after an accepted first one would let
 /// a retry pay the other recipients twice.
-fn summarize_payments_proposal<FeeRuleT, NoteRef>(
+fn refuse_more_than_one_transaction<FeeRuleT, NoteRef>(
     proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
-) -> Result<crate::wallet::ProposalSummary, StorageError> {
-    let steps = proposal.steps();
-    if steps.len() != 1 {
-        return Err(StorageError::ProposalRejected {
-            kind: ProposalRejectionKind::Other,
-            reason: format!(
-                "paying the request takes {} transactions; a payment request is paid by one",
-                steps.len()
-            ),
-        });
+) -> Result<(), StorageError> {
+    let step_count = proposal.steps().len();
+    if step_count == 1 {
+        return Ok(());
     }
-    let step = steps.first();
-    let payments = step.transaction_request();
-    let total_zat =
-        payments
-            .total()
-            .ok()
-            .flatten()
-            .ok_or_else(|| StorageError::ProposalRejected {
-                kind: ProposalRejectionKind::Other,
-                reason: "every payment of the request needs an amount within MAX_MONEY".into(),
-            })?;
-    let target_height: zcash_protocol::consensus::BlockHeight = proposal.min_target_height().into();
-    Ok(crate::wallet::ProposalSummary {
-        total_zat: Zatoshis::from(total_zat),
-        fee_zat: Zatoshis::from(step.balance().fee_required()),
-        min_target_height: BlockHeight::from(u32::from(target_height)),
-        output_count: payments.payments().len(),
+    Err(StorageError::ProposalRejected {
+        kind: ProposalRejectionKind::Other,
+        reason: format!(
+            "paying the request takes {step_count} transactions; a payment request is paid by one"
+        ),
     })
+}
+
+/// Summarizes what building every transaction of `proposal` at its minimum target height pays.
+///
+/// The total and count cover the recipient payments of every step. The ephemeral output that
+/// funds the second transaction of a ZIP 320 TEX payment is change of the first step, not a
+/// payment, so it is excluded. The fee sums every transaction's fee, and the expiry is the one
+/// the paying transaction is built with.
+fn summarize_proposal<DbT, FeeRuleT, NoteRef>(
+    db: &DbT,
+    params: &NetworkParameters,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
+) -> Result<crate::wallet::ProposalSummary, StorageError>
+where
+    DbT: WalletRead,
+{
+    let out_of_range = || StorageError::ProposalRejected {
+        kind: ProposalRejectionKind::Other,
+        reason: "every payment and fee of the proposal needs an amount within MAX_MONEY".into(),
+    };
+    let mut total = UpstreamZatoshis::ZERO;
+    let mut fee = UpstreamZatoshis::ZERO;
+    let mut output_count = 0;
+    for step in proposal.steps() {
+        let payments = step.transaction_request();
+        let step_total = payments.total().ok().flatten().ok_or_else(out_of_range)?;
+        total = (total + step_total).ok_or_else(out_of_range)?;
+        fee = (fee + step.balance().fee_required()).ok_or_else(out_of_range)?;
+        output_count += payments.payments().len();
+    }
+    let target_height: zcash_protocol::consensus::BlockHeight = proposal.min_target_height().into();
+    let expiry_height = built_expiry_height(db, params, proposal.steps().last(), target_height);
+    Ok(crate::wallet::ProposalSummary {
+        total_zat: Zatoshis::from(total),
+        fee_zat: Zatoshis::from(fee),
+        min_target_height: BlockHeight::from(u32::from(target_height)),
+        output_count,
+        expiry_height: BlockHeight::from(u32::from(expiry_height)),
+    })
+}
+
+/// Expiry height `create_proposed_transactions` gives the transaction of `step` built at
+/// `target_height` when the caller supplies no expiry.
+///
+/// A ZIP 318 canonical crossing takes the rolling expiry of its modulus period; any other
+/// transaction takes the ZIP 203 default delta of the consensus branch active at
+/// `target_height`, which grows from NU7 activation.
+fn built_expiry_height<DbT, NoteRef>(
+    db: &DbT,
+    params: &NetworkParameters,
+    step: &zcash_client_backend::proposal::Step<NoteRef>,
+    target_height: zcash_protocol::consensus::BlockHeight,
+) -> zcash_protocol::consensus::BlockHeight
+where
+    DbT: WalletRead,
+{
+    let canonical_crossing =
+        zcash_client_backend::fees::canonical_crossing_fee(params, target_height)
+            .is_ok_and(|fee| step.is_canonical_crossing(&db.pool_migration_params(params), fee));
+    if canonical_crossing {
+        zcash_protocol::zip318::expiry_height(
+            &zcash_protocol::zip318::BlockSpacing::for_network(params),
+            target_height,
+        )
+    } else {
+        default_expiry_height(params, target_height)
+    }
+}
+
+fn default_expiry_height(
+    params: &NetworkParameters,
+    target_height: zcash_protocol::consensus::BlockHeight,
+) -> zcash_protocol::consensus::BlockHeight {
+    target_height
+        + zcash_primitives::transaction::builder::default_tx_expiry_delta(
+            zcash_protocol::consensus::BranchId::for_height(params, target_height),
+        )
 }
 
 fn proposal_lock_request() -> LockRequest {

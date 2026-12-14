@@ -104,6 +104,7 @@ A name must survive a change of its implementation.
 | `LockedNotesSummary` | `zally-wallet` | Count and total value of the shielded notes the wallet considered locked at reservation time. Informational; reservations enforce by amount, not by note identity. |
 | `ReserveForDispensePlan` | `zally-wallet` | Inputs to `Wallet::reserve_for_dispense`: `account_id`, `amount_zat`, `request_id`, `idempotency_key`. |
 | `PaymentRequest` | `zally-wallet` | Network-tagged ZIP-321 payment request, parsed from a URI with `from_uri` or built from typed `ParsedPayment` values with `from_payments`. |
+| `Proposal` | `zally-wallet` | `Wallet::propose` reports the recipient amount (`total_zat`), recipient output count (`output_count`), fees across all steps (`fee_zat`), and the paying transaction's expiry (`expiry_height`). The totals exclude the intermediate TEX output. A later send selects notes again. |
 | `PaymentRequestProposal` | `zally-wallet` | Preview of paying a `PaymentRequest` in one transaction: `network`, `payment_count`, `total_zat` (the sum of the payments), and `fee_zat`. Returned by `Wallet::propose_payment_request`. |
 | `SendPaymentRequestPlan` | `zally-wallet` | Inputs to `Wallet::send_payment_request`: `account_id`, `idempotency`, `payment_request`, and `submitter`. Its `Debug` output shows the payment count, not the recipients or memos. |
 | `PaymentRequestRejectionKind` | `zally-wallet` | Why a payment request cannot be paid as given in one transaction. Carried by `WalletError::PaymentRequestRejected`; see the [error vocabulary](../reference/error-vocabulary.md#paymentrequestrejectionkind). |
@@ -378,7 +379,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **SPEND-2**: Refuse memo on transparent recipient (ZIP-302) at API call, including a Unified Address whose only receiver is transparent; typed error variant.
 - **SPEND-3**: TEX address support per ZIP-320: model TEX recipients distinctly and reject memos as transparent recipients.
 - **SPEND-4**: Conventional fee per ZIP-317.
-- **SPEND-5**: `nExpiryHeight` set per ZIP-203.
+- **SPEND-5**: `nExpiryHeight` set per ZIP-203: the target height plus the default delta of the consensus branch active at the target height (40 blocks from Blossom until NU7, 120 from NU7 activation), or the ZIP 318 rolling expiry for a canonical pool crossing. `Proposal::expiry_height` reports the same height a send at the same tip builds. `ProposalSummary::min_target_height` stays the proposal's target height and `ProposalSummary::expiry_height` carries the built expiry.
 - **SPEND-6**: ZIP-321 payment URI parsing through `PaymentRequest::from_uri`.
   - `PaymentRequest::from_uri` and `PaymentRequest::from_payments` enforce CORE-6 on every recipient. A recipient must be encoded for the request's network and, from `from_payments`, also tagged with it and decode as the address kind its `PaymentRecipient` variant names. Decoding follows `ZcashAddress::convert_if_network`, so a Regtest request accepts the transparent encoding Regtest shares with Testnet. A failed check returns `WalletError::PaymentRequestRejected` with the payment's index and `RecipientNetworkMismatch` or `RecipientMalformed`.
   - Both constructors keep a request that cannot be paid in one transaction, such as one that pays a TEX address. SPEND-13 refuses it at proposal time.

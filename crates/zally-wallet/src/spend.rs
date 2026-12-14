@@ -389,7 +389,13 @@ fn memo_from_memo_bytes(bytes: &MemoBytes) -> Result<Memo, WalletError> {
     })
 }
 
-/// A spend proposal returned by `Wallet::propose`.
+/// Preview of a payment, returned by [`Wallet::propose`].
+///
+/// Describes every transaction a send at the same chain tip builds: a payment to a ZIP 320 TEX
+/// address builds two, the first funding an ephemeral transparent output that the second spends
+/// to pay the recipient. Nothing is locked or recorded, so a send that follows selects its notes
+/// again and can pay a different fee or carry a later expiry when the wallet's notes or chain
+/// tip changed in between.
 #[derive(Clone, Debug)]
 pub struct Proposal {
     total_zat: Zatoshis,
@@ -399,25 +405,28 @@ pub struct Proposal {
 }
 
 impl Proposal {
-    /// Total value transferred by this proposal (sum of recipient amounts).
+    /// Amount paid to the recipient, excluding change, the fee, and the ephemeral output of a
+    /// TEX payment.
     #[must_use]
     pub fn total_zat(&self) -> Zatoshis {
         self.total_zat
     }
 
-    /// Fee paid by this proposal.
+    /// ZIP-317 fee of every transaction the payment builds, together.
     #[must_use]
     pub fn fee_zat(&self) -> Zatoshis {
         self.fee_zat
     }
 
-    /// `nExpiryHeight` chosen by the proposal (ZIP-203).
+    /// `nExpiryHeight` (ZIP 203) a send at the current chain tip gives the transaction that pays
+    /// the recipient: the next block's height plus the default expiry delta of the consensus
+    /// branch active at that height, or the ZIP 318 rolling expiry of a canonical pool crossing.
     #[must_use]
     pub fn expiry_height(&self) -> BlockHeight {
         self.expiry_height
     }
 
-    /// Number of recipient outputs.
+    /// Number of recipient outputs, excluding change and the ephemeral output of a TEX payment.
     #[must_use]
     pub fn output_count(&self) -> usize {
         self.output_count
@@ -533,6 +542,9 @@ impl Wallet {
     /// calling `WalletStorage::propose_payment`. The storage layer wraps
     /// `zcash_client_backend::data_api::wallet::propose_standard_transfer_to_address` against
     /// the live `WalletDb` so input selection runs over real scanned notes.
+    ///
+    /// The returned [`Proposal`] previews what [`Wallet::send_payment`] would sign at the same
+    /// chain tip and notes; it is not a quote the send is held to.
     ///
     /// `not_retryable` on validation failure or insufficient balance; `retryable` on
     /// transient I/O against the wallet database.
@@ -1319,7 +1331,7 @@ impl Proposal {
         Self {
             total_zat: summary.total_zat,
             fee_zat: summary.fee_zat,
-            expiry_height: summary.min_target_height,
+            expiry_height: summary.expiry_height,
             output_count: summary.output_count,
         }
     }

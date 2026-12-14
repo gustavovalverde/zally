@@ -33,6 +33,7 @@ mod open_or_create_account_round_trip;
 mod open_without_seal_returns_no_sealed_seed;
 mod pending_broadcast_across_nu7_is_released;
 mod pending_transparent_inputs_round_trip;
+mod propose_previews_the_send;
 mod propose_rejects_memo_on_transparent;
 mod propose_rejects_network_mismatch;
 mod reserve_hold_round_trip;

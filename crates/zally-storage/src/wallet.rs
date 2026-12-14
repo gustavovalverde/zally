@@ -426,18 +426,24 @@ pub struct TransparentUnspentSetRecorded {
     pub retired_outpoints: Vec<OutPoint>,
 }
 
-/// Summary of a successful [`WalletStorage::propose_payment`] call.
+/// Summary of a successful [`WalletStorage::propose_payment`] or
+/// [`WalletStorage::propose_payments`] call.
+///
+/// Covers every transaction the proposal builds. A ZIP 320 TEX payment builds two: its total,
+/// count, and fee include both, and the ephemeral output that funds the second is no payment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ProposalSummary {
-    /// Sum of payment outputs.
+    /// Sum of the recipient payments.
     pub total_zat: Zatoshis,
-    /// Fee paid by the proposal.
+    /// Fee of every transaction the proposal builds, together.
     pub fee_zat: Zatoshis,
     /// Min chain height required to execute the proposal.
     pub min_target_height: BlockHeight,
-    /// Number of payment outputs in the proposal.
+    /// Number of recipient payments.
     pub output_count: usize,
+    /// `nExpiryHeight` of the paying transaction when it is built at `min_target_height`.
+    pub expiry_height: BlockHeight,
 }
 
 /// Request body for [`WalletStorage::create_hold`].
