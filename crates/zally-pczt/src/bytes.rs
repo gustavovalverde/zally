@@ -1,5 +1,7 @@
 //! Serialised PCZT bytes plus the network they are bound to.
 
+use std::fmt;
+
 use zally_core::Network;
 
 use crate::error::PcztError;
@@ -9,10 +11,23 @@ use crate::error::PcztError;
 /// Every role wrapper validates the embedded network against the caller's configured network
 /// before any signing or extraction work. Misrouted PCZTs are rejected before any secret
 /// material is touched.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// `Debug` output shows the network and byte count, never the bytes: a PCZT carries full
+/// viewing keys, values, and recipients.
+#[derive(Clone, Eq, PartialEq)]
 pub struct PcztBytes {
     bytes: Vec<u8>,
     network: Network,
+}
+
+impl fmt::Debug for PcztBytes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PcztBytes")
+            .field("network", &self.network)
+            .field("byte_count", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PcztBytes {
@@ -67,5 +82,13 @@ mod tests {
         assert_eq!(pczt.as_bytes(), raw.as_slice());
         assert_eq!(pczt.network(), Network::regtest());
         assert_eq!(pczt.into_bytes(), raw);
+    }
+
+    #[test]
+    fn debug_shows_the_byte_count_not_the_bytes() {
+        let pczt = PcztBytes::from_serialized(vec![0xA5; 3], Network::regtest());
+        let rendered = format!("{pczt:?}");
+        assert!(rendered.contains("byte_count: 3"), "{rendered}");
+        assert!(!rendered.contains("165, 165"), "{rendered}");
     }
 }

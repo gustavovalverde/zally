@@ -7,6 +7,11 @@
 mod fixtures;
 #[allow(
     dead_code,
+    reason = "Ironwood note fixture helpers are consumed test-by-test; not every test uses every helper"
+)]
+mod ironwood_note_fixtures;
+#[allow(
+    dead_code,
     reason = "reorg fixture helpers are consumed test-by-test; not every test uses every helper"
 )]
 mod reorg_fixtures;
@@ -31,6 +36,7 @@ mod observe_emits_scan_progress;
 mod observe_pending_receives;
 mod open_or_create_account_round_trip;
 mod open_without_seal_returns_no_sealed_seed;
+mod pczt_signer_export_round_trip;
 mod pending_broadcast_across_nu7_is_released;
 mod pending_transparent_inputs_round_trip;
 mod propose_previews_the_send;

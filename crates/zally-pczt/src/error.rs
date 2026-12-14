@@ -2,7 +2,7 @@
 
 use zally_core::Network;
 
-/// Error returned by [`crate::Creator`], [`crate::Prover`], [`crate::Signer`],
+/// Error returned by [`crate::Creator`], [`crate::Prover`], [`crate::Redactor`], [`crate::Signer`],
 /// [`crate::Combiner`], or [`crate::Extractor`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -78,6 +78,19 @@ pub enum PcztError {
          sapling-output.params into the platform-default location"
     )]
     ProverUnavailable,
+
+    /// A Sapling spend still awaiting its signature was proven before export, so the signer
+    /// copy cannot carry the witness the signer needs to check the spend's nullifier.
+    ///
+    /// `requires_operator`: export the copy for the signer before proving the PCZT.
+    #[error(
+        "Sapling spend {spend_index} was proven before it was signed; export the signer \
+         copy before proving"
+    )]
+    SaplingSpendAlreadyProven {
+        /// Index of the first such spend in the PCZT's Sapling bundle.
+        spend_index: usize,
+    },
 }
 
 impl PcztError {
@@ -92,7 +105,8 @@ impl PcztError {
             | Self::NoMatchingKeys
             | Self::NotFinalized { .. }
             | Self::CombineConflict { .. }
-            | Self::ProverUnavailable => false,
+            | Self::ProverUnavailable
+            | Self::SaplingSpendAlreadyProven { .. } => false,
         }
     }
 }
@@ -118,6 +132,7 @@ mod tests {
                 is_retryable: false,
             },
             PcztError::ProverUnavailable,
+            PcztError::SaplingSpendAlreadyProven { spend_index: 0 },
         ];
         for e in variants {
             let _ = e.is_retryable();

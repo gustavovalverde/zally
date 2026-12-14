@@ -229,6 +229,7 @@ Carried by `WalletError::ShieldedSweepRejected`. Every kind is `not_retryable`: 
 | `CombineConflict` | `not_retryable` | Combining multiple PCZTs found incompatible contents. |
 | `UpstreamFailed` | Carries `is_retryable` | The upstream `pczt` role rejected the operation. |
 | `ProverUnavailable` | `requires_operator` | Sapling proving parameters are missing from the platform-default location. |
+| `SaplingSpendAlreadyProven` | `requires_operator` | A signer copy was requested for a PCZT whose unsigned Sapling spend already has a proof; `spend_index` names the first such spend. Export the copy before proving. |
 
 ## PaymentDisclosureExportError
 

@@ -16,6 +16,7 @@ use zcash_proofs::prover::LocalTxProver;
 
 use crate::bytes::PcztBytes;
 use crate::error::PcztError;
+use crate::sapling_keys::owned_proof_generation_key;
 
 static ORCHARD_PROVING_KEY_FIXED_POST_NU6_2: OnceLock<orchard::circuit::ProvingKey> =
     OnceLock::new();
@@ -108,20 +109,20 @@ fn add_sapling_proof_generation_keys(
 ) -> Result<pczt::Pczt, PcztError> {
     Updater::new(pczt)
         .update_sapling_with(|mut updater| {
-            let spend_indices = updater
+            let owned_keys = updater
                 .bundle()
                 .spends()
                 .iter()
                 .enumerate()
+                .filter(|(_, spend)| spend.proof_generation_key().is_none())
                 .filter_map(|(index, spend)| {
-                    spend.proof_generation_key().is_none().then_some(index)
+                    owned_proof_generation_key(spend, usk.sapling()).map(|key| (index, key))
                 })
                 .collect::<Vec<_>>();
 
-            for index in spend_indices {
+            for (index, proof_generation_key) in owned_keys {
                 updater.update_spend_with(index, |mut spend_updater| {
-                    spend_updater
-                        .set_proof_generation_key(usk.sapling().expsk().proof_generation_key())
+                    spend_updater.set_proof_generation_key(proof_generation_key)
                 })?;
             }
 
