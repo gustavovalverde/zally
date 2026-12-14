@@ -27,9 +27,11 @@ librustzcash imports an account from a UFVK through `WalletWrite::import_account
 
 4. **Rebuilds keep the imported identity.** `Wallet::reset_to_birthday` rebuilds a UFVK wallet with `WalletStorage::recreate_with_ufvk_account`, which keeps the payment ledger as the seeded rebuild does (ADR-0005 decision 10). In the same storage step, the rebuild first requires that the open database's account is the same imported identity, or absent. A seed-derived account fails with `AccountKindMismatch`, and any other account fails with `AccountAlreadyExists`.
 
-5. **A monitor refuses to sign.** `send_payment`, `shield_transparent_funds`, `export_payment_disclosure`, and `sign_pczt` fail with `WalletError::SpendingKeyUnavailable` before input selection, mineability judgment, or submission. This leaves an existing PCZT's inputs held for the external signer.
+5. **A monitor refuses to sign.** Calls that require local spending authority, including `send_payment`, `shield_transparent_funds`, `export_payment_disclosure`, and `sign_pczt`, fail with `WalletError::SpendingKeyUnavailable` before input selection, mineability judgment, or submission. The external signer can still use the reserved inputs.
 
-6. **Proof creation and signing have separate requirements.** The UFVK wallet proposes a PCZT and retains the original. An external signer matches its keys to spends without derivation paths and returns the signed copy. The wallet can combine, prove, extract, and submit the transaction without a seed. Orchard, Ironwood, and Sapling outputs require no spending key for proving. For a Sapling spend missing both its proof and its proof-generation key, a seeded wallet derives the key. A UFVK wallet needs an external prover in that case. Proving checks mineability first (PCZT-10). A missing key on a mineable proposal preserves its locks.
+6. **Proof creation and signing have separate requirements.** The UFVK wallet proposes a PCZT and retains the original. An external signer matches its keys to spends without derivation paths and returns the signed copy. The wallet can combine, prove, extract, and submit an Orchard or Ironwood transaction without a seed. Proving checks mineability first (PCZT-10).
+
+   A fully proven Sapling bundle needs no further keys. If any Sapling spend or output lacks a proof, librustzcash rebuilds every proof in the bundle. Each spend then needs its own proof-generation key. A seeded wallet can supply missing keys for its own spends. A monitor keeps a mineable proposal's inputs locked while a trusted prover completes the bundle.
 
 7. **Storage support is opt-in.** `WalletStorage` gains `create_account_for_ufvk`, `find_account_for_ufvk`, and `recreate_with_ufvk_account` with default bodies that return `StorageError::OperationUnsupported`. A backend without UFVK support therefore refuses with `requires_operator` instead of silently succeeding.
 
@@ -43,7 +45,7 @@ librustzcash imports an account from a UFVK through `WalletWrite::import_account
 
 - A host can run Zally's full monitoring surface, and PCZT creation and submission, without the spending key in process.
 - `WalletBuilder::create` checks for an existing account before sealing a seed. A seed lookup that finds an imported account fails with `AccountKindMismatch`. Each database holds one account.
-- `IdempotentSend` is not reported for UFVK wallets. Idempotency keys belong to `send_payment` and `shield_transparent_funds`, which a UFVK wallet refuses.
+- A UFVK wallet omits `IdempotentSend` because it cannot sign a payment locally.
 - UFVKs without a Revision 0 encoding, such as transparent-only keys or keys carrying expiry metadata, cannot be imported until Zally defines an identity for them.
 
 ## Revision history

@@ -87,10 +87,11 @@ impl Wallet {
     /// Creates Sapling, Orchard, and Ironwood proofs for `pczt`, unsealing the seed only when
     /// a Sapling spend needs its proof-generation key.
     ///
-    /// Orchard, Ironwood, and Sapling output proofs need no key, so a PCZT without an unproven
-    /// Sapling spend is proven through [`Prover::prove`] and the seed is never unsealed. A
-    /// Sapling spend that lacks both its proof and its proof-generation key, including one
-    /// whose key was redacted, is proven with keys derived from the unsealed seed.
+    /// The wallet first calls [`Prover::prove`] without a seed. Orchard and Ironwood
+    /// proofs require no spending key. If any Sapling spend or output lacks a proof,
+    /// the prover rebuilds the entire Sapling bundle's proofs. Every Sapling spend
+    /// then needs its proof-generation key, even one whose proof is present. The wallet
+    /// unseals its seed only when it needs to supply a missing key.
     ///
     /// The returned PCZT remains unsigned unless it was already signed. For the local
     /// single-key path, call [`Wallet::prove_pczt`] and [`Wallet::sign_pczt`] before

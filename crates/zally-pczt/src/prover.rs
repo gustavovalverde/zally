@@ -63,10 +63,9 @@ impl Prover {
     /// [`Prover::prove_with_seed`] instead. A PCZT whose Sapling proofs are all present needs
     /// no key.
     ///
-    /// Before proving, each Sapling spend's and output's note material is checked against its
-    /// value commitment, note commitment, nullifier, and randomized key, so every proof created
-    /// again stays valid. Missing or inconsistent material fails with
-    /// [`PcztError::UpstreamFailed`] before any proof is created.
+    /// Before creating proofs, checks the required Sapling keys, commitments, and
+    /// nullifiers. The upstream prover checks witness paths against the anchor during
+    /// proof creation.
     ///
     /// `requires_operator` when Sapling parameters are unavailable; `not_retryable` when a
     /// Sapling proof-generation key or note material is missing or inconsistent, the PCZT is
@@ -119,9 +118,12 @@ impl Prover {
 }
 
 fn create_required_proofs(pczt: pczt::Pczt) -> Result<pczt::Pczt, PcztError> {
-    let pczt = ensure_sapling_bundle_provable(pczt)?;
     let consensus_branch_id = *pczt.global().consensus_branch_id();
     let mut prover = UpstreamProver::new(pczt);
+    let is_sapling_proving_required = prover.requires_sapling_proofs();
+    if is_sapling_proving_required {
+        prover = UpstreamProver::new(check_sapling_proof_inputs(prover.finish())?);
+    }
     if prover.requires_orchard_proof() {
         prover = prover
             .create_orchard_proof(UnwrapErr(SysRng), orchard_proving_key(consensus_branch_id)?)
@@ -138,7 +140,7 @@ fn create_required_proofs(pczt: pczt::Pczt) -> Result<pczt::Pczt, PcztError> {
                 is_retryable: false,
             })?;
     }
-    if prover.requires_sapling_proofs() {
+    if is_sapling_proving_required {
         let sapling_prover =
             LocalTxProver::with_default_location().ok_or(PcztError::ProverUnavailable)?;
         prover = prover
@@ -151,27 +153,11 @@ fn create_required_proofs(pczt: pczt::Pczt) -> Result<pczt::Pczt, PcztError> {
     Ok(prover.finish())
 }
 
-/// Refuses, before any proof is created, a Sapling bundle that upstream proving would reject or
-/// prove inconsistently.
-///
-/// Once any Sapling spend or output lacks its proof, upstream proving creates the proof of every
-/// spend and output again from its note material, so each spend needs its proof-generation key
-/// and each replacement proof must match the commitments already in the bundle.
-fn ensure_sapling_bundle_provable(pczt: pczt::Pczt) -> Result<pczt::Pczt, PcztError> {
+/// A partial Sapling bundle has to be proven in full, including spends with existing proofs.
+fn check_sapling_proof_inputs(pczt: pczt::Pczt) -> Result<pczt::Pczt, PcztError> {
     let has_anchor = pczt.sapling().anchor().is_some();
     Verifier::new(pczt)
         .with_sapling(|bundle| {
-            let requires_proofs = bundle
-                .spends()
-                .iter()
-                .any(|spend| spend.zkproof().is_none())
-                || bundle
-                    .outputs()
-                    .iter()
-                    .any(|output| output.zkproof().is_none());
-            if !requires_proofs {
-                return Ok(());
-            }
             if !has_anchor {
                 return Err(SaplingVerifierError::Custom(PcztError::UpstreamFailed {
                     reason: "sapling proof creation requires the bundle anchor".into(),

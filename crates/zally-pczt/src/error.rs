@@ -92,12 +92,14 @@ pub enum PcztError {
         spend_index: usize,
     },
 
-    /// A Sapling spend needs a proof but carries no proof-generation key, so it cannot be
-    /// proven without spending-key material.
+    /// A Sapling bundle needs proving and this spend lacks its proof-generation key.
+    /// Even a proven spend needs its key when another proof in the bundle is missing.
     ///
     /// `not_retryable`: an Updater must set the key, or the caller must prove with the seed
     /// that controls the spend.
-    #[error("Sapling spend {spend_index} lacks the proof-generation key its proof requires")]
+    #[error(
+        "Sapling spend {spend_index} lacks the proof-generation key required to prove the bundle"
+    )]
     SaplingProofGenerationKeyMissing {
         /// Index of the first such spend in the PCZT's Sapling bundle.
         spend_index: usize,
