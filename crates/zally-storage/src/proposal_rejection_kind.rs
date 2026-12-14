@@ -76,6 +76,29 @@ pub enum ProposalRejectionKind {
     ///
     /// Posture: [`FailurePosture::NotRetryable`].
     Other,
+    /// A shielded sweep was refused because the account has active dispense holds.
+    ///
+    /// A sweep spends every spendable note of its pool, so it would spend value a hold
+    /// reserves.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`] until every hold of the account is released
+    /// or finalized.
+    HoldsOutstanding {
+        /// Sum of the account's active holds.
+        reserved_zat: Zatoshis,
+    },
+    /// The sweep the wallet can build now pays a different amount or fee than the caller
+    /// approved, because notes arrived, confirmed, were spent, or were locked or released
+    /// after the quote.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`] with the same approval; approve the current
+    /// amount and fee, or quote again.
+    QuoteChanged {
+        /// Amount the recipient would receive now.
+        total_zat: Zatoshis,
+        /// Fee the transaction would pay now.
+        fee_zat: Zatoshis,
+    },
 }
 
 /// A ZIP 218 limit on the shielded components of one block where NU7 is active.
@@ -117,7 +140,9 @@ impl ProposalRejectionKind {
             | Self::RecipientAddressExpired
             | Self::OrchardRecipientNeedsIronwood
             | Self::ShieldedLimitExceeded { .. }
-            | Self::Other => FailurePosture::NotRetryable,
+            | Self::Other
+            | Self::HoldsOutstanding { .. }
+            | Self::QuoteChanged { .. } => FailurePosture::NotRetryable,
         }
     }
 }

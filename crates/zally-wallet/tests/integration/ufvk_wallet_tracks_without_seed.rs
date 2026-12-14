@@ -13,9 +13,9 @@ use zally_keys::{Mnemonic, SeedMaterial, SeedSealing as _, Ufvk, derive_ufvk};
 use zally_storage::{Sqlite, SqliteOptions, WalletStorage};
 use zally_testkit::{InMemorySealing, MockChainSource, TempWalletPath};
 use zally_wallet::{
-    AccountKind, Capability, ExportPaymentDisclosurePlan, PaymentDisclosureProfile,
-    SealingCapability, SendPaymentPlan, ShieldTransparentPlan, SyncDriverPhase, SyncHandle, Wallet,
-    WalletError, WalletEvent,
+    AccountKind, Capability, ExportPaymentDisclosurePlan, ParsedPayment, PaymentDisclosureProfile,
+    PaymentRequest, SealingCapability, SendPaymentPlan, SendPaymentRequestPlan,
+    ShieldTransparentPlan, SyncDriverPhase, SyncHandle, Wallet, WalletError, WalletEvent,
 };
 
 use super::reorg_fixtures::{
@@ -139,7 +139,75 @@ async fn exported_ufvk_tracks_the_funded_account_and_refuses_local_spending()
         .await?;
     assert!(address.has_orchard());
 
+    assert_can_preview_without_signing(
+        &replica,
+        base.network,
+        address.encode(&base.network.to_parameters()),
+    )
+    .await?;
     assert_local_spending_is_refused(&funded, &replica).await
+}
+
+async fn assert_can_preview_without_signing(
+    replica: &UfvkReplica,
+    network: Network,
+    encoded: String,
+) -> Result<(), FixtureError> {
+    use zally_chain::ShieldedPool;
+    use zally_wallet::{SendShieldedSweepPlan, ShieldedSweepPlan};
+
+    let recipient = PaymentRecipient::UnifiedAddress { encoded, network };
+    let submitter = transaction_id_submitter(network);
+    let request_key = key("ufvk-request-0001")?;
+    let request = PaymentRequest::from_payments(
+        vec![ParsedPayment::new(recipient.clone(), zatoshis(50_000)?)],
+        network,
+    )?;
+    let preview = replica
+        .wallet
+        .propose_payment_request(replica.account_id, &request)
+        .await?;
+    assert_eq!(preview.network(), network);
+    assert_eq!(preview.total_zat().as_u64(), 50_000);
+    let batch = replica
+        .wallet
+        .send_payment_request(SendPaymentRequestPlan::new(
+            replica.account_id,
+            request_key.clone(),
+            request,
+            &submitter,
+        ))
+        .await;
+    assert!(
+        is_missing_spending_key(&batch, "send_payment_request"),
+        "{batch:?}"
+    );
+
+    let sweep = ShieldedSweepPlan::new(replica.account_id, ShieldedPool::Sapling, recipient);
+    let quote = replica.wallet.propose_shielded_sweep(&sweep).await?;
+    assert_eq!(quote.network(), network);
+    let sent = replica
+        .wallet
+        .send_shielded_sweep(SendShieldedSweepPlan::new(
+            quote,
+            request_key.clone(),
+            &submitter,
+        ))
+        .await;
+    assert!(
+        is_missing_spending_key(&sent, "send_shielded_sweep"),
+        "{sent:?}"
+    );
+
+    assert_eq!(submitter.handle().submission_count(), 0);
+    assert_eq!(
+        replica
+            .storage
+            .find_idempotent_submission(&request_key)
+            .await?,
+        None
+    );
+    Ok(())
 }
 
 /// Sends, shieldings, and disclosures fail before they submit or bind an idempotency key.

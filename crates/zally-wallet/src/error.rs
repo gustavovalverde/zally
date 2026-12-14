@@ -6,6 +6,8 @@ use zally_keys::{KeyDerivationError, SealingError, ViewingKeyError};
 use zally_pczt::{PaymentDisclosureExportError, PcztError};
 use zally_storage::{AccountKind, ProposalRejectionKind, StorageError};
 
+use crate::pending_receive::MempoolTransactionDefect;
+
 /// Error returned by [`crate::Wallet`] operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -473,6 +475,60 @@ pub enum WalletError {
         /// Name of the refused `Wallet` method.
         operation: &'static str,
     },
+
+    /// A transaction the mempool source served failed verification, so the wallet did not
+    /// trial-decrypt it. The source broke its contract: it serves only transactions its node
+    /// accepted, under the ID their bytes commit to.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]: check the source's network and version.
+    /// A fresh observation reads the same transaction until it leaves the mempool.
+    #[error("mempool transaction {tx_id} failed verification: {defect}")]
+    MempoolTransactionUnverified {
+        /// Transaction ID the source reported.
+        tx_id: TxId,
+        /// What failed.
+        defect: MempoolTransactionDefect,
+    },
+
+    /// Work the wallet ran on a blocking thread panicked or was cancelled before it finished.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]: a panic indicates a Zally bug or an
+    /// upstream invariant violation, and retrying repeats it.
+    #[error("blocking task panicked or was cancelled: {reason}")]
+    BlockingTaskFailed {
+        /// Underlying join-error description.
+        reason: String,
+    },
+
+    /// A payment request cannot be paid as given in one transaction.
+    ///
+    /// Returned by [`crate::Wallet::propose_payment_request`],
+    /// [`crate::Wallet::send_payment_request`], [`crate::PaymentRequest::from_payments`], and
+    /// [`crate::PaymentRequest::from_uri`] before the wallet reads its notes, unseals its seed,
+    /// or records anything.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: the caller must change the request.
+    #[error("payment request rejected ({kind:?}) at payment {payment_index:?}")]
+    PaymentRequestRejected {
+        /// Position of the offending payment in [`crate::PaymentRequest::payments`], or `None`
+        /// when the request as a whole is at fault.
+        payment_index: Option<usize>,
+        /// What is wrong with the request.
+        kind: PaymentRequestRejectionKind,
+    },
+
+    /// A shielded sweep's recipient or memo cannot be paid by one shielded transaction.
+    ///
+    /// Returned by [`crate::Wallet::propose_shielded_sweep`] and
+    /// [`crate::Wallet::send_shielded_sweep`] before the wallet reads its notes, unseals its
+    /// seed, or records anything.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: the caller must change the sweep plan.
+    #[error("shielded sweep rejected ({kind:?})")]
+    ShieldedSweepRejected {
+        /// What is wrong with the plan.
+        kind: ShieldedSweepRejectionKind,
+    },
 }
 
 impl WalletError {
@@ -505,13 +561,17 @@ impl WalletError {
             | Self::SubmittedTransactionIdMismatch { .. }
             | Self::TargetExpiryMismatch { .. }
             | Self::SourceReorgWindowTooShallow { .. }
-            | Self::SyncDriverFailed { .. } => FailurePosture::RequiresOperator,
+            | Self::SyncDriverFailed { .. }
+            | Self::MempoolTransactionUnverified { .. }
+            | Self::BlockingTaskFailed { .. } => FailurePosture::RequiresOperator,
             Self::AccountAlreadyExists
             | Self::SpendingKeyUnavailable { .. }
             | Self::MemoOnTransparentRecipient
             | Self::ShieldedInputsOnTexRecipient
             | Self::InsufficientBalance { .. }
             | Self::PaymentRequestParseFailed { .. }
+            | Self::PaymentRequestRejected { .. }
+            | Self::ShieldedSweepRejected { .. }
             | Self::SubmissionRejected { .. }
             | Self::TransactionUnmineable { .. }
             | Self::PaymentDisclosureSourceMissing { .. }
@@ -532,6 +592,52 @@ impl WalletError {
     pub fn is_retryable(&self) -> bool {
         self.posture().allows_retry()
     }
+}
+
+/// Why a payment request cannot be paid as given in one transaction.
+///
+/// Carried by [`WalletError::PaymentRequestRejected`]. Every kind is
+/// [`FailurePosture::NotRetryable`]: the same request fails the same way.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PaymentRequestRejectionKind {
+    /// The request carries no payments.
+    NoPayments,
+    /// The payment amounts add up to more than `MAX_MONEY` (21,000,000 ZEC).
+    TotalOverflow,
+    /// A payment's amount is zero.
+    ZeroAmount,
+    /// A recipient address belongs to another network than the request's.
+    RecipientNetworkMismatch,
+    /// A recipient's encoded address does not decode, or decodes as another kind of address
+    /// than its [`zally_core::PaymentRecipient`] variant names.
+    RecipientMalformed,
+    /// A payment carries a memo for a recipient that can only be paid transparently
+    /// (ZIP-302), including a Unified Address whose only receiver is transparent.
+    MemoOnTransparentRecipient,
+    /// A recipient is a ZIP 320 TEX address. Paying one takes two transactions, and a payment
+    /// request is paid by one; pay it with [`crate::Wallet::send_payment`] instead.
+    TexRecipient,
+}
+
+/// Why a shielded sweep's recipient or memo cannot be paid by one shielded transaction.
+///
+/// Carried by [`WalletError::ShieldedSweepRejected`]. Every kind is
+/// [`FailurePosture::NotRetryable`]: the same plan fails the same way.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ShieldedSweepRejectionKind {
+    /// The recipient is tagged with, or encoded for, another network than the wallet's.
+    RecipientNetworkMismatch,
+    /// The recipient's encoded address does not decode, or decodes as another kind of
+    /// address than its [`zally_core::PaymentRecipient`] variant names.
+    RecipientMalformed,
+    /// The plan carries a memo for a recipient that can only be paid transparently
+    /// (ZIP-302), including a Unified Address whose only receiver is transparent.
+    MemoOnTransparentRecipient,
+    /// The recipient is a ZIP 320 TEX address, which can only be paid from a transparent
+    /// input, so a sweep of shielded notes would take a second transaction.
+    TexRecipient,
 }
 
 /// Maps the two-state retry posture exposed by boundary errors that still expose
@@ -605,6 +711,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one entry per WalletError variant keeps the posture check exhaustive"
+    )]
     fn wallet_error_posture_match_complete() {
         let variants = [
             WalletError::Sealing(SealingError::NoSealedSeed),
@@ -681,6 +791,13 @@ mod tests {
                 source: Box::new(WalletError::AccountNotFound),
             },
             WalletError::SyncDriverFailed { reason: "x".into() },
+            WalletError::PaymentRequestRejected {
+                payment_index: Some(0),
+                kind: PaymentRequestRejectionKind::TexRecipient,
+            },
+            WalletError::ShieldedSweepRejected {
+                kind: ShieldedSweepRejectionKind::TexRecipient,
+            },
         ];
         for e in variants {
             let _ = e.posture();
@@ -750,6 +867,57 @@ mod tests {
         };
         assert_eq!(missing_key.posture(), FailurePosture::NotRetryable);
         assert!(!missing_key.is_retryable());
+    }
+
+    #[test]
+    fn pending_receive_failures_require_an_operator() {
+        let unverified = WalletError::MempoolTransactionUnverified {
+            tx_id: TxId::from_bytes([0; 32]),
+            defect: MempoolTransactionDefect::Unparseable,
+        };
+        assert_eq!(unverified.posture(), FailurePosture::RequiresOperator);
+        let blocking = WalletError::BlockingTaskFailed { reason: "x".into() };
+        assert_eq!(blocking.posture(), FailurePosture::RequiresOperator);
+    }
+
+    #[test]
+    fn a_rejected_payment_request_is_not_retryable() {
+        let err = WalletError::PaymentRequestRejected {
+            payment_index: None,
+            kind: PaymentRequestRejectionKind::NoPayments,
+        };
+        assert_eq!(err.posture(), FailurePosture::NotRetryable);
+    }
+
+    #[test]
+    fn a_refused_sweep_is_not_retryable() {
+        let rejected = WalletError::ShieldedSweepRejected {
+            kind: ShieldedSweepRejectionKind::RecipientMalformed,
+        };
+        let held = WalletError::from(StorageError::ProposalRejected {
+            kind: ProposalRejectionKind::HoldsOutstanding {
+                reserved_zat: Zatoshis::try_from(10_000_u64).unwrap_or(Zatoshis::zero()),
+            },
+            reason: "held".into(),
+        });
+        let changed = WalletError::from(StorageError::ProposalRejected {
+            kind: ProposalRejectionKind::QuoteChanged {
+                total_zat: Zatoshis::zero(),
+                fee_zat: Zatoshis::zero(),
+            },
+            reason: "changed".into(),
+        });
+        for err in [rejected, held, changed] {
+            assert_eq!(err.posture(), FailurePosture::NotRetryable, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_storage_operation_requires_operator() {
+        let err = WalletError::from(StorageError::OperationUnsupported {
+            operation: "prepare_payments",
+        });
+        assert_eq!(err.posture(), FailurePosture::RequiresOperator);
     }
 
     #[test]

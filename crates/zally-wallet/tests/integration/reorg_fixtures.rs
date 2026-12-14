@@ -30,6 +30,7 @@ use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_transparent::address::Script;
+use zcash_transparent::bundle::OutPoint;
 
 /// Funding transaction for the transparent UTXO the wallet shields.
 pub(crate) const TRANSPARENT_FUNDING_TX_ID: [u8; 32] = [0x77; 32];
@@ -96,7 +97,22 @@ pub(crate) async fn chain_wallet_with_gap_limit(
     options: WalletOptions,
     gap_limit: TransparentGapLimit,
 ) -> Result<ChainWallet, FixtureError> {
-    let network = regtest_with_nu7_from_height_one();
+    chain_wallet_on(
+        regtest_with_nu7_from_height_one(),
+        tip_height,
+        options,
+        gap_limit,
+    )
+    .await
+}
+
+/// Same as [`chain_wallet_with_gap_limit`], on a caller-supplied network.
+pub(crate) async fn chain_wallet_on(
+    network: Network,
+    tip_height: u32,
+    options: WalletOptions,
+    gap_limit: TransparentGapLimit,
+) -> Result<ChainWallet, FixtureError> {
     let temp = TempWalletPath::create()?;
     let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
     let spend_path = temp.dir().join(zcash_proofs::SAPLING_SPEND_NAME);
@@ -134,6 +150,8 @@ pub(crate) struct FundedChain {
     pub shielding: Transaction,
     pub shielding_tx_id: TxId,
     pub shielding_key: IdempotencyKey,
+    /// What `Wallet::shield_transparent_funds` returned when it shielded the UTXO.
+    pub shielding_outcome: SendOutcome,
     pub funding_height: u32,
     pub tip_height: u32,
 }
@@ -167,7 +185,53 @@ pub(crate) async fn funded_chain_with_gap_limit(
     pre_funding_tip: u32,
     gap_limit: TransparentGapLimit,
 ) -> Result<FundedChain, FixtureError> {
-    let base = chain_wallet_with_gap_limit(
+    funded_chain_worth(pre_funding_tip, gap_limit, TRANSPARENT_UTXO_ZAT).await
+}
+
+/// A wallet with one mined Sapling note, funded by a transparent UTXO worth `funding_zat`,
+/// submitting without retrying so every submit error reaches the caller.
+pub(crate) async fn wallet_with_spendable_note(
+    funding_zat: u64,
+) -> Result<ChainWallet, FixtureError> {
+    let funded = funded_chain_worth(
+        PRE_FUNDING_TIP_HEIGHT,
+        TransparentGapLimit::DEFAULT,
+        funding_zat,
+    )
+    .await?;
+    let base = funded.base;
+    base.chain_handle
+        .advance_tip(BlockHeight::from(SPEND_TIP_HEIGHT));
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
+    base.wallet
+        .set_retry_policy(zally_wallet::RetryPolicy::none());
+    Ok(base)
+}
+
+/// Same as [`funded_chain_with_gap_limit`], shielding a transparent UTXO worth `funding_zat`.
+pub(crate) async fn funded_chain_worth(
+    pre_funding_tip: u32,
+    gap_limit: TransparentGapLimit,
+    funding_zat: u64,
+) -> Result<FundedChain, FixtureError> {
+    funded_chain_on(
+        regtest_with_nu7_from_height_one(),
+        pre_funding_tip,
+        gap_limit,
+        funding_zat,
+    )
+    .await
+}
+
+/// Same as [`funded_chain_worth`], on a caller-supplied network.
+pub(crate) async fn funded_chain_on(
+    network: Network,
+    pre_funding_tip: u32,
+    gap_limit: TransparentGapLimit,
+    funding_zat: u64,
+) -> Result<FundedChain, FixtureError> {
+    let base = chain_wallet_on(
+        network,
         pre_funding_tip.saturating_sub(100),
         WalletOptions::default(),
         gap_limit,
@@ -179,7 +243,7 @@ pub(crate) async fn funded_chain_with_gap_limit(
     base.chain_handle
         .advance_tip(BlockHeight::from(pre_funding_tip));
     sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
-    record_transparent_utxo(&base, TRANSPARENT_FUNDING_TX_ID).await?;
+    record_transparent_utxo_worth(&base, TRANSPARENT_FUNDING_TX_ID, 1, funding_zat).await?;
 
     let submitter = Arc::new(transaction_id_submitter(base.network));
     let shielding_key = IdempotencyKey::try_from(SHIELDING_KEY.to_owned())
@@ -206,6 +270,7 @@ pub(crate) async fn funded_chain_with_gap_limit(
         shielding,
         shielding_tx_id,
         shielding_key,
+        shielding_outcome: outcome,
         funding_height,
         tip_height,
     };
@@ -235,6 +300,16 @@ pub(crate) async fn record_transparent_utxo_at(
     funding_tx_id: [u8; 32],
     mined_height: u32,
 ) -> Result<Vec<u8>, FixtureError> {
+    record_transparent_utxo_worth(base, funding_tx_id, mined_height, TRANSPARENT_UTXO_ZAT).await
+}
+
+/// Same as [`record_transparent_utxo_at`], for an output worth `funding_zat`.
+pub(crate) async fn record_transparent_utxo_worth(
+    base: &ChainWallet,
+    funding_tx_id: [u8; 32],
+    mined_height: u32,
+    funding_zat: u64,
+) -> Result<Vec<u8>, FixtureError> {
     let address = base
         .storage
         .derive_next_address_with_transparent(base.account_id)
@@ -244,14 +319,14 @@ pub(crate) async fn record_transparent_utxo_at(
     ))?;
     let script_pub_key_bytes = Script::from(transparent.script()).0.0;
     let tx_id = TxId::from_bytes(funding_tx_id);
-    let value_zat = zatoshis(TRANSPARENT_UTXO_ZAT)?;
+    let funding_zat = zatoshis(funding_zat)?;
     let mined_height = BlockHeight::from(mined_height);
     base.chain_handle.serve_transparent_utxos(
         script_pub_key_bytes.clone(),
         vec![TransparentUtxo {
             tx_id,
             output_index: 0,
-            value_zat,
+            value_zat: funding_zat,
             confirmed_at_height: mined_height,
             script_pub_key_bytes: script_pub_key_bytes.clone(),
         }],
@@ -262,7 +337,7 @@ pub(crate) async fn record_transparent_utxo_at(
             vec![TransparentUtxoRow::new(
                 tx_id,
                 0,
-                value_zat,
+                funding_zat,
                 mined_height,
                 script_pub_key_bytes.clone(),
             )],
@@ -562,6 +637,52 @@ pub(crate) fn sapling_trees_after(
             ironwood_commitment_tree_size: 0,
         },
     })
+}
+
+/// Fee `transaction` pays, from its inputs and outputs.
+///
+/// The fee is what its transparent inputs spend, less its transparent outputs, plus the value
+/// balance of each shielded bundle. `prevout_zat` gives the amount of the output each
+/// transparent input spends.
+pub(crate) fn paid_fee_zat(
+    transaction: &Transaction,
+    prevout_zat: impl Fn(&OutPoint) -> Option<u64>,
+) -> Result<u64, FixtureError> {
+    let mut balance_zat = 0_i128;
+    if let Some(bundle) = transaction.transparent_bundle() {
+        for input in &bundle.vin {
+            let spent_zat = prevout_zat(input.prevout()).ok_or(FixtureError::Fixture(
+                "a transparent input spends an unknown output",
+            ))?;
+            balance_zat += i128::from(spent_zat);
+        }
+        for output in &bundle.vout {
+            balance_zat -= i128::from(output.value().into_u64());
+        }
+    }
+    if let Some(bundle) = transaction.sapling_bundle() {
+        balance_zat += i128::from(i64::from(*bundle.value_balance()));
+    }
+    if let Some(bundle) = transaction.orchard_bundle() {
+        balance_zat += i128::from(i64::from(*bundle.value_balance()));
+    }
+    if let Some(bundle) = transaction.ironwood_bundle() {
+        balance_zat += i128::from(i64::from(*bundle.value_balance()));
+    }
+    u64::try_from(balance_zat).map_err(|_| FixtureError::Fixture("outputs exceed inputs"))
+}
+
+/// Value of the output of `funding` that `outpoint` names, if `outpoint` names one.
+pub(crate) fn spent_output_zat(funding: &Transaction, outpoint: &OutPoint) -> Option<u64> {
+    if outpoint.hash() != funding.txid().as_ref() {
+        return None;
+    }
+    let index = usize::try_from(outpoint.n()).ok()?;
+    funding
+        .transparent_bundle()?
+        .vout
+        .get(index)
+        .map(|output| output.value().into_u64())
 }
 
 /// Transaction id of a serialized NU7 transaction, or all zeros when it does not parse.

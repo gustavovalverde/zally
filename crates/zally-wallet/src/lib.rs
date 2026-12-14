@@ -13,6 +13,7 @@ mod metrics;
 mod options;
 mod pczt;
 mod pending_broadcast_retirement;
+mod pending_receive;
 mod pending_transparent_inputs;
 mod received_note;
 mod reorg;
@@ -33,20 +34,25 @@ pub use account_balance::AccountBalance;
 pub use capabilities::{Capability, SealingCapability, StorageCapability, WalletCapabilities};
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitBreakerState};
 pub use disclosure::{ExportPaymentDisclosurePlan, PaymentDisclosure};
-pub use error::WalletError;
+pub use error::{PaymentRequestRejectionKind, ShieldedSweepRejectionKind, WalletError};
 pub use event::{WalletEvent, WalletEventStream};
 pub use exposed_address::ExposedAddress;
 pub use hold::{Hold, LockedNotesSummary};
 pub use metrics::WalletMetrics;
 pub use options::WalletOptions;
+pub use pending_receive::{
+    MempoolTransactionDefect, PendingReceiveRemoval, PendingReceiveStream, PendingReceiveUpdate,
+    PendingShieldedReceive,
+};
 pub use pending_transparent_inputs::{PendingTransparentInput, PendingTransparentInputs};
 pub use received_note::ShieldedReceiveRecord;
 pub use retry::{HasFailurePosture, RetryPolicy, with_retry};
 pub use shielded_receive_memo::ShieldedReceiveMemo;
 pub use source_halt::SourceHalt;
 pub use spend::{
-    BroadcastOutcome, ParsedPayment, PaymentRequest, Proposal, ProposalPlan, SendOutcome,
-    SendPaymentPlan, ShieldTransparentPlan, SignedPczt,
+    BroadcastOutcome, ParsedPayment, PaymentRequest, PaymentRequestProposal, Proposal,
+    ProposalPlan, SendOutcome, SendPaymentPlan, SendPaymentRequestPlan, SendShieldedSweepPlan,
+    ShieldTransparentPlan, ShieldedSweepPlan, ShieldedSweepQuote, SignedPczt,
 };
 pub use status::{SyncStatus, WalletStatus};
 pub use sync::{

@@ -1,7 +1,8 @@
 //! Regression: `Wallet::send_payment` returns the prior `tx_id` for a recorded key.
 //!
 //! It builds nothing when the supplied `IdempotencyKey` is already recorded in the ledger. The
-//! wallet holds no bytes for this prior transaction, so it has nothing to submit again either.
+//! wallet holds no bytes for this prior transaction, so it has nothing to submit again either,
+//! and no record of its fee.
 
 use zally_core::{
     IdempotencyKey, IdempotencyKeyError, PaymentRecipient, TxId, Zatoshis, ZatoshisError,
@@ -53,6 +54,11 @@ async fn send_payment_short_circuits_on_known_idempotency_key() -> Result<(), Te
         submitter_handle.submission_count(),
         0,
         "the submitter must not be called when the ledger hit short-circuits"
+    );
+    assert_eq!(
+        outcome.signed.fee_zat,
+        Zatoshis::zero(),
+        "a transaction the wallet has no record of reports a zero fee"
     );
     Ok(())
 }

@@ -34,7 +34,9 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `MemoOnTransparentRecipient` | `not_retryable` | ZIP-302 forbids memos on transparent recipients, including a Unified Address whose only receiver is transparent. |
 | `ShieldedInputsOnTexRecipient` | `not_retryable` | ZIP-320 requires transparent-only inputs for TEX. |
 | `InsufficientBalance` | `not_retryable` | The wallet lacks spendable funds for a reservation or a send, including a proposal librustzcash rejected for insufficient funds. |
-| `PaymentRequestParseFailed` | `not_retryable` | ZIP-321 URI parsing failed. |
+| `PaymentRequestParseFailed` | `not_retryable` | ZIP-321 URI parsing failed. The reason does not repeat the URI text. |
+| `PaymentRequestRejected` | `not_retryable` | A payment request cannot be paid as given in one transaction, so `Wallet::propose_payment_request`, `Wallet::send_payment_request`, `PaymentRequest::from_payments`, or `PaymentRequest::from_uri` refused it before any IO. The two constructors refuse only an empty request and recipients on another network or of another kind. `payment_index` names the offending payment, or is `None` when the whole request is at fault; `kind` is the `PaymentRequestRejectionKind`. |
+| `ShieldedSweepRejected` | `not_retryable` | `Wallet::propose_shielded_sweep` or `Wallet::send_shielded_sweep` refused the sweep's recipient or memo before any IO; `kind` is the `ShieldedSweepRejectionKind`. |
 | `ProposalRejected` | Follows `ProposalRejectionKind` | The proposal or its transaction could not be built; `kind` says why. |
 | `SubmissionRejected` | `not_retryable` | The node rejected the submitted transaction. The send's idempotency key stays bound to it, so a retry with the same key returns it, until the pending-broadcast verdict records it as unmineable (CORE-5). |
 | `TransactionUnmineable` | `not_retryable` | A PCZT can never be mined, so it was refused before signing, proving, or extraction and its inputs were released; `reason` is the `UnmineableReason`. Recreate it; signing it again cannot repair it. The verdict assumes the wallet is the PCZT's sole broadcaster. |
@@ -55,6 +57,8 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `SyncDriverFailed` | Carries `FailurePosture` | The sync driver failed outside a wallet operation. Cancellation surfaces `Retryable`; panic surfaces `RequiresOperator`. |
 | `ShieldedReceiveNotFound` | `not_retryable` | The account received no note in the receive's pool at its output index of the transaction, mined at its height. Pass a receive the account's `Wallet::list_shielded_receives` returns. |
 | `ShieldedReceiveBlockDiverged` | `restartable` | `Wallet::sync_shielded_receive_memo` found the transaction outside the block the wallet recorded for the receive, or the wallet's block at that height changed during the lookup. Nothing was stored. Sync, list the receives again, and retry. |
+| `MempoolTransactionUnverified` | `requires_operator` | A transaction the mempool source served failed verification before trial decryption, so `Wallet::observe_pending_receives` ended; `defect` is the [`MempoolTransactionDefect`](#mempooltransactiondefect). The source served bytes its node could not have accepted under that ID and network. Observing again reads the same transaction until it leaves the mempool. |
+| `BlockingTaskFailed` | `requires_operator` | Work the wallet ran on a blocking thread, such as trial decryption of mempool transactions, panicked or was cancelled. A panic indicates a Zally bug or an upstream invariant violation, and retrying repeats it. |
 
 ## ChainSourceError
 
@@ -64,17 +68,20 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `BlockHeightBelowFloor` | `not_retryable` | Requested height is below the source's earliest available block. |
 | `BlockHeightAboveVisibleTip` | `not_retryable` | Requested height is above the epoch's visible tip; acquire a new `ChainEpoch`. |
 | `NetworkMismatch` | `requires_operator` | The source serves a different network than the caller asked for. |
-| `CapabilitiesUnavailable` | `requires_operator` | The endpoint does not advertise every capability required for event-driven native sync. |
+| `CapabilitiesUnavailable` | `requires_operator` | The endpoint does not advertise every capability the call requires: those of event-driven native sync, or the mempool snapshot or mempool-event capability of a `MempoolSource` read. |
 | `ContractRevisionUnsupported` | `requires_operator` | The endpoint contract revision is older than the linked `zinder-client` requires (revision 8 for `zinder-client` 0.29.0). |
 | `ChainEpochPinUnavailable` | `restartable` | The pinned epoch expired; restart the wallet sync against a fresh epoch. |
 | `ChainEventCursorExpired` | `restartable` | Reconcile the wallet against a fresh epoch, then subscribe from the earliest retained event. |
 | `ChainEventCursorInvalid` | `not_retryable` | The source did not issue the resume cursor; discard it and subscribe from the earliest retained event. |
+| `MempoolCursorExpired` | `restartable` | The source no longer retains the mempool snapshot page cursor or mempool-event cursor; discard the walk and the event cursor and read a fresh mempool snapshot. |
+| `MempoolCursorInvalid` | `not_retryable` | The source did not issue the mempool cursor; discard it and read a fresh mempool snapshot. |
 | `TransactionAbsenceUnprovable` | `requires_operator` | The source missed a transaction but cannot prove it absent, because its history starts after genesis (`first_available_height`) or its server predates typed absence answers. The transaction stays unjudged; point the wallet at a source that retains complete history. |
 | `MalformedCompactBlock` | `requires_operator` | The source returned bytes that did not decode; investigate the upstream version. |
 | `CompactBlockStreamOrder` | `requires_operator` | A compact-block range was incomplete, duplicated, or out of order. |
 | `TreeStateAnchorHeightMismatch` | `requires_operator` | A tree-state artifact did not match the exact requested anchor height. |
 | `MalformedSubtreeRootPage` | `requires_operator` | A subtree-root page exceeded its requested count or violated index or height ordering. |
 | `MalformedTransparentUtxoSet` | `requires_operator` | A UTXO set contained a future-height output, duplicate outpoint, or receiver mismatch. |
+| `MalformedMempoolSnapshot` | `requires_operator` | The endpoint rejected a malformed snapshot response, or a page carried more transactions than requested, changed its event start within one walk, returned an empty or unchanged continuation cursor, continued without transactions, or named a source tip other than its epoch's visible tip. |
 | `BlockingTaskFailed` | `retryable` | A `spawn_blocking` task panicked or was cancelled. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root query path on this chain source. |
 | `Indexer(IndexerError)` | Mirrors `IndexerError::retry_policy` | Lossless pass-through of a `zinder-client` error. |
@@ -111,6 +118,18 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 | `Expired` | The next block is above the transaction's expiry height. |
 | `ConsensusBranchMismatch` | The transaction commits to a consensus branch the chain has left, for example NU6.3 once NU7 is active. |
 | `VersionNotAccepted` | The next block's consensus branch rejects the transaction version, such as v4 once NU7 is active (ZIP 2003). |
+
+## MempoolTransactionDefect
+
+Carried by `WalletError::MempoolTransactionUnverified`. No variant carries transaction bytes.
+
+| Defect | Meaning |
+|--------|---------|
+| `Unparseable` | The bytes do not parse as a transaction under the consensus rules for the height after `observed_at_height`. |
+| `TrailingBytes` | Bytes follow the serialized transaction; `trailing_byte_count` says how many. |
+| `TransactionIdMismatch` | The bytes commit to `parsed_tx_id`, not the ID the source reported. |
+| `ObservedHeightOutOfRange` | The source reported an `observed_at_height` no block can follow, so no consensus rules apply to the transaction. |
+| `NoteAmountOutOfRange` | A note decrypted for the account is worth more than the money supply. |
 
 ## StorageError
 
@@ -169,7 +188,34 @@ Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`.
 | `OrchardRecipientNeedsIronwood` | `not_retryable` | After NU6.3, an Orchard-receiver payment can only be delivered through the Ironwood pool, which a transaction of the requested version cannot carry. |
 | `SelectionContractViolated` | `requires_operator` | librustzcash reported a broken internal contract while selecting inputs or building a step, such as a selected note it was asked to exclude or an Orchard-pool payment after Ironwood activation. |
 | `ShieldedLimitExceeded` | `not_retryable` | Once NU7 is active, a transaction of the proposal would carry more shielded components than ZIP 218 allows in one block, so no block could include it. `limit` names the bound (`ShieldedBlockLimit`: Orchard actions, Ironwood actions, Sapling spends and outputs, or all shielded pools together) and `component_count` the padded count. Send a smaller amount, or consolidate notes first. |
+| `HoldsOutstanding` | `not_retryable` | A shielded sweep was refused because active dispense holds reserve `reserved_zat` of the account, and the sweep would spend that value. Release or finalize the holds, then sweep. |
+| `QuoteChanged` | `not_retryable` | A shielded sweep would no longer pay the approved amount and fee, because the wallet's notes changed after the quote. `total_zat` and `fee_zat` carry what the sweep pays now. The input locks are released and nothing is recorded. Have the new amount approved, then send it. |
 | `Other` | `not_retryable` | Any other rejection; the reason carries the detail. |
+
+## PaymentRequestRejectionKind
+
+Carried by `WalletError::PaymentRequestRejected`. Every kind is `not_retryable`: the same request fails the same way, so the caller must change it.
+
+| Kind | Meaning |
+|------|---------|
+| `NoPayments` | The request carries no payments. |
+| `TotalOverflow` | The payment amounts add up to more than `MAX_MONEY` (21,000,000 ZEC). |
+| `ZeroAmount` | A payment's amount is zero. |
+| `RecipientNetworkMismatch` | A recipient is tagged with, or encoded for, another network than the request's. |
+| `RecipientMalformed` | A recipient's encoded address does not decode, or decodes as another kind of address than its `PaymentRecipient` variant names. |
+| `MemoOnTransparentRecipient` | A payment carries a non-empty memo for a recipient that can only be paid transparently (ZIP-302), including a Unified Address whose only receiver is transparent. |
+| `TexRecipient` | A recipient is a ZIP 320 TEX address, which is paid from a second transaction. A request is paid by one transaction, so pay the TEX address with `Wallet::send_payment`. |
+
+## ShieldedSweepRejectionKind
+
+Carried by `WalletError::ShieldedSweepRejected`. Every kind is `not_retryable`: the same sweep fails the same way, so the caller must change it.
+
+| Kind | Meaning |
+|------|---------|
+| `RecipientNetworkMismatch` | The recipient is tagged with, or encoded for, another network than the wallet's. |
+| `RecipientMalformed` | The recipient's encoded address does not decode, or decodes as another kind of address than its `PaymentRecipient` variant names. |
+| `MemoOnTransparentRecipient` | The sweep carries a non-empty memo for a recipient that can only be paid transparently (ZIP-302), including a Unified Address whose only receiver is transparent. |
+| `TexRecipient` | The recipient is a ZIP 320 TEX address, which is paid from a second transaction. A sweep is paid by one transaction. |
 
 ## PcztError
 

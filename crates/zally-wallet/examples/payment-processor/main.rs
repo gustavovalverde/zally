@@ -1,19 +1,17 @@
-//! Payment-processor cookbook example.
+//! Preview a two-recipient ZIP-321 invoice on Regtest.
 //!
-//! Parses a ZIP-321 payment URI, validates the recipient, memo, and amount, then proposes a
-//! payment. The example exercises the ZIP-321 to `ProposalPlan` to `Wallet::propose` path
-//! that operators wire into their merchant-side flow. Against an empty test wallet the
-//! proposal short-circuits with `WalletError::InsufficientBalance`.
+//! The example derives both addresses locally and leaves the paying wallet empty.
+//! A merchant supplies the URI in an actual payment flow.
 
 use std::io;
 
 use tempfile::TempDir;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-use zally_core::{BlockHeight, IdempotencyKey, Network};
+use zally_core::{BlockHeight, Network};
 use zally_keys::{AgeFileSealing, AgeFileSealingOptions};
 use zally_storage::{Sqlite, SqliteOptions};
-use zally_wallet::{ProposalPlan, Wallet, WalletError};
+use zally_wallet::{PaymentRequest, Wallet, WalletError};
 
 #[tokio::main]
 async fn main() -> Result<(), ExampleError> {
@@ -24,66 +22,50 @@ async fn main() -> Result<(), ExampleError> {
         .try_init();
 
     let network = Network::regtest();
-    let temp = TempDir::new()?;
+    let directory = TempDir::new()?;
     let sealing = AgeFileSealing::new(AgeFileSealingOptions::at_path(
-        temp.path().join("wallet.age"),
+        directory.path().join("wallet.age"),
     ));
     let storage = Sqlite::new(SqliteOptions::for_network(
         network,
-        temp.path().join("wallet.db"),
+        directory.path().join("wallet.db"),
     ));
     let chain = zally_testkit::MockChainSource::new(network);
     let (wallet, account_id, _mnemonic) = Wallet::builder(network, sealing, storage)
         .create(&chain, BlockHeight::from(1))
         .await?;
+    chain.handle().advance_tip(BlockHeight::from(120));
+    wallet.sync(&chain).await?;
 
-    let idempotency = IdempotencyKey::try_from("invoice-2026-05-13-abc-123")
-        .map_err(|err| ExampleError::Idempotency(err.to_string()))?;
-    info!(
-        target: "zally::example",
-        event = "idempotency_key_registered",
-        key = idempotency.as_str(),
-        "payment-processor recorded idempotency key"
-    );
+    let params = network.to_parameters();
+    let merchant = wallet
+        .derive_next_address(account_id)
+        .await?
+        .encode(&params);
+    let courier = wallet
+        .derive_next_address(account_id)
+        .await?
+        .encode(&params);
+    let uri =
+        format!("zcash:?address={merchant}&amount=0.0004&address.1={courier}&amount.1=0.0001");
 
-    // In production: parse a real ZIP-321 URI here.
-    //   let request = PaymentRequest::from_uri(uri, network)?;
-    // For this example we build a `ProposalPlan` directly so the path is exercised even
-    // against the empty test storage.
-    let plan = ProposalPlan::conventional(
-        account_id,
-        zally_core::PaymentRecipient::UnifiedAddress {
-            encoded: "uregtest1example".into(),
-            network,
-        },
-        zally_core::Zatoshis::try_from(50_000_u64)
-            .map_err(|err| ExampleError::Zat(err.to_string()))?,
-        None,
-    );
-
-    match wallet.propose(plan).await {
-        Ok(proposal) => {
-            info!(
-                target: "zally::example",
-                event = "proposal_ready",
-                total_zat = proposal.total_zat().as_u64(),
-                fee_zat = proposal.fee_zat().as_u64(),
-                "proposal ready for sign+submit"
-            );
-        }
-        Err(WalletError::InsufficientBalance {
-            requested_zat,
-            spendable_zat,
-        }) => {
-            warn!(
-                target: "zally::example",
-                event = "proposal_short_circuited_insufficient_balance",
-                requested_zat = requested_zat.as_u64(),
-                spendable_zat = spendable_zat.as_u64(),
-                "proposal rejected: wallet has no spendable balance against the empty test storage"
-            );
-        }
-        Err(other) => return Err(other.into()),
+    let request = PaymentRequest::from_uri(&uri, network)?;
+    match wallet.propose_payment_request(account_id, &request).await {
+        Ok(proposal) => info!(
+            target: "zally::example",
+            event = "proposal_ready",
+            payment_count = proposal.payment_count(),
+            total_zat = proposal.total_zat().as_u64(),
+            fee_zat = proposal.fee_zat().as_u64(),
+            "invoice ready for approval"
+        ),
+        Err(WalletError::InsufficientBalance { .. }) => warn!(
+            target: "zally::example",
+            event = "proposal_short_circuited_insufficient_balance",
+            payment_count = request.payments().len(),
+            "the example wallet has no funds to pay the invoice"
+        ),
+        Err(error) => return Err(error.into()),
     }
 
     Ok(())
@@ -95,8 +77,4 @@ enum ExampleError {
     Wallet(#[from] WalletError),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
-    #[error("idempotency key invalid: {0}")]
-    Idempotency(String),
-    #[error("zatoshi amount invalid: {0}")]
-    Zat(String),
 }

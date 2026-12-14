@@ -10,7 +10,7 @@
 //! [`Sqlite`] is a cheap [`Clone`] handle holding only the
 //! channel sender; the actor lives until every clone is dropped.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -64,7 +64,7 @@ use zcash_keys::keys::transparent::gap_limits::GapLimits;
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey};
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters as _};
 use zcash_protocol::memo::Memo;
-use zcash_protocol::value::Zatoshis as UpstreamZatoshis;
+use zcash_protocol::value::{BalanceError, Zatoshis as UpstreamZatoshis};
 use zcash_protocol::{PoolType, ShieldedPool};
 use zcash_transparent::address::Script;
 use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
@@ -2005,18 +2005,7 @@ impl WalletStorage for Sqlite {
                 None,
             )?;
             check_zip218_limits(&params, &proposal)?;
-            let first_step = proposal.steps().first();
-            let balance = first_step.balance();
-            let payment_count = first_step.transaction_request().payments().len();
-            let target_height: zcash_protocol::consensus::BlockHeight =
-                proposal.min_target_height().into();
-
-            Ok(crate::wallet::ProposalSummary {
-                total_zat: Zatoshis::from(balance.total()),
-                fee_zat: Zatoshis::from(balance.fee_required()),
-                min_target_height: BlockHeight::from(u32::from(target_height)),
-                output_count: payment_count,
-            })
+            summarize_proposal(db, &params, &proposal)
         })
         .await
     }
@@ -2055,36 +2044,147 @@ impl WalletStorage for Sqlite {
                 source_pool,
                 Some(lock_request),
             )?;
-            let build_result = (|| {
-                check_zip218_limits(&params, &proposal)?;
-                ensure_proposal_anchors(db, &proposal)?;
-                let clock = storage_clock();
-                let mut rng = storage_os_rng();
-                let txids = zcash_client_backend::data_api::wallet::create_proposed_transactions::<
-                    Db,
-                    NetworkParameters,
-                    zcash_client_sqlite::error::SqliteClientError,
-                    zcash_client_backend::fees::StandardFeeRule,
-                    std::convert::Infallible,
-                    zcash_client_sqlite::ReceivedNoteId,
-                >(
-                    db,
-                    &params,
-                    &clock,
-                    &mut rng,
-                    &prover,
-                    &prover,
-                    &spending_keys,
-                    zcash_client_backend::wallet::OvkPolicy::Sender,
-                    &proposal,
-                    None,
-                )
-                .map_err(|err| classify_proposal_build_error(&err))?;
+            let built_transactions = check_zip218_limits(&params, &proposal).and_then(|()| {
+                create_payment_transactions(db, &params, &prover, &spending_keys, &proposal)
+            });
+            release_proposal_inputs_after_failure(
+                db,
+                &proposal,
+                lock_request.owner(),
+                built_transactions,
+            )
+        })
+        .await
+    }
 
-                prepared_transactions_with_inputs(db, &txids, &proposal, "created")
+    async fn propose_payments(
+        &self,
+        account_id: AccountId,
+        request: zcash_client_backend::zip321::TransactionRequest,
+    ) -> Result<crate::wallet::ProposalSummary, StorageError> {
+        let network = self.options.network;
+        let params = network.to_parameters();
+        self.with_db_mut(move |db| {
+            let account_uuid = resolve_account_uuid(db, network, account_id)?;
+            let proposal =
+                propose_transfer_proposal(db, &params, account_uuid, request, None, None)?;
+            refuse_more_than_one_transaction(&proposal)?;
+            check_zip218_limits(&params, &proposal)?;
+            summarize_proposal(db, &params, &proposal)
+        })
+        .await
+    }
+
+    async fn prepare_payments(
+        &self,
+        account_id: AccountId,
+        request: zcash_client_backend::zip321::TransactionRequest,
+        seed: &SeedMaterial,
+    ) -> Result<crate::wallet::PreparedTransaction, StorageError> {
+        let params = self.options.network.to_parameters();
+        let prover = self.options.resolve_sapling_prover()?;
+        let seed_bytes = SecretVec::new(seed.expose_secret().to_vec());
+        let network = self.options.network;
+
+        self.with_db_mut(move |db| {
+            let account_uuid = resolve_account_uuid(db, network, account_id)?;
+            let usk = derive_unified_spending_key(&params, &seed_bytes)?;
+            let spending_keys = SpendingKeys::from_unified_spending_key(usk);
+            let lock_request = proposal_lock_request();
+            let proposal = propose_transfer_proposal(
+                db,
+                &params,
+                account_uuid,
+                request,
+                None,
+                Some(lock_request),
+            )?;
+            let built_transaction = (|| {
+                refuse_more_than_one_transaction(&proposal)?;
+                check_zip218_limits(&params, &proposal)?;
+                create_one_transaction(db, &params, &prover, &spending_keys, &proposal)
             })();
 
-            release_proposal_inputs_after_failure(db, &proposal, lock_request.owner(), build_result)
+            release_proposal_inputs_after_failure(
+                db,
+                &proposal,
+                lock_request.owner(),
+                built_transaction,
+            )
+        })
+        .await
+    }
+
+    async fn propose_shielded_sweep(
+        &self,
+        request: crate::wallet::ShieldedSweepRequest,
+    ) -> Result<crate::wallet::ProposalSummary, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, request.network)?;
+        let params = network.to_parameters();
+        self.with_db_mut_and_ledger(move |db, ledger| {
+            let account_uuid = resolve_account_uuid(db, network, request.account_id)?;
+            refuse_sweep_with_active_holds(ledger, request.account_id)?;
+            let proposal =
+                propose_shielded_sweep_proposal(db, &params, account_uuid, request, None)?;
+            summarize_sweep(db, &params, &proposal)
+        })
+        .await
+    }
+
+    async fn prepare_shielded_sweep(
+        &self,
+        request: crate::wallet::ShieldedSweepRequest,
+        approved_total_zat: Zatoshis,
+        approved_fee_zat: Zatoshis,
+        seed: &SeedMaterial,
+    ) -> Result<crate::wallet::PreparedTransaction, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, request.network)?;
+        let params = network.to_parameters();
+        let prover = self.options.resolve_sapling_prover()?;
+        let seed_bytes = SecretVec::new(seed.expose_secret().to_vec());
+
+        self.with_db_mut_and_ledger(move |db, ledger| {
+            let account_uuid = resolve_account_uuid(db, network, request.account_id)?;
+            refuse_sweep_with_active_holds(ledger, request.account_id)?;
+            let usk = derive_unified_spending_key(&params, &seed_bytes)?;
+            let spending_keys = SpendingKeys::from_unified_spending_key(usk);
+            let lock_request = proposal_lock_request();
+            let proposal = propose_shielded_sweep_proposal(
+                db,
+                &params,
+                account_uuid,
+                request,
+                Some(lock_request),
+            )?;
+            let built_transaction = (|| {
+                let summary = summarize_sweep(db, &params, &proposal)?;
+                if summary.total_zat != approved_total_zat || summary.fee_zat != approved_fee_zat {
+                    return Err(StorageError::ProposalRejected {
+                        kind: ProposalRejectionKind::QuoteChanged {
+                            total_zat: summary.total_zat,
+                            fee_zat: summary.fee_zat,
+                        },
+                        reason: format!(
+                            "the sweep now pays {} with a fee of {}, not the approved {} with a \
+                             fee of {}",
+                            summary.total_zat,
+                            summary.fee_zat,
+                            approved_total_zat,
+                            approved_fee_zat
+                        ),
+                    });
+                }
+                create_one_transaction(db, &params, &prover, &spending_keys, &proposal)
+            })();
+
+            release_proposal_inputs_after_failure(
+                db,
+                &proposal,
+                lock_request.owner(),
+                built_transaction,
+            )
         })
         .await
     }
@@ -2287,6 +2387,7 @@ impl WalletStorage for Sqlite {
             posture: FailurePosture::NotRetryable,
         })?;
         let lock_owner = pending_pczt_lock_owner(&parsed)?;
+        let spent_outputs = pczt_spent_outputs(&parsed);
         let prover = self.options.resolve_sapling_prover()?;
         let (spend_vk, output_vk) = prover.verifying_keys();
 
@@ -2331,12 +2432,17 @@ impl WalletStorage for Sqlite {
                 // envelope, so the operator pending-broadcast read model has no inputs to
                 // record. Upstream transaction storage still persists the spends and clears
                 // the proposal locks.
-                let prepared = crate::wallet::PreparedTransaction::new(
+                let mut prepared = crate::wallet::PreparedTransaction::new(
                     zally_core::TxId::from_bytes(*tx_id.as_ref()),
                     raw_bytes,
                     Vec::new(),
                     tx_expiry_height,
                 );
+                if let Ok(Some(fee_zat)) = stored.fee_paid(|outpoint| {
+                    Ok::<_, BalanceError>(spent_outputs.get(outpoint).copied())
+                }) {
+                    prepared = prepared.with_fee_zat(Zatoshis::from(fee_zat));
+                }
                 record_finalized_pczt_bytes(ledger.as_ref(), prepared.tx_id, &pczt_bytes)?;
                 if let Some(lock_owner) = lock_owner {
                     delete_pending_pczt_inputs(ledger.as_ref(), lock_owner)?;
@@ -2496,18 +2602,20 @@ impl WalletStorage for Sqlite {
             step_ids
                 .into_iter()
                 .map(|step_id| {
-                    let (raw_bytes, mined_height) = conn
+                    let (raw_bytes, mined_height, fee_zat) = conn
                         .query_row(
                             "SELECT IFNULL( \
                                  (SELECT raw FROM transactions WHERE txid = ?1), \
                                  (SELECT raw_tx_bytes FROM ext_zally_reverted_broadcasts \
                                   WHERE tx_id_bytes = ?1)), \
-                             (SELECT mined_height FROM transactions WHERE txid = ?1)",
+                             (SELECT mined_height FROM transactions WHERE txid = ?1), \
+                             (SELECT fee FROM transactions WHERE txid = ?1 AND typeof(fee) = 'integer')",
                             [step_id.as_bytes().as_slice()],
                             |row| {
                                 Ok((
                                     row.get::<_, Option<Vec<u8>>>(0)?,
                                     row.get::<_, Option<u32>>(1)?,
+                                    row.get::<_, Option<i64>>(2)?,
                                 ))
                             },
                         )
@@ -2516,6 +2624,20 @@ impl WalletStorage for Sqlite {
                         tx_id: step_id,
                         raw_bytes,
                         mined_height: mined_height.map(BlockHeight::from),
+                        // A missing or malformed fee must leave a bound payment replayable.
+                        fee_zat: fee_zat.and_then(|stored_zat| {
+                            decode_row_zatoshis(stored_zat, "transactions.fee")
+                                .inspect_err(|error| {
+                                    tracing::warn!(
+                                        target: "zally::storage",
+                                        event = "send_step_fee_unreadable",
+                                        tx_id = %step_id,
+                                        %error,
+                                        "the stored fee is out of range; reporting it as unknown"
+                                    );
+                                })
+                                .ok()
+                        }),
                     })
                 })
                 .collect()
@@ -3169,31 +3291,8 @@ impl WalletStorage for Sqlite {
         target_height: BlockHeight,
     ) -> Result<Vec<crate::wallet::UnspentShieldedNoteRow>, StorageError> {
         let network = self.options.network;
-        let target = zcash_client_backend::data_api::wallet::TargetHeight::from(
-            zcash_protocol::consensus::BlockHeight::from(target_height.as_u32()),
-        );
         self.with_db(move |db| {
-            let account_uuid = resolve_account_uuid(db, network, account_id)?;
-            let received = zcash_client_backend::data_api::InputSource::select_spendable_notes(
-                db,
-                account_uuid,
-                TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
-                &[
-                    zcash_protocol::ShieldedPool::Sapling,
-                    zcash_protocol::ShieldedPool::Orchard,
-                    zcash_protocol::ShieldedPool::Ironwood,
-                ],
-                target,
-                ConfirmationsPolicy::default(),
-                &[],
-                LockFilter::Policy(&LockedInputPolicy::Exclude),
-            )
-            .map_err(|err| StorageError::SqliteFailed {
-                reason: format!("select_spendable_notes failed: {err}"),
-                posture: FailurePosture::NotRetryable,
-            })?;
-
-            shielded_note_rows(&received)
+            select_spendable_shielded_notes(db, network, account_id, target_height)
         })
         .await
     }
@@ -3394,73 +3493,28 @@ impl WalletStorage for Sqlite {
     }
 
     async fn create_hold(&self, record: crate::wallet::HoldRecord) -> Result<(), StorageError> {
-        let crate::wallet::HoldRecord {
-            hold_id,
-            request_id,
-            idempotency_key,
-            account_id,
-            amount_zat,
-            spendable_for_check_zat,
-            locked_notes,
-            reserved_at_ms,
-        } = record;
-        let reservation_uuid_bytes = hold_id.as_uuid().as_bytes().to_vec();
-        let request_id_str = request_id.as_str().to_owned();
-        let idempotency_key_str = idempotency_key.as_str().to_owned();
-        let account_uuid_bytes = account_id.as_uuid().as_bytes().to_vec();
-        let amount_zat_i64 = clamp_unsigned_to_i64(amount_zat.as_u64());
-        let spendable_zat_u64 = spendable_for_check_zat.as_u64();
-        let reserved_at_ms_i64 = clamp_unsigned_to_i64(reserved_at_ms);
-        let locked_notes_blob = encode_locked_notes(&locked_notes);
+        let spendable_zat = record.spendable_for_check_zat.as_u64();
+        self.with_ledger(move |ledger| insert_hold(ledger, record, spendable_zat))
+            .await
+    }
 
-        self.with_ledger(move |conn| {
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|err| StorageError::SqliteFailed {
-                    reason: format!("dispense reservation tx start failed: {err}"),
-                    posture: FailurePosture::Retryable,
-                })?;
-
-            if find_active_reservation_id_by_request(&tx, &request_id_str)?.is_some() {
-                return Err(StorageError::HoldRequestConflict);
-            }
-
-            let active_sum = sum_active_reservations(&tx, &account_uuid_bytes)?;
-            let projected = active_sum.saturating_add(amount_zat.as_u64());
-            if projected > spendable_zat_u64 {
-                let available_zat =
-                    Zatoshis::try_from(spendable_zat_u64.saturating_sub(active_sum))
-                        .unwrap_or_else(|_| Zatoshis::zero());
-                return Err(StorageError::InsufficientFunds {
-                    required_zat: amount_zat,
-                    available_zat,
-                });
-            }
-
-            tx.execute(
-                "INSERT INTO ext_zally_holds \
-                     (hold_id, request_id, idempotency_key, account_id, amount_zat, \
-                      locked_notes, reserved_at_ms, finalized_tx_id, released_at_ms) \
-                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)",
-                rusqlite::params![
-                    &reservation_uuid_bytes,
-                    &request_id_str,
-                    &idempotency_key_str,
-                    &account_uuid_bytes,
-                    amount_zat_i64,
-                    &locked_notes_blob,
-                    reserved_at_ms_i64,
-                ],
-            )
-            .map_err(|err| StorageError::SqliteFailed {
-                reason: format!("dispense reservation insert failed: {err}"),
-                posture: FailurePosture::NotRetryable,
-            })?;
-
-            tx.commit().map_err(|err| StorageError::SqliteFailed {
-                reason: format!("dispense reservation tx commit failed: {err}"),
-                posture: FailurePosture::Retryable,
-            })
+    async fn create_hold_within_spendable_notes(
+        &self,
+        record: crate::wallet::HoldRecord,
+    ) -> Result<(), StorageError> {
+        let network = self.options.network;
+        self.with_db_and_ledger(move |db, ledger| {
+            let target_height = find_visible_tip_on(ledger)?.map_or_else(
+                || BlockHeight::from(0),
+                |tip| BlockHeight::from(tip.as_u32().saturating_add(1)),
+            );
+            let spendable_notes =
+                select_spendable_shielded_notes(db, network, record.account_id, target_height)?;
+            let notes_zat = spendable_notes.iter().fold(0_u64, |total_zat, note| {
+                total_zat.saturating_add(note.value_zat.as_u64())
+            });
+            let spendable_zat = notes_zat.min(record.spendable_for_check_zat.as_u64());
+            insert_hold(ledger, record, spendable_zat)
         })
         .await
     }
@@ -3796,6 +3850,23 @@ fn pending_pczt_lock_owner(pczt: &pczt::Pczt) -> Result<Option<LockOwner>, Stora
             Ok(LockOwner::new(owner_bytes))
         })
         .transpose()
+}
+
+/// The outputs a PCZT's transparent inputs spend, with their amounts, which the PCZT carries
+/// and the extracted transaction does not. An out-of-range amount is omitted, so the fee
+/// stays unknown.
+fn pczt_spent_outputs(pczt: &pczt::Pczt) -> BTreeMap<UpstreamOutPoint, UpstreamZatoshis> {
+    pczt.transparent()
+        .inputs()
+        .iter()
+        .filter_map(|input| {
+            let spent_zat = UpstreamZatoshis::from_u64(*input.value()).ok()?;
+            Some((
+                UpstreamOutPoint::new(*input.prevout_txid(), *input.prevout_index()),
+                spent_zat,
+            ))
+        })
+        .collect()
 }
 
 /// Upsert SQL for [`crate::WalletStorage::record_pending_broadcast_inputs`].
@@ -5239,9 +5310,6 @@ where
             Error = zcash_client_sqlite::error::SqliteClientError,
         >,
 {
-    let change_pool =
-        fallback_change_pool(params, db.chain_height().map_err(|e| map_sqlite_error(&e))?);
-
     let payment = zcash_client_backend::zip321::Payment::new(
         recipient.to_zcash_address(params),
         Some(amount),
@@ -5259,6 +5327,110 @@ where
             reason: format!("could not construct transaction request: {err}"),
             posture: FailurePosture::NotRetryable,
         })?;
+    propose_transfer_proposal(
+        db,
+        params,
+        account_uuid,
+        transaction_request,
+        source_pool,
+        lock_request,
+    )
+}
+
+fn create_payment_transactions(
+    db: &mut Db,
+    params: &NetworkParameters,
+    prover: &zcash_proofs::prover::LocalTxProver,
+    spending_keys: &SpendingKeys,
+    proposal: &zcash_client_backend::proposal::Proposal<
+        StandardFeeRule,
+        zcash_client_sqlite::ReceivedNoteId,
+    >,
+) -> Result<Vec<crate::wallet::PreparedTransaction>, StorageError> {
+    ensure_proposal_anchors(db, proposal)?;
+    let clock = storage_clock();
+    let mut rng = storage_os_rng();
+    let txids = zcash_client_backend::data_api::wallet::create_proposed_transactions::<
+        Db,
+        NetworkParameters,
+        SqliteClientError,
+        StandardFeeRule,
+        std::convert::Infallible,
+        zcash_client_sqlite::ReceivedNoteId,
+    >(
+        db,
+        params,
+        &clock,
+        &mut rng,
+        prover,
+        prover,
+        spending_keys,
+        zcash_client_backend::wallet::OvkPolicy::Sender,
+        proposal,
+        None,
+    )
+    .map_err(|err| classify_proposal_build_error(&err))?;
+
+    prepared_transactions_with_inputs(db, &txids, proposal, "created")
+}
+
+fn create_one_transaction(
+    db: &mut Db,
+    params: &NetworkParameters,
+    prover: &zcash_proofs::prover::LocalTxProver,
+    spending_keys: &SpendingKeys,
+    proposal: &zcash_client_backend::proposal::Proposal<
+        StandardFeeRule,
+        zcash_client_sqlite::ReceivedNoteId,
+    >,
+) -> Result<crate::wallet::PreparedTransaction, StorageError> {
+    let mut prepared = create_payment_transactions(db, params, prover, spending_keys, proposal)?;
+    match (prepared.pop(), prepared.is_empty()) {
+        (Some(paying), true) => Ok(paying),
+        _ => Err(StorageError::SqliteFailed {
+            reason: "a one-step proposal did not create exactly one transaction".into(),
+            posture: FailurePosture::RequiresOperator,
+        }),
+    }
+}
+
+/// Proposes `transaction_request` from `account_uuid` with Zally's ZIP-317 fee rule, change
+/// strategy, and confirmations policy.
+///
+/// Shared by the single-payment path and [`WalletStorage::propose_payments`] /
+/// [`WalletStorage::prepare_payments`], so a payment request is selected and costed exactly as
+/// a single payment is.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is required by propose_transfer; collapsing into a struct would \
+              just relocate the boilerplate"
+)]
+fn propose_transfer_proposal<DbT>(
+    db: &mut DbT,
+    params: &NetworkParameters,
+    account_uuid: AccountUuid,
+    transaction_request: zcash_client_backend::zip321::TransactionRequest,
+    source_pool: Option<ShieldedPool>,
+    lock_request: Option<LockRequest>,
+) -> Result<
+    zcash_client_backend::proposal::Proposal<
+        zcash_client_backend::fees::StandardFeeRule,
+        <DbT as zcash_client_backend::data_api::InputSource>::NoteRef,
+    >,
+    StorageError,
+>
+where
+    DbT: zcash_client_backend::data_api::WalletWrite
+        + zcash_client_backend::data_api::WalletRead<
+            AccountId = AccountUuid,
+            Error = zcash_client_sqlite::error::SqliteClientError,
+        > + zcash_client_backend::data_api::InputSource<
+            AccountId = AccountUuid,
+            Error = zcash_client_sqlite::error::SqliteClientError,
+        >,
+{
+    let change_pool =
+        fallback_change_pool(params, db.chain_height().map_err(|e| map_sqlite_error(&e))?);
     let input_selector = GreedyInputSelector::<DbT>::new();
     let change_strategy = standard::SingleOutputChangeStrategy::<DbT>::new(
         StandardFeeRule::Zip317,
@@ -5289,6 +5461,172 @@ where
         None,
     )
     .map_err(|err| classify_proposal_build_error(&err))
+}
+
+/// Proposes paying every spendable note of `request.source_pool` to `request.recipient`,
+/// less the ZIP-317 fee, under Zally's confirmations policy.
+///
+/// Upstream computes the fee from the notes it selects, so the amount is never estimated
+/// here. Locked notes and notes not yet spendable stay in the pool.
+fn propose_shielded_sweep_proposal(
+    db: &mut Db,
+    params: &NetworkParameters,
+    account_uuid: AccountUuid,
+    request: crate::wallet::ShieldedSweepRequest,
+    lock_request: Option<LockRequest>,
+) -> Result<
+    zcash_client_backend::proposal::Proposal<StandardFeeRule, zcash_client_sqlite::ReceivedNoteId>,
+    StorageError,
+> {
+    zcash_client_backend::data_api::wallet::propose_send_max_transfer::<_, _, _, SqliteClientError>(
+        db,
+        params,
+        account_uuid,
+        &[request.source_pool],
+        &StandardFeeRule::Zip317,
+        request.recipient,
+        request.memo,
+        MaxSpendMode::MaxSpendable,
+        ConfirmationsPolicy::default(),
+        &LockedInputPolicy::Exclude,
+        lock_request,
+    )
+    .map_err(|err| classify_proposal_build_error(&err))
+}
+
+/// Refuses a sweep while `account_id` has an active dispense hold, whose value the sweep
+/// would spend.
+fn refuse_sweep_with_active_holds(
+    ledger: &rusqlite::Connection,
+    account_id: AccountId,
+) -> Result<(), StorageError> {
+    let reserved_zat = sum_active_reservations(ledger, account_id.as_uuid().as_bytes())?;
+    if reserved_zat == 0 {
+        return Ok(());
+    }
+    let reserved_zat =
+        Zatoshis::try_from(reserved_zat).map_err(|_| StorageError::RowValueOutOfRange {
+            column: "ext_zally_holds.amount_zat (sum)",
+            raw: reserved_zat.to_string(),
+        })?;
+    Err(StorageError::ProposalRejected {
+        kind: ProposalRejectionKind::HoldsOutstanding { reserved_zat },
+        reason: format!("active dispense holds reserve {reserved_zat} of the account"),
+    })
+}
+
+/// A preview or changed quote must describe a buildable transaction.
+/// `propose_send_max_transfer` omits both block-size and ZIP 218 checks.
+fn summarize_sweep<FeeRuleT, NoteRef>(
+    db: &Db,
+    params: &NetworkParameters,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
+) -> Result<crate::wallet::ProposalSummary, StorageError> {
+    refuse_more_than_one_transaction(proposal)?;
+    proposal
+        .check_transaction_size()
+        .map_err(|err| classify_proposal_build_error(&err))?;
+    check_zip218_limits(params, proposal)?;
+    summarize_proposal(db, params, proposal)
+}
+
+/// Refuses a proposal that pays a payment request with more than one transaction.
+///
+/// A ZIP 320 TEX payment makes librustzcash split the request: the first transaction pays
+/// every other recipient and the second pays the TEX address. The send's idempotency key binds
+/// only the last transaction, so a released second step after an accepted first one would let
+/// a retry pay the other recipients twice.
+fn refuse_more_than_one_transaction<FeeRuleT, NoteRef>(
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
+) -> Result<(), StorageError> {
+    let step_count = proposal.steps().len();
+    if step_count == 1 {
+        return Ok(());
+    }
+    Err(StorageError::ProposalRejected {
+        kind: ProposalRejectionKind::Other,
+        reason: format!(
+            "paying the request takes {step_count} transactions; a payment request is paid by one"
+        ),
+    })
+}
+
+/// Summarizes what building every transaction of `proposal` at its minimum target height pays.
+///
+/// The total and count cover the recipient payments of every step. The ephemeral output that
+/// funds the second transaction of a ZIP 320 TEX payment is change of the first step, not a
+/// payment, so it is excluded. The fee sums every transaction's fee, and the expiry is the one
+/// the paying transaction is built with.
+fn summarize_proposal<DbT, FeeRuleT, NoteRef>(
+    db: &DbT,
+    params: &NetworkParameters,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
+) -> Result<crate::wallet::ProposalSummary, StorageError>
+where
+    DbT: WalletRead,
+{
+    let out_of_range = || StorageError::ProposalRejected {
+        kind: ProposalRejectionKind::Other,
+        reason: "every payment and fee of the proposal needs an amount within MAX_MONEY".into(),
+    };
+    let mut total_zat = UpstreamZatoshis::ZERO;
+    let mut fee_zat = UpstreamZatoshis::ZERO;
+    let mut output_count = 0;
+    for step in proposal.steps() {
+        let payments = step.transaction_request();
+        let step_total_zat = payments.total().ok().flatten().ok_or_else(out_of_range)?;
+        total_zat = (total_zat + step_total_zat).ok_or_else(out_of_range)?;
+        fee_zat = (fee_zat + step.balance().fee_required()).ok_or_else(out_of_range)?;
+        output_count += payments.payments().len();
+    }
+    let target_height: zcash_protocol::consensus::BlockHeight = proposal.min_target_height().into();
+    let expiry_height = built_expiry_height(db, params, proposal.steps().last(), target_height);
+    Ok(crate::wallet::ProposalSummary {
+        total_zat: Zatoshis::from(total_zat),
+        fee_zat: Zatoshis::from(fee_zat),
+        min_target_height: BlockHeight::from(u32::from(target_height)),
+        output_count,
+        expiry_height: BlockHeight::from(u32::from(expiry_height)),
+    })
+}
+
+/// Expiry height `create_proposed_transactions` gives the transaction of `step` built at
+/// `target_height` when the caller supplies no expiry.
+///
+/// A ZIP 318 canonical crossing takes the rolling expiry of its modulus period; any other
+/// transaction takes the ZIP 203 default delta of the consensus branch active at
+/// `target_height`, which grows from NU7 activation.
+fn built_expiry_height<DbT, NoteRef>(
+    db: &DbT,
+    params: &NetworkParameters,
+    step: &zcash_client_backend::proposal::Step<NoteRef>,
+    target_height: zcash_protocol::consensus::BlockHeight,
+) -> zcash_protocol::consensus::BlockHeight
+where
+    DbT: WalletRead,
+{
+    let is_canonical_crossing =
+        zcash_client_backend::fees::canonical_crossing_fee(params, target_height).is_ok_and(
+            |fee_zat| step.is_canonical_crossing(&db.pool_migration_params(params), fee_zat),
+        );
+    if is_canonical_crossing {
+        zcash_protocol::zip318::expiry_height(
+            &zcash_protocol::zip318::BlockSpacing::for_network(params),
+            target_height,
+        )
+    } else {
+        default_expiry_height(params, target_height)
+    }
+}
+
+fn default_expiry_height(
+    params: &NetworkParameters,
+    target_height: zcash_protocol::consensus::BlockHeight,
+) -> zcash_protocol::consensus::BlockHeight {
+    target_height
+        + zcash_primitives::transaction::builder::default_tx_expiry_delta(
+            zcash_protocol::consensus::BranchId::for_height(params, target_height),
+        )
 }
 
 fn proposal_lock_request() -> LockRequest {
@@ -5493,6 +5831,12 @@ where
     }
 }
 
+impl ProposalFailure for zcash_client_backend::proposal::ProposalError {
+    fn rejection_kind(&self) -> ProposalRejectionKind {
+        proposal_rejection_kind(self)
+    }
+}
+
 impl ProposalFailure for GreedyInputSelectorError {
     fn rejection_kind(&self) -> ProposalRejectionKind {
         #[allow(
@@ -5591,7 +5935,8 @@ fn prepared_transactions_with_inputs<'a, FeeRuleT, NoteRefT>(
                 posture: FailurePosture::NotRetryable,
             })?;
         let tx_expiry_height = BlockHeight::from(u32::from(stored.expiry_height()));
-        let transparent_inputs = steps.get(step_index).map_or_default(|step| {
+        let step = steps.get(step_index);
+        let transparent_inputs = step.map_or_default(|step| {
             step.transparent_inputs()
                 .iter()
                 .map(|utxo| {
@@ -5605,12 +5950,17 @@ fn prepared_transactions_with_inputs<'a, FeeRuleT, NoteRefT>(
                 })
                 .collect::<Vec<_>>()
         });
-        prepared.push(crate::wallet::PreparedTransaction::new(
+        let transaction = crate::wallet::PreparedTransaction::new(
             zally_core::TxId::from_bytes(*tx_id.as_ref()),
             raw_bytes,
             transparent_inputs,
             tx_expiry_height,
-        ));
+        );
+        // `create_proposed_transactions` stores each step's transaction with this fee.
+        prepared.push(match step {
+            Some(step) => transaction.with_fee_zat(Zatoshis::from(step.balance().fee_required())),
+            None => transaction,
+        });
     }
     Ok(prepared)
 }
@@ -6359,6 +6709,100 @@ fn decode_locked_notes(blob: &[u8]) -> Result<Vec<crate::HeldNote>, StorageError
     Ok(notes)
 }
 
+fn select_spendable_shielded_notes(
+    db: &Db,
+    network: Network,
+    account_id: AccountId,
+    target_height: BlockHeight,
+) -> Result<Vec<crate::wallet::UnspentShieldedNoteRow>, StorageError> {
+    let account_uuid = resolve_account_uuid(db, network, account_id)?;
+    let target_height = zcash_client_backend::data_api::wallet::TargetHeight::from(
+        zcash_protocol::consensus::BlockHeight::from(target_height.as_u32()),
+    );
+    let received = zcash_client_backend::data_api::InputSource::select_spendable_notes(
+        db,
+        account_uuid,
+        TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+        &[
+            zcash_protocol::ShieldedPool::Sapling,
+            zcash_protocol::ShieldedPool::Orchard,
+            zcash_protocol::ShieldedPool::Ironwood,
+        ],
+        target_height,
+        ConfirmationsPolicy::default(),
+        &[],
+        LockFilter::Policy(&LockedInputPolicy::Exclude),
+    )
+    .map_err(|err| StorageError::SqliteFailed {
+        reason: format!("select_spendable_notes failed: {err}"),
+        posture: FailurePosture::NotRetryable,
+    })?;
+    shielded_note_rows(&received)
+}
+
+fn insert_hold(
+    ledger: &rusqlite::Connection,
+    record: crate::wallet::HoldRecord,
+    spendable_zat: u64,
+) -> Result<(), StorageError> {
+    let crate::wallet::HoldRecord {
+        hold_id,
+        request_id,
+        idempotency_key,
+        account_id,
+        amount_zat,
+        spendable_for_check_zat: _,
+        locked_notes,
+        reserved_at_ms,
+    } = record;
+    let account_uuid_bytes = account_id.as_uuid().as_bytes().to_vec();
+    let tx = ledger
+        .unchecked_transaction()
+        .map_err(|err| StorageError::SqliteFailed {
+            reason: format!("dispense reservation tx start failed: {err}"),
+            posture: FailurePosture::Retryable,
+        })?;
+
+    if find_active_reservation_id_by_request(&tx, request_id.as_str())?.is_some() {
+        return Err(StorageError::HoldRequestConflict);
+    }
+
+    let active_zat = sum_active_reservations(&tx, &account_uuid_bytes)?;
+    if active_zat.saturating_add(amount_zat.as_u64()) > spendable_zat {
+        let available_zat = Zatoshis::try_from(spendable_zat.saturating_sub(active_zat))
+            .unwrap_or_else(|_| Zatoshis::zero());
+        return Err(StorageError::InsufficientFunds {
+            required_zat: amount_zat,
+            available_zat,
+        });
+    }
+
+    tx.execute(
+        "INSERT INTO ext_zally_holds \
+             (hold_id, request_id, idempotency_key, account_id, amount_zat, \
+              locked_notes, reserved_at_ms, finalized_tx_id, released_at_ms) \
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)",
+        rusqlite::params![
+            hold_id.as_uuid().as_bytes().as_slice(),
+            request_id.as_str(),
+            idempotency_key.as_str(),
+            &account_uuid_bytes,
+            clamp_unsigned_to_i64(amount_zat.as_u64()),
+            encode_locked_notes(&locked_notes),
+            clamp_unsigned_to_i64(reserved_at_ms),
+        ],
+    )
+    .map_err(|err| StorageError::SqliteFailed {
+        reason: format!("dispense reservation insert failed: {err}"),
+        posture: FailurePosture::NotRetryable,
+    })?;
+
+    tx.commit().map_err(|err| StorageError::SqliteFailed {
+        reason: format!("dispense reservation tx commit failed: {err}"),
+        posture: FailurePosture::Retryable,
+    })
+}
+
 fn find_active_reservation_id_by_request(
     conn: &rusqlite::Connection,
     request_id: &str,
@@ -6756,6 +7200,23 @@ mod tests {
         assert_eq!(
             rejection_kind(&too_large),
             Some(ProposalRejectionKind::TransactionTooLarge)
+        );
+        let oversized_sweep = classify_proposal_build_error(&ProposalError::TransactionTooLarge {
+            estimated_size: 2_000_001,
+            limit: 2_000_000,
+            sapling_input_count: 6_000,
+            orchard_input_count: 0,
+            ironwood_input_count: 0,
+        });
+        assert!(
+            matches!(
+                oversized_sweep,
+                StorageError::ProposalRejected {
+                    kind: ProposalRejectionKind::TransactionTooLarge,
+                    ..
+                }
+            ),
+            "the size check a sweep runs itself classifies as the build's does"
         );
 
         let needs_ironwood =

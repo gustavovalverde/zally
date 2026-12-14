@@ -316,6 +316,37 @@ Optional amount overrides:
 - `ZALLY_TEST_SHIELDING_THRESHOLD_ZAT`: minimum transparent value to shield (default `1000000`).
 - `ZALLY_TEST_SEND_ZAT`: integer zatoshis for each Zally-originated spend (default `10000`).
 
+### Cross-wallet batch and sweep
+
+Use this test to check receipt discovery, memo retrieval, and a return payment between
+two disposable wallets. The sender shields its funds into Ironwood and pays two recipients
+in one ZIP-321 transaction. The second wallet gets 70,000 zatoshis and a text memo. The
+sender pays 20,000 zatoshis to its own address. The test checks the sender's balance
+change against the external payment and the reported fee.
+
+After mining, the second wallet retrieves the memo with
+`Wallet::sync_shielded_receive_memo`. It sweeps its spendable balance back to the sender
+and checks that the amount and fee match the quote. The test retries the batch before
+mining and the sweep after mining. Each retry must return the original transaction and fee.
+
+In addition to the funded test requirements above, the native `WalletQuery` endpoint must
+retain mined transaction bytes. Otherwise the memo lookup fails with
+`ChainSourceError::TransactionBytesUnavailable`. Each run spends one mature coinbase of the
+public test seed and mines 130 blocks.
+
+Run it only against a disposable Regtest node and Zinder deployment. Never point it at an
+endpoint that serves production wallets. `scripts/verify-zinder-wallet.sh` and the lifecycle
+adapter do not run this test.
+
+```sh
+ZALLY_TEST_LIVE=1 \
+  ZALLY_NETWORK=regtest \
+  ZINDER_ENDPOINT=http://127.0.0.1:9102 \
+  ZALLY_TEST_NODE_JSON_RPC_ADDR=http://127.0.0.1:29232/ \
+  cargo nextest run --locked --profile=ci-live -p zally-wallet --features zinder \
+    --run-ignored=only -E 'test(batch_payment_to_second_wallet_is_swept_back)' --no-tests=fail
+```
+
 ### Port allocation
 
 | Network | Zebra RPC | ingest control | projector control | ingest ops | query gRPC | query ops |

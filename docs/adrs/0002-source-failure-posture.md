@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Accepted on 2026-05-16; amended on 2026-07-27; amended on 2026-08-03; amended on 2026-09-27; amended on 2026-11-10; amended on 2026-11-28 |
+| Status | Accepted on 2026-05-16; amended on 2026-07-27; amended on 2026-08-03; amended on 2026-09-27; amended on 2026-11-10; amended on 2026-11-28; amended on 2026-12-14 |
 | Product | Zally |
 | Domain | Chain-read error classification, wallet retry, circuit breaker |
 | Related | [zinder ADR-0013 source-failure recovery topology](https://github.com/gustavovalverde/zinder/blob/main/docs/adrs/0013-source-failure-recovery-topology.md); [Error vocabulary](../reference/error-vocabulary.md); [Public interfaces](../architecture/public-interfaces.md) |
@@ -22,7 +22,7 @@ Two of those five describe an expired source boundary rather than a failure: the
 
 ## Decision
 
-1. **`FailurePosture` replaces `is_retryable: bool`.** A new enum `zally_core::FailurePosture { Retryable, Restartable, RequiresOperator, NotRetryable }` is the single operator-facing classification used at the wallet boundary. Labels (`retryable`, `restartable`, `requires_operator`, `not_retryable`) match the posture vocabulary already used in zally documentation and align with zinder's `RetryPolicy`; `Restartable` covers both zinder policies that name a boundary restart (`RefreshChainEpoch`, `RestartFromEarliestRetained`), which zally consumes identically.
+1. **`FailurePosture` replaces `is_retryable: bool`.** A new enum `zally_core::FailurePosture { Retryable, Restartable, RequiresOperator, NotRetryable }` is the single operator-facing classification used at the wallet boundary. Labels (`retryable`, `restartable`, `requires_operator`, `not_retryable`) match the posture vocabulary already used in zally documentation and align with zinder's `RetryPolicy`; `Restartable` covers the zinder policies that name a boundary restart (`RefreshChainEpoch`, `RestartFromEarliestRetained`, `RefreshMempoolSnapshot`), which zally consumes identically.
 
    `Restartable` means the source answered precisely and is serving: the pinned boundary expired, re-issuing the identical request can never succeed, and the caller re-acquires the boundary and restarts the bounded operation. It is not evidence of backend health, so it must never reach the circuit breaker. The unit that restarts is the caller's, not the source's: for sync that unit is one `Wallet::sync` attempt, which re-pins from `ChainSource::current_epoch` on entry (ADR-0005 decision 5).
 
@@ -84,3 +84,4 @@ Two of those five describe an expired source boundary rather than a failure: the
 - 2026-09-29: Chain-event stream reconnects follow the same never-park contract as the `Retry` rung (decision 6): stream-open failures retry under the capped fault backoff and never publish `SyncDriverPhase::Parked`, and a successful reopen after a failure streak triggers a catch-up sync.
 - 2026-11-10: A chain-event stream open, and every other chain-source call the driver loop awaits, is bounded by `SyncDriverOptions::sync_timeout_seconds`; one that outruns it is a failed call on the `Retry` rung (decision 6).
 - 2026-11-28: Allowed a restarted driver to publish its first sync observation after verifying a persisted tip against a separately pinned epoch (decision 6).
+- 2026-12-14: `Restartable` also covers zinder's `RefreshMempoolSnapshot`, which an expired mempool snapshot page or mempool-event cursor carries; the caller restarts by reading a fresh mempool snapshot ([ADR-0012](0012-mempool-read-boundary.md)) (decision 1).

@@ -1,7 +1,7 @@
 //! Send step row returned by
 //! [`WalletStorage::list_send_steps`](crate::WalletStorage::list_send_steps).
 
-use zally_core::{BlockHeight, TxId};
+use zally_core::{BlockHeight, TxId, Zatoshis};
 
 /// One transaction of a send an idempotency key is bound to, in submission order.
 ///
@@ -17,4 +17,8 @@ pub struct SendStepRow {
     pub raw_bytes: Option<Vec<u8>>,
     /// Height `zcash_client_sqlite` has seen the transaction mined at, if any.
     pub mined_height: Option<BlockHeight>,
+    /// Fee the transaction pays, as `zcash_client_sqlite` recorded it, or `None` when the
+    /// wallet does not know it: the transaction is not in the wallet database, or the
+    /// wallet does not know the value of one of its transparent inputs.
+    pub fee_zat: Option<Zatoshis>,
 }

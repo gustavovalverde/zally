@@ -238,6 +238,69 @@ async fn a_pending_submission_records_every_step_of_its_send() -> Result<(), Tes
     Ok(())
 }
 
+#[tokio::test]
+async fn a_send_step_reports_the_fee_the_wallet_stored() -> Result<(), TestError> {
+    let temp = TempDir::new()?;
+    let storage = Sqlite::new(SqliteOptions::for_network(
+        zally_core::Network::regtest(),
+        temp.path().join("wallet.db"),
+    ));
+    storage.open_or_create().await?;
+    let key = IdempotencyKey::try_from("payout-0004")?;
+    let funding = TxId::from_bytes([0x11_u8; 32]);
+    let paying = TxId::from_bytes([0x22_u8; 32]);
+    let account_id = AccountId::from_uuid(uuid::Uuid::from_bytes([0x33_u8; 16]));
+    let record = |broadcast_tx_id: TxId| PendingBroadcastRecord {
+        broadcast_tx_id,
+        account_id,
+        broadcast_at_ms: 1,
+        broadcast_at_height: Some(BlockHeight::from(10)),
+        inputs: Vec::new(),
+    };
+    storage
+        .record_pending_submission(key, paying, vec![record(funding), record(paying)])
+        .await?;
+    assert_eq!(
+        step_fees(&storage, paying).await?,
+        vec![None, None],
+        "a step missing from the wallet database has no known fee"
+    );
+
+    let wallet_db = rusqlite::Connection::open(temp.path().join("wallet.db"))?;
+    let store = |tx_id: TxId, fee_zat: i64| {
+        wallet_db.execute(
+            "INSERT INTO transactions (txid, min_observed_height, fee) VALUES (?1, 1, ?2)",
+            rusqlite::params![tx_id.as_bytes().as_slice(), fee_zat],
+        )
+    };
+    store(funding, -1)?;
+    store(paying, 10_000)?;
+    assert_eq!(
+        step_fees(&storage, paying).await?,
+        vec![None, Zatoshis::try_from(10_000_u64).ok()],
+        "a stored fee is reported, and one out of range reads as unknown without failing"
+    );
+    wallet_db.execute(
+        "UPDATE transactions SET fee = 'unknown' WHERE txid = ?1",
+        [paying.as_bytes().as_slice()],
+    )?;
+    assert_eq!(
+        step_fees(&storage, paying).await?,
+        vec![None, None],
+        "an unreadable fee does not prevent the wallet from reading the bound steps"
+    );
+    Ok(())
+}
+
+async fn step_fees(storage: &Sqlite, tx_id: TxId) -> Result<Vec<Option<Zatoshis>>, StorageError> {
+    Ok(storage
+        .list_send_steps(tx_id)
+        .await?
+        .into_iter()
+        .map(|step| step.fee_zat)
+        .collect())
+}
+
 async fn step_ids(storage: &Sqlite, tx_id: TxId) -> Result<Vec<TxId>, StorageError> {
     Ok(storage
         .list_send_steps(tx_id)

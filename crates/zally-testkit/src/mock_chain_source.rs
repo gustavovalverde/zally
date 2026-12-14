@@ -23,7 +23,9 @@
 //!   [`MockChainSourceHandle::serve_transaction_bytes`] supplies them, and record every
 //!   transaction asked for in [`MockChainSourceHandle::mined_transaction_requests`],
 //! - serve a transparent receiver's unspent set via
-//!   [`MockChainSourceHandle::serve_transparent_utxos`]; every other receiver has none.
+//!   [`MockChainSourceHandle::serve_transparent_utxos`]; every other receiver has none,
+//! - serve a scripted mempool through [`zally_chain::MempoolSource`], driven by
+//!   [`MockChainSourceHandle::add_mempool_transaction`] and its sibling methods.
 //!
 //! Blocks on the original branch carry all-zero hashes, so tests that serve their own
 //! all-zero tree states keep chaining. Every block a reorg replaces carries a hash derived
@@ -55,6 +57,8 @@ use zally_core::{
     Network, TreeStateArtifact, TxId,
 };
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters as _};
+
+use crate::mock_mempool::{MockMempool, MockMempoolState};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 /// Reorg window the mock reports until a test sets another: the deepest reorg Zebra produces.
@@ -247,6 +251,7 @@ pub enum MockTransactionStatusMode {
 pub struct MockChainSource {
     state: Arc<Mutex<MockState>>,
     event_tx: broadcast::Sender<ChainEventEnvelope>,
+    mempool: MockMempoolState,
 }
 
 impl MockChainSource {
@@ -286,6 +291,7 @@ impl MockChainSource {
                 mined_transaction_requests: Vec::new(),
             })),
             event_tx,
+            mempool: Arc::new(Mutex::new(MockMempool::new(network))),
         }
     }
 
@@ -295,7 +301,17 @@ impl MockChainSource {
         MockChainSourceHandle {
             state: Arc::clone(&self.state),
             event_tx: self.event_tx.clone(),
+            mempool: Arc::clone(&self.mempool),
         }
+    }
+
+    pub(crate) const fn mempool(&self) -> &MockMempoolState {
+        &self.mempool
+    }
+
+    /// The epoch [`ChainSource::current_epoch`] would serve, without recording an acquisition.
+    pub(crate) fn visible_epoch(&self) -> ChainEpoch {
+        chain_epoch_from_state(&self.state.lock())
     }
 
     fn validate_epoch(&self, chain_epoch: ChainEpoch) -> Result<(), ChainSourceError> {
@@ -321,9 +337,14 @@ impl MockChainSource {
 pub struct MockChainSourceHandle {
     state: Arc<Mutex<MockState>>,
     event_tx: broadcast::Sender<ChainEventEnvelope>,
+    mempool: MockMempoolState,
 }
 
 impl MockChainSourceHandle {
+    pub(crate) const fn mempool(&self) -> &MockMempoolState {
+        &self.mempool
+    }
+
     /// Sets the settled tip to `new_settled_tip_height` and emits `SettledTipAdvanced`.
     pub fn advance_tip(&self, new_settled_tip_height: BlockHeight) {
         let committed = {

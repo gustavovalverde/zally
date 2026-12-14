@@ -177,7 +177,8 @@ impl Wallet {
     ///
     /// The storage layer wraps `extract_and_store_transaction_from_pczt` so the wallet DB
     /// records the spend immediately; the returned `SendOutcome` carries the txid the
-    /// submitter accepted after validating that it matches the extracted transaction id.
+    /// submitter accepted after validating that it matches the extracted transaction id, and
+    /// the fee the transaction pays, computed from the PCZT's input and output values.
     ///
     /// A PCZT that can never be mined fails with [`WalletError::TransactionUnmineable`]
     /// before its transaction is stored or submitted, and the inputs held for it are released.
@@ -221,7 +222,7 @@ impl Wallet {
         Ok(SendOutcome {
             signed: crate::SignedPczt {
                 tx_id: prepared.tx_id,
-                fee_zat: zally_core::Zatoshis::zero(),
+                fee_zat: prepared.fee_zat.unwrap_or_else(zally_core::Zatoshis::zero),
                 tx_expiry_height: prepared.tx_expiry_height,
             },
             broadcast: crate::BroadcastOutcome {

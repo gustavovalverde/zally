@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
-use zally_chain::ChainSource;
+use zally_chain::{ChainSource, MempoolSource};
 use zally_core::{
     AccountId, BlockHeight, HoldId, IdempotencyKey, Network, TreeStateArtifact, TxId, Zatoshis,
 };
@@ -20,6 +20,7 @@ use crate::event::{WalletEvent, WalletEventStream};
 use crate::hold::{Hold, LockedNotesSummary};
 use crate::idempotency_key_locks::IdempotencyKeyLocks;
 use crate::options::WalletOptions;
+use crate::pending_receive::PendingReceiveStream;
 use crate::retry::RetryPolicy;
 use crate::source_halt::SourceHalt;
 use crate::source_reorg_window::SourceReorgWindowCheck;
@@ -419,6 +420,67 @@ impl Wallet {
         Ok(self.export_ufvk(account_id).await?.derive_uivk()?)
     }
 
+    /// Observes the shielded payments to `account_id` that `source` holds unmined.
+    ///
+    /// The first update is a [`Snapshot`](crate::PendingReceiveUpdate::Snapshot) of every
+    /// pending receive. Then each transaction that pays the account brings
+    /// [`Added`](crate::PendingReceiveUpdate::Added) once, and
+    /// [`Removed`](crate::PendingReceiveUpdate::Removed) when the source reports it evicted
+    /// or mined. Applying the updates in order keeps the current set. Only outputs to the
+    /// account's external receivers count; change and other internal outputs never appear,
+    /// and memos are not read into the records.
+    ///
+    /// The observation is advisory and changes nothing: it records no receive, credits no
+    /// balance, and touches no hold, idempotency key, or pending broadcast. Use [`Wallet::sync`] and
+    /// the host's confirmation policy before crediting a payment.
+    ///
+    /// The wallet trial-decrypts each transaction with the account's stored UFVK; the seed
+    /// stays sealed. Before decrypting, it checks the transaction's network, that its bytes
+    /// hold exactly one transaction, and that they commit to the ID the source reported. A
+    /// transaction that fails ends the stream with
+    /// [`WalletError::MempoolTransactionUnverified`]. The source is read in pages of at most
+    /// 32 transactions, decryption runs on a blocking thread, and the observation keeps only
+    /// the account's pending receives in memory.
+    ///
+    /// Failed reads recover within the wallet's [`RetryPolicy`]: a `retryable` failure reads
+    /// the same snapshot page again or resubscribes after the last applied event, and an
+    /// expired or unrecognized mempool cursor reads a fresh snapshot, which arrives as another
+    /// `Snapshot`. Clean closure after an event resumes from its cursor. A stream that
+    /// ends without any events counts as a `retryable` failure. After
+    /// `max_attempts` consecutive failures without an applied event, the stream yields the
+    /// last error and ends, as it does at once for a failure no recovery fixes. Call this
+    /// method again to restart from a fresh snapshot. A quiet mempool whose event stream keeps
+    /// dropping also spends the budget.
+    ///
+    /// Dropping the stream stops the observation. Dropping a pending `next` call keeps the
+    /// stream's position, so a caller can poll it under a timeout.
+    ///
+    /// [`WalletError::NetworkMismatch`] on a foreign source, page, cursor, or event.
+    /// `requires_operator` on unknown account, on a storage backend that cannot read the
+    /// account's UFVK, or when `source` or storage serve another network; `retryable` on
+    /// transient storage I/O.
+    pub async fn observe_pending_receives(
+        &self,
+        account_id: AccountId,
+        source: Arc<dyn MempoolSource>,
+    ) -> Result<PendingReceiveStream, WalletError> {
+        let source_network = source.network();
+        if source_network != self.inner.network {
+            return Err(WalletError::NetworkMismatch {
+                storage: self.network(),
+                requested: source_network,
+            });
+        }
+        let ufvk = self.export_ufvk(account_id).await?;
+        Ok(crate::pending_receive::observe_pending_receives(
+            self.inner.network,
+            account_id,
+            ufvk.as_unified_full_viewing_key().clone(),
+            source,
+            self.retry_policy(),
+        ))
+    }
+
     /// Returns every Unified Address previously exposed for `account_id`, in derivation
     /// order (ascending by exposure height, then by diversifier index).
     ///
@@ -557,7 +619,10 @@ impl Wallet {
     /// new row.
     ///
     /// Fails with [`WalletError::InsufficientBalance`] when `amount_zat` exceeds the
-    /// current `spendable_for_next_dispense` view.
+    /// current `spendable_for_next_dispense` view. SQLite checks the notes again as it
+    /// records the hold, so a concurrent send, PCZT lock, or tip change can also leave too
+    /// little to reserve. Custom backends can provide the same check by overriding
+    /// [`zally_storage::WalletStorage::create_hold_within_spendable_notes`].
     ///
     /// `not_retryable` on `InsufficientBalance`; `requires_operator` on `AccountNotFound`;
     /// `retryable` on transient storage I/O.
@@ -631,7 +696,7 @@ impl Wallet {
         };
         self.inner
             .storage
-            .create_hold(record)
+            .create_hold_within_spendable_notes(record)
             .await
             .map_err(WalletError::from)?;
 

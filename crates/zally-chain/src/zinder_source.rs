@@ -10,6 +10,8 @@
 //! result back. Remote construction records the expected network; each response-bearing
 //! call validates the authenticated chain epoch against it before exposing facts to Zally.
 
+mod mempool;
+
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -1060,6 +1062,13 @@ mod tests {
             error,
             ChainSourceError::TreeStateAnchorHeightMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn sync_does_not_require_mempool_capabilities() {
+        for mempool_capability in [Capability::MempoolSnapshot, Capability::MempoolEvents] {
+            assert!(!REQUIRED_SYNC_CAPABILITIES.contains(&mempool_capability));
+        }
     }
 
     #[test]
