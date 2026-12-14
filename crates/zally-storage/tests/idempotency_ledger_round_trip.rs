@@ -267,19 +267,27 @@ async fn a_send_step_reports_the_fee_the_wallet_stored() -> Result<(), TestError
     );
 
     let wallet_db = rusqlite::Connection::open(temp.path().join("wallet.db"))?;
-    let store = |tx_id: TxId, fee: i64| {
+    let store = |tx_id: TxId, fee_zat: i64| {
         wallet_db.execute(
             "INSERT INTO transactions (txid, min_observed_height, fee) VALUES (?1, 1, ?2)",
-            rusqlite::params![tx_id.as_bytes().as_slice(), fee],
+            rusqlite::params![tx_id.as_bytes().as_slice(), fee_zat],
         )
     };
     store(funding, -1)?;
     store(paying, 10_000)?;
-    drop(wallet_db);
     assert_eq!(
         step_fees(&storage, paying).await?,
         vec![None, Zatoshis::try_from(10_000_u64).ok()],
         "a stored fee is reported, and one out of range reads as unknown without failing"
+    );
+    wallet_db.execute(
+        "UPDATE transactions SET fee = 'unknown' WHERE txid = ?1",
+        [paying.as_bytes().as_slice()],
+    )?;
+    assert_eq!(
+        step_fees(&storage, paying).await?,
+        vec![None, None],
+        "an unreadable fee does not prevent the wallet from reading the bound steps"
     );
     Ok(())
 }

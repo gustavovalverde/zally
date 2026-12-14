@@ -2364,11 +2364,10 @@ impl WalletStorage for Sqlite {
                     Vec::new(),
                     tx_expiry_height,
                 );
-                // The fee upstream stored with the transaction, from the same input values.
-                if let Ok(Some(fee)) = stored.fee_paid(|outpoint| {
+                if let Ok(Some(fee_zat)) = stored.fee_paid(|outpoint| {
                     Ok::<_, BalanceError>(spent_outputs.get(outpoint).copied())
                 }) {
-                    prepared = prepared.with_fee_zat(Zatoshis::from(fee));
+                    prepared = prepared.with_fee_zat(Zatoshis::from(fee_zat));
                 }
                 record_finalized_pczt_bytes(ledger.as_ref(), prepared.tx_id, &pczt_bytes)?;
                 if let Some(lock_owner) = lock_owner {
@@ -2529,14 +2528,14 @@ impl WalletStorage for Sqlite {
             step_ids
                 .into_iter()
                 .map(|step_id| {
-                    let (raw_bytes, mined_height, fee) = conn
+                    let (raw_bytes, mined_height, fee_zat) = conn
                         .query_row(
                             "SELECT IFNULL( \
                                  (SELECT raw FROM transactions WHERE txid = ?1), \
                                  (SELECT raw_tx_bytes FROM ext_zally_reverted_broadcasts \
                                   WHERE tx_id_bytes = ?1)), \
                              (SELECT mined_height FROM transactions WHERE txid = ?1), \
-                             (SELECT fee FROM transactions WHERE txid = ?1)",
+                             (SELECT fee FROM transactions WHERE txid = ?1 AND typeof(fee) = 'integer')",
                             [step_id.as_bytes().as_slice()],
                             |row| {
                                 Ok((
@@ -2551,10 +2550,9 @@ impl WalletStorage for Sqlite {
                         tx_id: step_id,
                         raw_bytes,
                         mined_height: mined_height.map(BlockHeight::from),
-                        // Informational only: an unreadable fee must not fail the replay or
-                        // the pending-broadcast verdict that read these rows.
-                        fee_zat: fee.and_then(|fee| {
-                            decode_row_zatoshis(fee, "transactions.fee")
+                        // A missing or malformed fee must leave a bound payment replayable.
+                        fee_zat: fee_zat.and_then(|stored_zat| {
+                            decode_row_zatoshis(stored_zat, "transactions.fee")
                                 .inspect_err(|error| {
                                     tracing::warn!(
                                         target: "zally::storage",
@@ -5498,21 +5496,21 @@ where
         kind: ProposalRejectionKind::Other,
         reason: "every payment and fee of the proposal needs an amount within MAX_MONEY".into(),
     };
-    let mut total = UpstreamZatoshis::ZERO;
-    let mut fee = UpstreamZatoshis::ZERO;
+    let mut total_zat = UpstreamZatoshis::ZERO;
+    let mut fee_zat = UpstreamZatoshis::ZERO;
     let mut output_count = 0;
     for step in proposal.steps() {
         let payments = step.transaction_request();
-        let step_total = payments.total().ok().flatten().ok_or_else(out_of_range)?;
-        total = (total + step_total).ok_or_else(out_of_range)?;
-        fee = (fee + step.balance().fee_required()).ok_or_else(out_of_range)?;
+        let step_total_zat = payments.total().ok().flatten().ok_or_else(out_of_range)?;
+        total_zat = (total_zat + step_total_zat).ok_or_else(out_of_range)?;
+        fee_zat = (fee_zat + step.balance().fee_required()).ok_or_else(out_of_range)?;
         output_count += payments.payments().len();
     }
     let target_height: zcash_protocol::consensus::BlockHeight = proposal.min_target_height().into();
     let expiry_height = built_expiry_height(db, params, proposal.steps().last(), target_height);
     Ok(crate::wallet::ProposalSummary {
-        total_zat: Zatoshis::from(total),
-        fee_zat: Zatoshis::from(fee),
+        total_zat: Zatoshis::from(total_zat),
+        fee_zat: Zatoshis::from(fee_zat),
         min_target_height: BlockHeight::from(u32::from(target_height)),
         output_count,
         expiry_height: BlockHeight::from(u32::from(expiry_height)),
@@ -5534,10 +5532,11 @@ fn built_expiry_height<DbT, NoteRef>(
 where
     DbT: WalletRead,
 {
-    let canonical_crossing =
-        zcash_client_backend::fees::canonical_crossing_fee(params, target_height)
-            .is_ok_and(|fee| step.is_canonical_crossing(&db.pool_migration_params(params), fee));
-    if canonical_crossing {
+    let is_canonical_crossing =
+        zcash_client_backend::fees::canonical_crossing_fee(params, target_height).is_ok_and(
+            |fee_zat| step.is_canonical_crossing(&db.pool_migration_params(params), fee_zat),
+        );
+    if is_canonical_crossing {
         zcash_protocol::zip318::expiry_height(
             &zcash_protocol::zip318::BlockSpacing::for_network(params),
             target_height,

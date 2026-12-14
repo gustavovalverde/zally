@@ -392,15 +392,18 @@ async fn a_payment_with_a_target_expiry_reports_its_fee_when_sent_and_retried()
             .encode(&network.to_parameters()),
         network,
     };
-    let target = BlockHeight::from(PCZT_CHAIN_TIP_HEIGHT + TARGET_EXPIRY_BLOCKS);
+    let target_expiry_height = BlockHeight::from(PCZT_CHAIN_TIP_HEIGHT + TARGET_EXPIRY_BLOCKS);
     let submitter = MockSubmitter::accepting(network).with_tx_id_derivation(nu7_transaction_id);
 
     let sent = wallet
         .send_payment(target_expiry_payment(
-            account_id, &recipient, target, &submitter,
+            account_id,
+            &recipient,
+            target_expiry_height,
+            &submitter,
         )?)
         .await?;
-    assert_eq!(sent.signed.tx_expiry_height, target);
+    assert_eq!(sent.signed.tx_expiry_height, target_expiry_height);
     let [paying_raw] = submitter
         .handle()
         .submitted_bytes()
@@ -412,7 +415,10 @@ async fn a_payment_with_a_target_expiry_reports_its_fee_when_sent_and_retried()
 
     let retried = wallet
         .send_payment(target_expiry_payment(
-            account_id, &recipient, target, &submitter,
+            account_id,
+            &recipient,
+            target_expiry_height,
+            &submitter,
         )?)
         .await?;
     assert_eq!(retried.tx_id(), sent.tx_id());
@@ -457,7 +463,7 @@ async fn spending_wallet(
 fn target_expiry_payment<'a>(
     account_id: zally_core::AccountId,
     recipient: &PaymentRecipient,
-    target: BlockHeight,
+    target_expiry_height: BlockHeight,
     submitter: &'a MockSubmitter,
 ) -> Result<zally_wallet::SendPaymentPlan<'a>, TestError> {
     Ok(zally_wallet::SendPaymentPlan::conventional(
@@ -468,7 +474,7 @@ fn target_expiry_payment<'a>(
         zatoshis(PAYMENT_ZAT)?,
         submitter,
     )
-    .with_target_expiry_height(target))
+    .with_target_expiry_height(target_expiry_height))
 }
 
 /// NU7 activation height for the chain on which a PCZT is created just before NU7.

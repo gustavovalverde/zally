@@ -12,13 +12,12 @@ use zcash_primitives::transaction::builder::{
 };
 use zcash_protocol::consensus::BranchId;
 use zcash_protocol::local_consensus::LocalNetwork;
-use zcash_protocol::value::{BalanceError, Zatoshis as UpstreamZatoshis};
 use zcash_transparent::address::{Script, TransparentAddress};
-use zcash_transparent::bundle::OutPoint;
 
 use super::reorg_fixtures::{
     ChainWallet, FixtureError, PRE_FUNDING_TIP_HEIGHT, SPEND_TIP_HEIGHT, funded_chain_on,
-    regtest_with_nu7_from_height_one, sync_to_tip, transaction_id_submitter,
+    paid_fee_zat, regtest_with_nu7_from_height_one, spent_output_zat, sync_to_tip,
+    transaction_id_submitter,
 };
 
 const TRANSPARENT_RECIPIENT_HASH: [u8; 20] = [0x31; 20];
@@ -110,19 +109,22 @@ async fn a_tex_preview_reports_the_recipient_and_the_fee_of_both_transactions()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_preview_takes_the_expiry_delta_of_the_upgrade_its_target_height_activates()
 -> Result<(), FixtureError> {
-    let nu7_activation = SPEND_TIP_HEIGHT + 1;
-    let base = wallet_with_spendable_note(regtest_with_nu7_at(nu7_activation)?, nu7_activation - 2)
-        .await?;
+    let nu7_activation_height = SPEND_TIP_HEIGHT + 1;
+    let base = wallet_with_spendable_note(
+        regtest_with_nu7_at(nu7_activation_height)?,
+        nu7_activation_height - 2,
+    )
+    .await?;
     let recipient = transparent_recipient(base.network);
 
     let before_activation = preview(&base, recipient.clone()).await?;
     assert_eq!(
         before_activation.expiry_height(),
-        BlockHeight::from(nu7_activation - 1 + BLOSSOM_DEFAULT_TX_EXPIRY_DELTA),
+        BlockHeight::from(nu7_activation_height - 1 + BLOSSOM_DEFAULT_TX_EXPIRY_DELTA),
         "a target height below NU7 activation takes the pre-NU7 delta"
     );
 
-    advance_and_sync(&base, nu7_activation - 1).await?;
+    advance_and_sync(&base, nu7_activation_height - 1).await?;
     let at_activation = preview(&base, recipient.clone()).await?;
     let sent = send(&base, recipient).await?;
 
@@ -133,21 +135,21 @@ async fn a_preview_takes_the_expiry_delta_of_the_upgrade_its_target_height_activ
     };
     assert_eq!(
         at_activation.expiry_height(),
-        BlockHeight::from(nu7_activation + NU7_DEFAULT_TX_EXPIRY_DELTA),
+        BlockHeight::from(nu7_activation_height + NU7_DEFAULT_TX_EXPIRY_DELTA),
         "the first NU7 height takes the NU7 delta, not the delta of the tip's branch"
     );
     assert_eq!(at_activation.expiry_height(), expiry_of(paying));
     Ok(())
 }
 
-/// Every upgrade through NU6.3 activates at height 1 and NU7 at `nu7_activation`.
-fn regtest_with_nu7_at(nu7_activation: u32) -> Result<Network, FixtureError> {
+/// Every upgrade through NU6.3 activates at height 1 and NU7 at `nu7_activation_height`.
+fn regtest_with_nu7_at(nu7_activation_height: u32) -> Result<Network, FixtureError> {
     let Network::Regtest(every_upgrade_at_one) = regtest_with_nu7_from_height_one() else {
         return Err(FixtureError::Fixture("the fixture network is Regtest"));
     };
     Ok(Network::Regtest(LocalNetwork {
         nu7: Some(zcash_protocol::consensus::BlockHeight::from_u32(
-            nu7_activation,
+            nu7_activation_height,
         )),
         ..every_upgrade_at_one
     }))
@@ -198,31 +200,17 @@ struct Sent {
 }
 
 impl Sent {
-    /// Fee of every submitted transaction together, valuing each transparent input from the
-    /// submitted output it spends.
     fn fee_zat(&self) -> Result<u64, FixtureError> {
         self.transactions
             .iter()
             .map(|transaction| {
-                transaction
-                    .fee_paid(|outpoint| Ok::<_, BalanceError>(self.submitted_output(outpoint)))
-                    .ok()
-                    .flatten()
-                    .map(UpstreamZatoshis::into_u64)
-                    .ok_or(FixtureError::Fixture(
-                        "a transaction spends an unknown output",
-                    ))
+                paid_fee_zat(transaction, |outpoint| {
+                    self.transactions
+                        .iter()
+                        .find_map(|funding| spent_output_zat(funding, outpoint))
+                })
             })
             .sum()
-    }
-
-    fn submitted_output(&self, outpoint: &OutPoint) -> Option<UpstreamZatoshis> {
-        let spent = self
-            .transactions
-            .iter()
-            .find(|transaction| transaction.txid().as_ref() == outpoint.hash())?;
-        let index = usize::try_from(outpoint.n()).ok()?;
-        Some(spent.transparent_bundle()?.vout.get(index)?.value())
     }
 }
 
