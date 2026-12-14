@@ -10,7 +10,7 @@
 //! [`Sqlite`] is a cheap [`Clone`] handle holding only the
 //! channel sender; the actor lives until every clone is dropped.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -3945,14 +3945,17 @@ fn restore_pending_pczt_locks(
     if pending.is_empty() {
         return Ok(());
     }
-    let mut locked = BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
     for account in db.get_account_ids().map_err(|err| map_sqlite_error(&err))? {
-        locked.extend(
+        seen.extend(
             db.get_locked_outputs(account)
                 .map_err(|err| map_sqlite_error(&err))?,
         );
     }
-    for lock in pending.iter().filter(|lock| !locked.contains(&lock.input)) {
+    for lock in pending {
+        if !seen.insert(lock.input) {
+            continue;
+        }
         #[allow(
             clippy::wildcard_enum_match_arm,
             reason = "the error is non_exhaustive; variants without a typed kind fail the restore"
