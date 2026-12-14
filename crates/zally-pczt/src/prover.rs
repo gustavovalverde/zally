@@ -40,24 +40,10 @@ static ORCHARD_PROVING_KEY_FIXED_POST_NU6_2: OnceLock<orchard::circuit::ProvingK
 static ORCHARD_PROVING_KEY_POST_NU6_3: OnceLock<orchard::circuit::ProvingKey> = OnceLock::new();
 static IRONWOOD_PROVING_KEY: OnceLock<orchard::circuit::ProvingKey> = OnceLock::new();
 
-type SaplingProverLoader = Box<dyn Fn() -> Option<LocalTxProver> + Send + Sync>;
-
 /// Creates zero-knowledge proofs for a PCZT.
+#[derive(Debug)]
 pub struct Prover {
     network: Network,
-    load_sapling_prover: Option<SaplingProverLoader>,
-}
-
-impl fmt::Debug for Prover {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Prover")
-            .field("network", &self.network)
-            .field(
-                "has_sapling_prover_loader",
-                &self.load_sapling_prover.is_some(),
-            )
-            .finish()
-    }
 }
 
 impl Prover {
@@ -65,27 +51,29 @@ impl Prover {
     /// platform-default parameter directory.
     #[must_use]
     pub fn new(network: Network) -> Self {
-        Self {
-            network,
-            load_sapling_prover: None,
-        }
+        Self { network }
     }
 
-    /// Loads Sapling proving parameters through `load_sapling_prover` instead of the
-    /// platform-default parameter directory.
+    /// Loads Sapling proving parameters by awaiting `load_sapling_prover` instead of reading
+    /// the platform-default parameter directory.
     ///
-    /// Proving calls `load_sapling_prover` only when it is about to create Sapling proofs,
-    /// after every check passes, and never falls back to the default directory. A PCZT whose
-    /// Sapling proofs are all present, one without Sapling spends or outputs, and one that
-    /// fails a check load no parameters. When `load_sapling_prover` returns `None`, proving
-    /// fails with [`PcztError::ProverUnavailable`].
+    /// The returned prover calls `load_sapling_prover` and awaits its future only when it is
+    /// about to create Sapling proofs, after every check passes, and never falls back to the
+    /// default directory. A PCZT whose Sapling proofs are all present, one without Sapling
+    /// spends or outputs, and one that fails a check load no parameters. When the future
+    /// resolves to `None`, proving fails with [`PcztError::ProverUnavailable`]. Reading and
+    /// checking the parameter files is blocking I/O, so the future should run it off the async
+    /// runtime's worker threads.
     #[must_use]
-    pub fn with_sapling_prover<F>(mut self, load_sapling_prover: F) -> Self
+    pub fn with_sapling_prover<F, Fut>(self, load_sapling_prover: F) -> ProverWithSaplingLoader<F>
     where
-        F: Fn() -> Option<LocalTxProver> + Send + Sync + 'static,
+        F: Fn() -> Fut + Sync,
+        Fut: Future<Output = Option<LocalTxProver>> + Send,
     {
-        self.load_sapling_prover = Some(Box::new(load_sapling_prover));
-        self
+        ProverWithSaplingLoader {
+            prover: self,
+            load_sapling_prover,
+        }
     }
 
     /// Returns the network this prover is bound to.
@@ -114,17 +102,9 @@ impl Prover {
     /// `requires_operator` when Sapling parameters are unavailable; `not_retryable` when a
     /// Sapling proof-generation key, note material, or witness is missing or inconsistent, the
     /// PCZT is malformed, or upstream proof creation rejects its contents.
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "async surface matches the other zally-pczt role APIs and leaves room for scheduled proof creation"
-    )]
     pub async fn prove(&self, pczt: PcztBytes) -> Result<PcztBytes, PcztError> {
-        validate_network(&pczt, self.network)?;
-        PcztBytes::from_pczt(
-            create_required_proofs(pczt.parse()?, None, || self.sapling_prover())?,
-            self.network,
-        )
+        self.create_proofs(pczt, None, async { LocalTxProver::with_default_location() })
+            .await
     }
 
     /// Creates required Sapling, Orchard, and Ironwood proofs using keys derived from `seed`.
@@ -143,40 +123,87 @@ impl Prover {
     /// `requires_operator` when Sapling parameters are unavailable; `not_retryable` when a
     /// Sapling proof-generation key, note material, or witness is missing or inconsistent, the
     /// PCZT is malformed, or upstream proof creation rejects its contents.
-    #[allow(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "async surface matches the other zally-pczt role APIs and leaves room for scheduled proof creation"
-    )]
     pub async fn prove_with_seed(
         &self,
         pczt: PcztBytes,
         seed: &SeedMaterial,
     ) -> Result<PcztBytes, PcztError> {
+        self.create_proofs(pczt, Some(seed), async {
+            LocalTxProver::with_default_location()
+        })
+        .await
+    }
+
+    async fn create_proofs(
+        &self,
+        pczt: PcztBytes,
+        seed: Option<&SeedMaterial>,
+        sapling_prover: impl Future<Output = Option<LocalTxProver>> + Send,
+    ) -> Result<PcztBytes, PcztError> {
         validate_network(&pczt, self.network)?;
+        let seed = seed.map(|seed| (seed, self.network));
         PcztBytes::from_pczt(
-            create_required_proofs(pczt.parse()?, Some((seed, self.network)), || {
-                self.sapling_prover()
-            })?,
+            create_required_proofs(pczt.parse()?, seed, sapling_prover).await?,
             self.network,
         )
     }
+}
 
-    fn sapling_prover(&self) -> Result<LocalTxProver, PcztError> {
-        self.load_sapling_prover
-            .as_ref()
-            .map_or_else(
-                LocalTxProver::with_default_location,
-                |load_sapling_prover| load_sapling_prover(),
-            )
-            .ok_or(PcztError::ProverUnavailable)
+/// A [`Prover`] that loads Sapling proving parameters through the loader passed to
+/// [`Prover::with_sapling_prover`].
+pub struct ProverWithSaplingLoader<F> {
+    prover: Prover,
+    load_sapling_prover: F,
+}
+
+impl<F> fmt::Debug for ProverWithSaplingLoader<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProverWithSaplingLoader")
+            .field("prover", &self.prover)
+            .finish_non_exhaustive()
     }
 }
 
-fn create_required_proofs(
+impl<F, Fut> ProverWithSaplingLoader<F>
+where
+    F: Fn() -> Fut + Sync,
+    Fut: Future<Output = Option<LocalTxProver>> + Send,
+{
+    /// Runs [`Prover::prove`], awaiting the loader for Sapling proving parameters.
+    ///
+    /// `requires_operator` when the loader resolves to `None`; otherwise the postures of
+    /// [`Prover::prove`].
+    pub async fn prove(&self, pczt: PcztBytes) -> Result<PcztBytes, PcztError> {
+        self.prover
+            .create_proofs(pczt, None, self.sapling_prover())
+            .await
+    }
+
+    /// Runs [`Prover::prove_with_seed`], awaiting the loader for Sapling proving parameters.
+    ///
+    /// `requires_operator` when the loader resolves to `None`; otherwise the postures of
+    /// [`Prover::prove_with_seed`].
+    pub async fn prove_with_seed(
+        &self,
+        pczt: PcztBytes,
+        seed: &SeedMaterial,
+    ) -> Result<PcztBytes, PcztError> {
+        self.prover
+            .create_proofs(pczt, Some(seed), self.sapling_prover())
+            .await
+    }
+
+    async fn sapling_prover(&self) -> Option<LocalTxProver> {
+        (self.load_sapling_prover)().await
+    }
+}
+
+/// Creates the PCZT's missing proofs, awaiting `sapling_prover` only once every check passes
+/// and a Sapling proof is about to be created.
+async fn create_required_proofs(
     pczt: pczt::Pczt,
     seed: Option<(&SeedMaterial, Network)>,
-    sapling_prover: impl FnOnce() -> Result<LocalTxProver, PcztError>,
+    sapling_prover: impl Future<Output = Option<LocalTxProver>> + Send,
 ) -> Result<pczt::Pczt, PcztError> {
     let consensus_branch_id = *pczt.global().consensus_branch_id();
     let mut prover = UpstreamProver::new(pczt);
@@ -211,7 +238,7 @@ fn create_required_proofs(
             })?;
     }
     if is_sapling_proving_required {
-        let sapling_prover = sapling_prover()?;
+        let sapling_prover = sapling_prover.await.ok_or(PcztError::ProverUnavailable)?;
         prover = prover
             .create_sapling_proofs(UnwrapErr(SysRng), &sapling_prover, &sapling_prover)
             .map_err(|err| PcztError::UpstreamFailed {
@@ -525,7 +552,7 @@ mod tests {
             let load_count = Arc::clone(&load_count);
             move || {
                 load_count.fetch_add(1, Ordering::SeqCst);
-                None
+                async { None }
             }
         });
         let seed = SeedMaterial::from_mnemonic(&Mnemonic::generate(), "");
@@ -547,7 +574,16 @@ mod tests {
         assert_eq!(load_count.load(Ordering::SeqCst), 0);
         assert_eq!(
             format!("{prover:?}"),
-            "Prover { network: Testnet, has_sapling_prover_loader: true }"
+            "ProverWithSaplingLoader { prover: Prover { network: Testnet }, .. }"
         );
+    }
+
+    #[test]
+    fn prover_stays_send_sync_and_unwind_safe() {
+        fn assert_auto_traits<
+            T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+        >() {
+        }
+        assert_auto_traits::<Prover>();
     }
 }

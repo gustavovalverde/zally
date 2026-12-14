@@ -127,9 +127,10 @@ impl Wallet {
     pub async fn prove_pczt(&self, pczt: &PcztBytes) -> Result<PcztBytes, WalletError> {
         validate_pczt_network(pczt.network(), self.network())?;
         self.reject_unmineable_pczt(pczt).await?;
-        let wallet = self.clone();
-        let pczt_prover = Prover::new(self.network())
-            .with_sapling_prover(move || wallet.inner.storage.resolve_sapling_prover().ok());
+        let storage = &self.inner.storage;
+        let pczt_prover = Prover::new(self.network()).with_sapling_prover(move || async move {
+            storage.resolve_sapling_prover().await.ok()
+        });
         match pczt_prover.prove(pczt.clone()).await {
             Err(PcztError::SaplingProofGenerationKeyMissing { .. }) => {}
             proven => return Ok(proven?),

@@ -25,7 +25,7 @@ pub use disclosure::{
 };
 pub use error::PcztError;
 pub use extractor::{ExtractedTransaction, Extractor};
-pub use prover::Prover;
+pub use prover::{Prover, ProverWithSaplingLoader};
 pub use redactor::Redactor;
 pub use signer::Signer;
 pub use updater::Updater;

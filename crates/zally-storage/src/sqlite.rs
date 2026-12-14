@@ -228,6 +228,18 @@ pub(crate) fn resolve_sapling_prover(
     ))
 }
 
+/// Runs [`resolve_sapling_prover`] on the Tokio blocking pool, so reading and checking about
+/// 50 MB of parameters does not stall an async runtime worker.
+pub(crate) async fn resolve_sapling_prover_on_blocking_pool(
+    configured_paths: Option<SaplingProvingParameterPaths>,
+) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
+    tokio::task::spawn_blocking(move || resolve_sapling_prover(configured_paths.as_ref()))
+        .await
+        .map_err(|join_error| StorageError::BlockingTaskFailed {
+            reason: join_error.to_string(),
+        })?
+}
+
 fn validated_sapling_parameter_bytes(
     path: &Path,
     expected_size_bytes: usize,
@@ -1639,8 +1651,13 @@ impl WalletStorage for Sqlite {
         crate::wallet::StorageKind::Sqlite
     }
 
-    fn resolve_sapling_prover(&self) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
-        self.options.resolve_sapling_prover()
+    async fn resolve_sapling_prover(
+        &self,
+    ) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
+        resolve_sapling_prover_on_blocking_pool(
+            self.options.sapling_proving_parameter_paths.clone(),
+        )
+        .await
     }
 
     async fn scan_blocks(
@@ -7612,8 +7629,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn corrupt_explicit_sapling_parameters_return_typed_error() -> Result<(), std::io::Error> {
+    #[tokio::test(flavor = "current_thread")]
+    async fn corrupt_explicit_sapling_parameters_return_typed_error() -> Result<(), std::io::Error>
+    {
         let directory = tempfile::TempDir::new()?;
         let spend = directory.path().join(zcash_proofs::SAPLING_SPEND_NAME);
         let output = directory.path().join(zcash_proofs::SAPLING_OUTPUT_NAME);
@@ -7625,6 +7643,10 @@ mod tests {
 
         assert!(matches!(
             options.resolve_sapling_prover(),
+            Err(StorageError::ProverUnavailable)
+        ));
+        assert!(matches!(
+            WalletStorage::resolve_sapling_prover(&Sqlite::new(options)).await,
             Err(StorageError::ProverUnavailable)
         ));
         Ok(())

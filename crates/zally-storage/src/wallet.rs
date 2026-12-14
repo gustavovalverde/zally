@@ -860,18 +860,21 @@ pub trait WalletStorage: Send + Sync + 'static {
 
     /// Loads the Sapling proving parameters this storage proves and verifies with.
     ///
-    /// `Wallet::prove_pczt` calls this only when it creates a Sapling proof. The default reads
+    /// `Wallet::prove_pczt` awaits this only when it creates a Sapling proof. The default reads
     /// `sapling-spend.params` and `sapling-output.params` from the platform-default parameter
     /// directory. [`Sqlite`](crate::Sqlite) does the same unless paths were configured through
     /// `SqliteOptions::with_sapling_proving_parameters`; it then reads only those files and
     /// never falls back to the default directory. Both check each file's size and `BLAKE2b`
-    /// digest before loading it, and read about 50 MB on every call.
+    /// digest before loading it, and read about 50 MB on every call on the Tokio blocking pool,
+    /// so the caller's runtime thread stays free. An override may load the parameters from any
+    /// source, but must not block the runtime thread that polls it.
     ///
     /// `requires_operator`: fails with [`StorageError::ProverUnavailable`] when a file is
-    /// missing, unreadable, or not the expected parameters. The wallet reports any failure of
-    /// this method as `PcztError::ProverUnavailable`.
-    fn resolve_sapling_prover(&self) -> Result<LocalTxProver, StorageError> {
-        crate::sqlite::resolve_sapling_prover(None)
+    /// missing, unreadable, or not the expected parameters. `retryable`: fails with
+    /// [`StorageError::BlockingTaskFailed`] when the blocking task is cancelled or panics. The
+    /// wallet reports any failure of this method as `PcztError::ProverUnavailable`.
+    async fn resolve_sapling_prover(&self) -> Result<LocalTxProver, StorageError> {
+        crate::sqlite::resolve_sapling_prover_on_blocking_pool(None).await
     }
 
     /// Scans `request.blocks` into the wallet, persisting decrypted notes and updating the

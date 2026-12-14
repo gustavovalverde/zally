@@ -16,8 +16,10 @@
 //! prove its own Sapling spend with `PcztError::ProverUnavailable` and keeps the inputs held,
 //! even when the platform-default location holds valid parameters. A PCZT whose Sapling proofs
 //! are all present, or one that fails a check, loads no parameters and gets its usual answer.
+//! A prover with its own Sapling loader awaits that loader, even when it yields first.
 
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pczt::roles::{redactor::Redactor, verifier::Verifier};
 use zally_chain::UnmineableReason;
@@ -210,6 +212,27 @@ async fn a_ufvk_wallet_keeps_its_sapling_inputs_held_until_a_trusted_prover_prov
     Ok(())
 }
 
+/// Proves `pczt` with a Sapling loader that yields once and then resolves to no parameters.
+async fn assert_prover_awaits_a_yielding_sapling_loader(base: &ChainWallet, pczt: &PcztBytes) {
+    let has_loader_resumed = &AtomicBool::new(false);
+    let unloaded = Prover::new(base.network)
+        .with_sapling_prover(move || async move {
+            tokio::task::yield_now().await;
+            has_loader_resumed.store(true, Ordering::SeqCst);
+            None
+        })
+        .prove_with_seed(pczt.clone(), &base.seed)
+        .await;
+    assert!(
+        matches!(unloaded, Err(PcztError::ProverUnavailable)),
+        "a loader that resolves to no parameters refuses the proof: {unloaded:?}"
+    );
+    assert!(
+        has_loader_resumed.load(Ordering::SeqCst),
+        "proving awaits a Sapling loader that yields before it resolves"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wallet_refuses_to_prove_with_missing_or_corrupt_configured_sapling_parameters()
 -> Result<(), TestError> {
@@ -218,6 +241,7 @@ async fn a_wallet_refuses_to_prove_with_missing_or_corrupt_configured_sapling_pa
     let payment = self_payment(&base.wallet, base.account_id).await?;
     let created = base.wallet.propose_pczt(payment.clone(), None).await?;
     let proven = base.wallet.prove_pczt(&created).await?;
+    assert_prover_awaits_a_yielding_sapling_loader(base, &created).await;
     let anchorless = PcztBytes::from_pczt(
         Redactor::new(created.parse()?)
             .redact_sapling_with(|mut sapling| sapling.clear_anchor())
