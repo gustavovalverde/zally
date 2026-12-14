@@ -9,77 +9,47 @@
 
 ## Context
 
-Operators reconcile deposits, payouts, and fees against an account's mined activity. Zally exposed
-balances, unspent notes, and shielded receives, but no per-transaction view of how each mined
-transaction changed the balance. Hosts that needed one had to read librustzcash tables directly,
-outside Zally's typed and network-tagged surface.
+Operators reconcile deposits, payouts, and fees against mined transactions. A list of unspent
+notes omits activity once a note is spent. The upstream `v_transactions` view already nets
+the wallet's inputs and outputs per account and records the fee when known.
 
-`zcash_client_sqlite` already nets, per account and transaction, every output the wallet received
-and every output it spent, in the `v_transactions` view. Its `account_balance_delta` and
-`fee_paid` columns are the amounts a history needs.
-
-Two chain behaviors shape paging. The tip advances while a caller reads pages, and a reorg can
-rewind and replace scanned blocks between two pages. Offset paging repeats or skips entries in
-both cases.
+The chain can advance or reorganize while a host reads pages. Paging by offset can repeat
+or skip transactions in either case.
 
 ## Decisions
 
-1. **The history reads upstream `v_transactions`.** Zally does not reimplement the netting. A row
-   is a transaction of the requested account with a mined height at or below the listing's
-   anchor. Unmined, expired, and rewound transactions are excluded because their mined height is
-   unset. Entries expose the transaction ID, mined height, signed `delta_zat`, and `fee_zat`.
-
-2. **Only the contiguous fully scanned range is listed.** The anchor of a first page is the
-   wallet's fully scanned block, the highest block such that every block from the birthday through
-   it is scanned. Activity above a scan gap is not listed until the gap closes, so a listing never
-   shows a later transaction while an earlier one is still unscanned.
-
-3. **Pages use keyset order, pinned to the anchor block.** Entries are ordered by mined height,
-   then by transaction ID in internal byte order, both descending. The cursor carries the anchor's
-   height and block hash, and the last returned entry's height and transaction ID. A later page
-   reads only rows at or below the anchor and strictly after that entry. Blocks mined above the
-   anchor appear only when a new listing starts, so an advancing tip neither repeats nor skips
-   entries.
-
-4. **A replaced anchor fails the page instead of guessing.** A later page requires the wallet to
-   hold the anchor's block hash at the anchor's height and to be fully scanned through it. If it is
-   not, the page fails with `StorageError::TransactionHistoryAnchorReorganized`, surfaced as
-   `WalletError::TransactionHistoryCursorStale` with posture `restartable`, and the caller lists
-   again from the first page. A reorg strictly above the anchor leaves the listing valid. The
-   check is conservative: a reorg at or below the anchor invalidates the cursor even when no
-   listed transaction changed. The anchor check, the rows, and the returned scan and settlement
-   watermarks are read in one wallet-db actor step, so no write lands between them.
-
-5. **The cursor is a versioned, opaque byte string.** `TransactionHistoryCursor::to_bytes` emits
-   version 1, which is 90 bytes in this order: the version byte, a network code (0 mainnet,
-   1 testnet, 2 regtest), the account UUID (16 bytes), the anchor height (big-endian `u32`), the
-   anchor block hash (internal byte order), the entry's mined height (big-endian `u32`), and its
-   transaction ID (internal byte order). `from_bytes` refuses any other length or version, an
-   unknown network code, and an entry above its anchor. A future layout takes a new version byte.
-   The cursor carries no keys, amounts, memos, or addresses. A cursor for another account or
-   network fails with `WalletError::TransactionHistoryCursorScopeMismatch` before storage is read.
-
-6. **An unknown fee is not a zero fee.** `fee_zat` is `None` when the wallet does not know the
-   fee, which is the usual case for a transaction it did not create.
-
-7. **The history is bounded by local knowledge.** It reports what the wallet's scan, its
-   transparent UTXO refresh, and its own spends recorded. A transparent spend made with the same
-   keys by other software, or an output spent before the wallet first saw it, is absent, so the
-   history is not a full record of the account's transparent addresses. Entries carry no memos,
-   addresses, or raw transaction bytes.
-
-8. **The storage method is additive.** `WalletStorage::list_transaction_history` has a default
-   that fails with `StorageError::TransactionHistoryUnsupported` (`requires_operator`), so existing
-   backends compile and a backend without history never answers with a silently empty page.
-
-9. **Pages are bounded.** A request holds between 1 and 500 entries; values outside that range
-   are clamped.
+1. **Report observed activity.** Read `v_transactions` for one account. Each entry carries
+   the network, transaction ID, mined height, signed `delta_zat` (received minus spent),
+   and optional `fee_zat`. Unknown fees stay `None`. Entries omit memos, addresses, and
+   raw transaction bytes. Pending and reverted transactions have no mined height and
+   stay out of the listing.
+2. **Pin the first page to the contiguous scan.** Include only entries at or below the
+   fully scanned block. Sort by descending mined height and then descending transaction
+   ID in internal byte order. Resume strictly after the last returned pair. The wallet
+   clamps the requested page size to 1 through 500 entries.
+3. **Restart after a reorg that replaces the anchor.** In one storage operation, check
+   the anchor's height and hash, read the rows, and read the scan and settlement heights.
+   If the anchor changed or the scan no longer reaches it, return
+   `WalletError::TransactionHistoryCursorStale` with posture `restartable`. A reorg
+   above the anchor leaves the cursor valid.
+4. **Bind cursors to their account and network.** A cursor's version 1 encoding is 90 bytes.
+   The first two bytes are the version and the network code (0 mainnet, 1 testnet, 2 regtest).
+   These precede the account UUID (16 bytes), anchor height and block hash, and entry height and
+   transaction ID. Heights are big-endian `u32`. Both 32-byte hashes use internal byte order.
+   `TransactionHistoryCursor::from_bytes(network, bytes)` checks the version, length, network
+   tag, and height order. Regtest schedules share a tag. The wallet checks the account and
+   network before reading storage. The cursor identifies a position and grants no authority.
+5. **Keep the storage extension optional.** The default implementation returns
+   `StorageError::OperationUnsupported` with posture `requires_operator`. An unsupported
+   backend must be distinguishable from an account without activity.
 
 ## Consequences
 
-- Hosts read reconciliation-grade history through typed, network-tagged values and resume it
-  safely across restarts by storing the cursor bytes.
-- `v_transactions` aggregates over the wallet's transactions on each page. This is acceptable for
-  operator wallets; a wallet with a very large history may need an indexed query later, which
-  this contract allows because ordering and cursor semantics do not depend on the view.
-- A deep reorg forces a restart from the first page even when the listed entries survived it.
+- A host can resume across restarts without missing or repeating entries solely because
+  the tip advanced. The anchor fixes the chain boundary. It does not freeze wallet
+  knowledge. Later scans, transparent refreshes, or transaction lookups can add information
+  below the anchor. Restart from the first page to include those changes.
+- A wallet can miss transparent activity, including outputs spent before discovery.
+  The listing covers the activity this wallet observed.
+- Each page runs the upstream aggregate view. Bounding the page controls the number of
+  returned rows, while query cost can still grow with account history.

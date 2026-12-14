@@ -1,9 +1,9 @@
 //! Paged, newest-first history of the mined transactions that changed an account's balance.
 
-use zally_core::{AccountId, BlockHash, BlockHeight, Network, TxId, Zatoshis};
+use zally_core::{AccountId, BlockHash, BlockHeight, Network, TxId};
 use zally_storage::{
-    TransactionHistoryAnchor, TransactionHistoryContinuation, TransactionHistoryListing,
-    TransactionHistoryPosition, TransactionHistoryRow,
+    TransactionHistoryAnchor, TransactionHistoryContinuation, TransactionHistoryEntry,
+    TransactionHistoryListing, TransactionHistoryPosition,
 };
 use zcash_protocol::consensus::{NetworkType, Parameters as _};
 
@@ -49,25 +49,6 @@ impl TransactionHistoryRequest {
     }
 }
 
-/// One mined transaction that changed an account's balance.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[non_exhaustive]
-pub struct TransactionHistoryEntry {
-    /// Network the wallet is bound to.
-    pub network: Network,
-    /// The transaction.
-    pub tx_id: TxId,
-    /// Height of the block that mined it.
-    pub mined_height: BlockHeight,
-    /// Net change to the account's balance in zatoshis: value it received minus value it
-    /// spent, as the wallet knows them. A payment is negative and includes its fee.
-    pub delta_zat: i64,
-    /// Fee the transaction paid, or `None` when the wallet does not know it, as for most
-    /// transactions it did not create. `None` never means a zero fee.
-    pub fee_zat: Option<Zatoshis>,
-}
-
 /// One page of an account's transaction history, with the scan and settlement watermarks read
 /// in the same storage step.
 ///
@@ -104,7 +85,6 @@ pub struct TransactionHistoryPage {
 /// of skipping or repeating entries. It holds no key material or amounts.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TransactionHistoryCursor {
-    network_code: u8,
     account_id_bytes: [u8; 16],
     continuation: TransactionHistoryContinuation,
 }
@@ -120,7 +100,7 @@ impl TransactionHistoryCursor {
         let after = self.continuation.after;
         let mut encoded = Vec::with_capacity(CURSOR_BYTE_COUNT);
         encoded.push(CURSOR_VERSION);
-        encoded.push(self.network_code);
+        encoded.push(network_code(after.network));
         encoded.extend_from_slice(&self.account_id_bytes);
         encoded.extend_from_slice(&anchor.height.as_u32().to_be_bytes());
         encoded.extend_from_slice(anchor.block_hash.as_bytes());
@@ -132,13 +112,18 @@ impl TransactionHistoryCursor {
     /// Decodes a cursor produced by [`Self::to_bytes`].
     ///
     /// `not_retryable` with [`WalletError::TransactionHistoryCursorInvalid`] when the bytes
-    /// are not a cursor this release encodes.
-    pub fn from_bytes(encoded: &[u8]) -> Result<Self, WalletError> {
+    /// are not a cursor this release encodes. A different network tag returns
+    /// [`WalletError::TransactionHistoryCursorScopeMismatch`] (`not_retryable`).
+    /// All Regtest schedules share one tag. The wallet also checks the anchor block.
+    pub fn from_bytes(network: Network, encoded: &[u8]) -> Result<Self, WalletError> {
         let invalid = || WalletError::TransactionHistoryCursorInvalid;
         let encoded: &[u8; CURSOR_BYTE_COUNT] = encoded.try_into().map_err(|_| invalid())?;
-        let [version, network_code, rest @ ..] = encoded;
-        if *version != CURSOR_VERSION || *network_code > 2 {
+        let [version, tag, rest @ ..] = encoded;
+        if *version != CURSOR_VERSION || *tag > 2 {
             return Err(invalid());
+        }
+        if *tag != network_code(network) {
+            return Err(WalletError::TransactionHistoryCursorScopeMismatch);
         }
         let (account_bytes, rest) = rest.split_first_chunk::<16>().ok_or_else(invalid)?;
         let (anchor_height, rest) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
@@ -150,6 +135,7 @@ impl TransactionHistoryCursor {
             block_hash: BlockHash::from_bytes(*anchor_hash),
         };
         let after = TransactionHistoryPosition {
+            network,
             mined_height: BlockHeight::from(u32::from_be_bytes(*after_height)),
             tx_id: TxId::from_bytes(*after_tx_id),
         };
@@ -157,7 +143,6 @@ impl TransactionHistoryCursor {
             return Err(invalid());
         }
         Ok(Self {
-            network_code: *network_code,
             account_id_bytes: *account_bytes,
             continuation: TransactionHistoryContinuation { anchor, after },
         })
@@ -173,22 +158,17 @@ fn network_code(network: Network) -> u8 {
 }
 
 impl Wallet {
-    /// Lists one page of the mined transactions that changed `account_id`'s balance, newest
-    /// first.
+    /// Lists mined activity observed for `account_id` up to its fully scanned block.
     ///
-    /// The history covers transactions the wallet knows, mined at or below its fully scanned
-    /// height: shielded receives and spends found by scanning, transparent receives found by
-    /// [`Wallet::refresh_transparent_utxos`], and transparent spends the wallet made. It is
-    /// not a full history of the account's transparent addresses: a transparent spend made
-    /// with the same keys by other software, or an output spent before the wallet saw it, is
-    /// absent. Unmined, expired, and reorganized-away transactions are never listed. Entries
-    /// carry no memos, addresses, or raw transaction bytes.
+    /// The history excludes pending and reverted transactions. It can miss transparent
+    /// activity, including outputs spent before discovery. Entries carry no memos,
+    /// addresses, or raw transaction bytes.
     ///
-    /// Reads storage only; call [`Wallet::sync`] first for fresher history. To read every
-    /// entry, start with [`TransactionHistoryRequest::first_page`] and pass each
-    /// [`TransactionHistoryPage::next_cursor`] to [`TransactionHistoryRequest::next_page`]
-    /// until it is `None`. A listing stays pinned to the block its first page was read at,
-    /// so a tip that advances between pages neither repeats nor skips entries.
+    /// Call [`Wallet::sync`] for fresh history. Start with [`TransactionHistoryRequest::first_page`]
+    /// and pass [`TransactionHistoryPage::next_cursor`] to [`TransactionHistoryRequest::next_page`]
+    /// until it is `None`. The first page pins a block. Advancing the tip leaves the listing
+    /// boundary unchanged. Restart from the first page to include newly discovered activity
+    /// below that boundary.
     ///
     /// `restartable` with [`WalletError::TransactionHistoryCursorStale`] once a reorg or a
     /// rebuild replaced the listing's pinned block: list again from the first page.
@@ -203,7 +183,7 @@ impl Wallet {
         let network = self.inner.network;
         let continuation = match request.after {
             Some(cursor) => {
-                if cursor.network_code != network_code(network)
+                if cursor.continuation.after.network != network
                     || cursor.account_id_bytes != *account_id.as_uuid().as_bytes()
                 {
                     return Err(WalletError::TransactionHistoryCursorScopeMismatch);
@@ -218,6 +198,12 @@ impl Wallet {
             .list_transaction_history(account_id, continuation, request.max_entry_count)
             .await
             .map_err(WalletError::from)?;
+        if let Some(entry) = listing.rows.iter().find(|row| row.network != network) {
+            return Err(WalletError::NetworkMismatch {
+                storage: entry.network,
+                requested: network,
+            });
+        }
         Ok(history_page(network, account_id, listing))
     }
 }
@@ -232,11 +218,11 @@ fn history_page(
         .zip(listing.rows.last())
         .filter(|_| listing.has_more_rows)
         .map(|(anchor, last)| TransactionHistoryCursor {
-            network_code: network_code(network),
             account_id_bytes: *account_id.as_uuid().as_bytes(),
             continuation: TransactionHistoryContinuation {
                 anchor,
                 after: TransactionHistoryPosition {
+                    network,
                     mined_height: last.mined_height,
                     tx_id: last.tx_id,
                 },
@@ -245,25 +231,11 @@ fn history_page(
     TransactionHistoryPage {
         network,
         account_id,
-        entries: listing
-            .rows
-            .into_iter()
-            .map(|row| history_entry(network, row))
-            .collect(),
+        entries: listing.rows,
         next_cursor,
         listed_through_height: listing.anchor.map(|anchor| anchor.height),
         fully_scanned_height: listing.fully_scanned_height,
         settled_tip_height: listing.chain_tips.map(|tips| tips.settled),
-    }
-}
-
-const fn history_entry(network: Network, row: TransactionHistoryRow) -> TransactionHistoryEntry {
-    TransactionHistoryEntry {
-        network,
-        tx_id: row.tx_id,
-        mined_height: row.mined_height,
-        delta_zat: row.delta_zat,
-        fee_zat: row.fee_zat,
     }
 }
 
@@ -273,7 +245,6 @@ mod tests {
 
     fn cursor() -> TransactionHistoryCursor {
         TransactionHistoryCursor {
-            network_code: network_code(Network::Testnet),
             account_id_bytes: [7; 16],
             continuation: TransactionHistoryContinuation {
                 anchor: TransactionHistoryAnchor {
@@ -281,6 +252,7 @@ mod tests {
                     block_hash: BlockHash::from_bytes([9; 32]),
                 },
                 after: TransactionHistoryPosition {
+                    network: Network::Testnet,
                     mined_height: BlockHeight::from(110),
                     tx_id: TxId::from_bytes([3; 32]),
                 },
@@ -292,10 +264,18 @@ mod tests {
     fn cursor_round_trips_through_bytes() -> Result<(), WalletError> {
         let original = cursor();
         assert_eq!(
-            TransactionHistoryCursor::from_bytes(&original.to_bytes())?,
+            TransactionHistoryCursor::from_bytes(Network::Testnet, &original.to_bytes())?,
             original
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_cursor_from_another_network_is_refused() {
+        assert!(matches!(
+            TransactionHistoryCursor::from_bytes(Network::Mainnet, &cursor().to_bytes()),
+            Err(WalletError::TransactionHistoryCursorScopeMismatch)
+        ));
     }
 
     #[test]
@@ -304,11 +284,18 @@ mod tests {
         let truncated = &encoded[..encoded.len() - 1];
         let mut unknown_version = encoded.clone();
         unknown_version[0] = 2;
+        let mut unknown_network = encoded.clone();
+        unknown_network[1] = 3;
         let mut position_above_anchor = encoded.clone();
         position_above_anchor[54..58].copy_from_slice(&121_u32.to_be_bytes());
-        for refused in [truncated, &unknown_version, &position_above_anchor] {
+        for refused in [
+            truncated,
+            &unknown_version,
+            &unknown_network,
+            &position_above_anchor,
+        ] {
             assert!(matches!(
-                TransactionHistoryCursor::from_bytes(refused),
+                TransactionHistoryCursor::from_bytes(Network::Testnet, refused),
                 Err(WalletError::TransactionHistoryCursorInvalid)
             ));
         }

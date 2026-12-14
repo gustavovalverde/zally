@@ -1,7 +1,7 @@
 //! Transaction-history rows returned by
 //! [`WalletStorage::list_transaction_history`](crate::WalletStorage::list_transaction_history).
 
-use zally_core::{BlockHash, BlockHeight, TxId, Zatoshis};
+use zally_core::{BlockHash, BlockHeight, Network, TxId, Zatoshis};
 
 use crate::ChainTips;
 
@@ -22,6 +22,8 @@ pub struct TransactionHistoryAnchor {
 /// newest-first order.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TransactionHistoryPosition {
+    /// Network of the last returned entry.
+    pub network: Network,
     /// Mined height of the last returned row.
     pub mined_height: BlockHeight,
     /// Transaction of the last returned row.
@@ -37,30 +39,36 @@ pub struct TransactionHistoryContinuation {
     pub after: TransactionHistoryPosition,
 }
 
-/// One mined transaction that changed an account's balance.
+/// One mined transaction the wallet observed for an account.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
-pub struct TransactionHistoryRow {
+pub struct TransactionHistoryEntry {
+    /// Network the wallet is bound to.
+    pub network: Network,
     /// The transaction.
     pub tx_id: TxId,
     /// Height of the block that mined it.
     pub mined_height: BlockHeight,
-    /// Net change to the account's balance: value it received minus value it spent.
+    /// Net change in zatoshis, received minus spent as observed by the wallet.
+    /// A net debit includes fees paid by this account.
     pub delta_zat: i64,
     /// Fee the transaction paid, or `None` when the wallet does not know it.
     pub fee_zat: Option<Zatoshis>,
 }
 
-impl TransactionHistoryRow {
+impl TransactionHistoryEntry {
     /// Constructs a row.
     #[must_use]
     pub const fn new(
+        network: Network,
         tx_id: TxId,
         mined_height: BlockHeight,
         delta_zat: i64,
         fee_zat: Option<Zatoshis>,
     ) -> Self {
         Self {
+            network,
             tx_id,
             mined_height,
             delta_zat,
@@ -74,7 +82,7 @@ impl TransactionHistoryRow {
 #[non_exhaustive]
 pub struct TransactionHistoryListing {
     /// Rows, newest first: by mined height, then by transaction ID bytes, both descending.
-    pub rows: Vec<TransactionHistoryRow>,
+    pub rows: Vec<TransactionHistoryEntry>,
     /// Block the listing is pinned to, or `None` while the wallet has no fully scanned block.
     pub anchor: Option<TransactionHistoryAnchor>,
     /// Whether rows older than the last returned row exist below the anchor.
@@ -89,7 +97,7 @@ impl TransactionHistoryListing {
     /// Constructs a listing.
     #[must_use]
     pub const fn new(
-        rows: Vec<TransactionHistoryRow>,
+        rows: Vec<TransactionHistoryEntry>,
         anchor: Option<TransactionHistoryAnchor>,
         has_more_rows: bool,
         fully_scanned_height: Option<BlockHeight>,

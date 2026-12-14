@@ -374,6 +374,23 @@ pub enum WalletError {
         required_blocks: u32,
     },
 
+    /// The sync-driver task panicked. Surfaced only by [`crate::SyncHandle::close`]; the
+    /// driver task never fails while its handle is alive.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]: a panic indicates a Zally bug or an
+    /// upstream invariant violation that needs investigation before a new driver is
+    /// started.
+    #[error("sync driver task panicked: {reason}")]
+    SyncDriverFailed {
+        /// Underlying join-error description.
+        reason: String,
+    },
+
+    /// A viewing key could not be encoded or derived. Posture follows the inner
+    /// [`ViewingKeyError`].
+    #[error("viewing key error: {0}")]
+    ViewingKey(#[from] ViewingKeyError),
+
     /// A transaction-history cursor is pinned to a block a reorg or a rebuild has since
     /// replaced, so the pages already read may no longer match the chain the wallet follows.
     ///
@@ -402,23 +419,6 @@ pub enum WalletError {
     /// Posture: [`FailurePosture::NotRetryable`].
     #[error("transaction history cursor bytes are malformed")]
     TransactionHistoryCursorInvalid,
-
-    /// The sync-driver task panicked. Surfaced only by [`crate::SyncHandle::close`]; the
-    /// driver task never fails while its handle is alive.
-    ///
-    /// Posture: [`FailurePosture::RequiresOperator`]: a panic indicates a Zally bug or an
-    /// upstream invariant violation that needs investigation before a new driver is
-    /// started.
-    #[error("sync driver task panicked: {reason}")]
-    SyncDriverFailed {
-        /// Underlying join-error description.
-        reason: String,
-    },
-
-    /// A viewing key could not be encoded or derived. Posture follows the inner
-    /// [`ViewingKeyError`].
-    #[error("viewing key error: {0}")]
-    ViewingKey(#[from] ViewingKeyError),
 }
 
 impl WalletError {
@@ -514,6 +514,9 @@ impl From<StorageError> for WalletError {
             },
             StorageError::ProposalRejected { kind, reason } => {
                 Self::ProposalRejected { kind, reason }
+            }
+            StorageError::TransactionHistoryNetworkMismatch => {
+                Self::TransactionHistoryCursorScopeMismatch
             }
             StorageError::TransactionHistoryAnchorReorganized { anchor_height } => {
                 Self::TransactionHistoryCursorStale { anchor_height }

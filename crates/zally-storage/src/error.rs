@@ -321,7 +321,7 @@ pub enum StorageError {
         /// Name of the unsupported [`crate::WalletStorage`] method.
         operation: &'static str,
     },
- 
+
     /// A continued transaction-history listing is pinned to a block the wallet no longer
     /// holds at `anchor_height`, or the wallet is no longer fully scanned through it: a
     /// reorg or a rebuild replaced history the earlier pages read.
@@ -336,12 +336,11 @@ pub enum StorageError {
         anchor_height: BlockHeight,
     },
 
-    /// This storage backend does not list transaction history.
+    /// The history position belongs to a different network.
     ///
-    /// Posture: [`FailurePosture::RequiresOperator`]; use a backend that implements
-    /// [`crate::WalletStorage::list_transaction_history`].
-    #[error("this storage backend does not list transaction history")]
-    TransactionHistoryUnsupported,
+    /// [`FailurePosture::NotRetryable`]. Use the position from this wallet's previous page.
+    #[error("transaction history position belongs to a different network")]
+    TransactionHistoryNetworkMismatch,
 }
 
 impl StorageError {
@@ -350,6 +349,7 @@ impl StorageError {
     pub const fn posture(&self) -> FailurePosture {
         match self {
             Self::NotOpened
+            | Self::TransactionHistoryNetworkMismatch
             | Self::AccountNotFound
             | Self::AccountAlreadyExists
             | Self::InvalidChainTips { .. }
@@ -370,8 +370,7 @@ impl StorageError {
             | Self::DatabaseLocked { .. }
             | Self::ProverUnavailable
             | Self::ShieldedPoolUnsupported { .. }
-            | Self::RowValueOutOfRange { .. }
-            | Self::TransactionHistoryUnsupported => FailurePosture::RequiresOperator,
+            | Self::RowValueOutOfRange { .. } => FailurePosture::RequiresOperator,
             Self::ChainReorgDetected { .. } | Self::BlockingTaskFailed { .. } => {
                 FailurePosture::Retryable
             }
@@ -462,7 +461,7 @@ mod tests {
             StorageError::TransactionHistoryAnchorReorganized {
                 anchor_height: BlockHeight::from(10),
             },
-            StorageError::TransactionHistoryUnsupported,
+            StorageError::TransactionHistoryNetworkMismatch,
         ];
         for e in variants {
             let _ = e.posture();

@@ -128,7 +128,7 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 | `ProposalBuildFailed` | Carries `FailurePosture` | Zally could not finish a proposal artifact librustzcash built, such as serializing a PCZT. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root write path in this storage backend. |
 | `TransactionHistoryAnchorReorganized` | `restartable` | A continued transaction-history listing is pinned to a block the wallet no longer holds at that height, or is no longer fully scanned through. |
-| `TransactionHistoryUnsupported` | `requires_operator` | The storage backend does not implement `WalletStorage::list_transaction_history`. |
+| `TransactionHistoryNetworkMismatch` | `not_retryable` | The position came from a different network. Use a position issued by this wallet. |
 
 ## ViewingKeyError
 

@@ -52,11 +52,10 @@ pub use sync::{
     SyncOutcome, SyncRecoveryPolicy, SyncRepair, SyncSnapshot, SyncSnapshotStream,
 };
 pub use transaction_history::{
-    TransactionHistoryCursor, TransactionHistoryEntry, TransactionHistoryPage,
-    TransactionHistoryRequest,
+    TransactionHistoryCursor, TransactionHistoryPage, TransactionHistoryRequest,
 };
 pub use transparent_utxo_refresh::TransparentUtxoRefreshOutcome;
 pub use unspent_note::UnspentShieldedNote;
 pub use wallet::{ReserveForDispensePlan, Wallet, WalletBuilder};
-pub use zally_storage::{ProposalRejectionKind, ShieldedBlockLimit};
+pub use zally_storage::{ProposalRejectionKind, ShieldedBlockLimit, TransactionHistoryEntry};
 pub use zcash_payment_disclosure::PaymentDisclosureProfile;

@@ -23,8 +23,8 @@ pub use reverted_broadcast_row::RevertedBroadcastRow;
 pub use send_step_row::SendStepRow;
 pub use sqlite::{Sqlite, SqliteOptions};
 pub use transaction_history::{
-    TransactionHistoryAnchor, TransactionHistoryContinuation, TransactionHistoryListing,
-    TransactionHistoryPosition, TransactionHistoryRow,
+    TransactionHistoryAnchor, TransactionHistoryContinuation, TransactionHistoryEntry,
+    TransactionHistoryListing, TransactionHistoryPosition,
 };
 pub use wallet::{
     ChainTips, CommitmentTreeRoots, HoldRecord, PendingBroadcastRecord,

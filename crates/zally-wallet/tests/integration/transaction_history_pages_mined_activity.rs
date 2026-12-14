@@ -246,7 +246,8 @@ async fn history_refuses_an_unknown_account_and_a_foreign_cursor() -> Result<(),
         .await?
         .next_cursor
         .ok_or(FixtureError::Fixture("a second page follows"))?;
-    let decoded = TransactionHistoryCursor::from_bytes(&cursor.to_bytes())?;
+    let decoded =
+        TransactionHistoryCursor::from_bytes(paid.wallet().network(), &cursor.to_bytes())?;
     let foreign = other
         .base
         .wallet

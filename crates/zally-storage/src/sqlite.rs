@@ -74,7 +74,7 @@ use crate::wallet::{ChainTips, WalletStorage};
 use crate::zip218::check_zip218_limits;
 use crate::{
     ProposalRejectionKind, TransactionHistoryAnchor, TransactionHistoryContinuation,
-    TransactionHistoryListing, TransactionHistoryPosition, TransactionHistoryRow,
+    TransactionHistoryEntry, TransactionHistoryListing, TransactionHistoryPosition,
 };
 
 type StorageClock = SystemClock;
@@ -3175,6 +3175,9 @@ impl WalletStorage for Sqlite {
             let chain_tips = find_chain_tips_on(ledger)?;
             let anchor = match continuation {
                 Some(continuation) => {
+                    if continuation.after.network != network {
+                        return Err(StorageError::TransactionHistoryNetworkMismatch);
+                    }
                     let anchor = continuation.anchor;
                     let held_hash = WalletRead::get_block_hash(
                         db,
@@ -3206,7 +3209,7 @@ impl WalletStorage for Sqlite {
             };
             let mut rows = query_transaction_history_rows(
                 ledger,
-                account_uuid,
+                (network, account_uuid),
                 anchor.height,
                 continuation.map(|continuation| continuation.after),
                 max_row_count.saturating_add(1),
@@ -5355,11 +5358,11 @@ const TRANSACTION_HISTORY_SQL: &str = "\
 
 fn query_transaction_history_rows(
     ledger: &rusqlite::Connection,
-    account_uuid: AccountUuid,
+    (network, account_uuid): (Network, AccountUuid),
     through_height: BlockHeight,
     after: Option<TransactionHistoryPosition>,
     row_limit: u32,
-) -> Result<Vec<TransactionHistoryRow>, StorageError> {
+) -> Result<Vec<TransactionHistoryEntry>, StorageError> {
     let query_failed = |err: rusqlite::Error| StorageError::SqliteFailed {
         reason: format!("transaction history query failed: {err}"),
         posture: sqlite_failure_posture(&err),
@@ -5400,7 +5403,8 @@ fn query_transaction_history_rows(
         let fee_zat = fee_raw
             .map(|fee| decode_row_zatoshis(fee, "v_transactions.fee_paid"))
             .transpose()?;
-        rows.push(TransactionHistoryRow::new(
+        rows.push(TransactionHistoryEntry::new(
+            network,
             tx_id,
             mined_height,
             delta_zat,
