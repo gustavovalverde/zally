@@ -546,10 +546,10 @@ impl Wallet {
     /// truth without coupling to the wallet's event stream. Idempotent on the upstream
     /// side: callers should deduplicate by `(tx_id, output_index, pool)`.
     ///
-    /// Each record's `diversifier_index` names the external address the note paid, so a
-    /// host attributes a deposit by matching it against [`Wallet::list_exposed_addresses`].
-    /// A record without one, such as change, is not a deposit to an issued address. Reading
-    /// the list never derives an address, reads the seed, or changes sync state.
+    /// Match `diversifier_index` to an address from [`Wallet::list_exposed_addresses`]
+    /// and verify it against the host's issuance records. A receipt can expose an
+    /// address the host never issued. A missing index gives no attribution.
+    /// This read never derives an address, unseals the seed, or changes sync state.
     ///
     /// `requires_operator` on unknown account; `retryable` on transient storage I/O.
     pub async fn list_shielded_receives(
