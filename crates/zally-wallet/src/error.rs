@@ -22,11 +22,6 @@ pub enum WalletError {
     #[error("key derivation error: {0}")]
     KeyDerivation(#[from] KeyDerivationError),
 
-    /// A viewing key could not be encoded or derived. Posture follows the inner
-    /// [`ViewingKeyError`].
-    #[error("viewing key error: {0}")]
-    ViewingKey(#[from] ViewingKeyError),
-
     /// `Wallet::open` was called but no sealed seed exists.
     ///
     /// Posture: [`FailurePosture::RequiresOperator`]: a human provisions the seed (or runs
@@ -390,6 +385,11 @@ pub enum WalletError {
         /// Underlying join-error description.
         reason: String,
     },
+
+    /// A viewing key could not be encoded or derived. Posture follows the inner
+    /// [`ViewingKeyError`].
+    #[error("viewing key error: {0}")]
+    ViewingKey(#[from] ViewingKeyError),
 }
 
 impl WalletError {

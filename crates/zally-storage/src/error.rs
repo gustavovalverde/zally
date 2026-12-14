@@ -37,19 +37,6 @@ pub enum StorageError {
         db_path: std::path::PathBuf,
     },
 
-    /// This storage backend does not implement `operation`.
-    ///
-    /// Returned by a [`crate::WalletStorage`] method added after the backend was written,
-    /// whose default cannot answer from the backend's other methods.
-    ///
-    /// Posture: [`FailurePosture::RequiresOperator`]; use a backend that implements the
-    /// operation.
-    #[error("wallet storage backend does not support {operation}")]
-    OperationUnsupported {
-        /// Name of the unsupported [`crate::WalletStorage`] method.
-        operation: &'static str,
-    },
-
     /// Schema migration failed.
     ///
     /// Posture: [`FailurePosture::RequiresOperator`]; a schema mismatch needs manual
@@ -320,6 +307,19 @@ pub enum StorageError {
         min_scanned_height: BlockHeight,
         /// Scan frontier observed at write time, `None` for a fully-reset wallet.
         observed: Option<BlockHeight>,
+    },
+
+    /// This storage backend does not implement `operation`.
+    ///
+    /// Returned by a [`crate::WalletStorage`] method added after the backend was written,
+    /// whose default cannot answer from the backend's other methods.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; use a backend that implements the
+    /// operation.
+    #[error("wallet storage backend does not support {operation}")]
+    OperationUnsupported {
+        /// Name of the unsupported [`crate::WalletStorage`] method.
+        operation: &'static str,
     },
 }
 
