@@ -5451,7 +5451,7 @@ fn summarize_payments_proposal<FeeRuleT, NoteRef>(
     }
     let step = steps.first();
     let payments = step.transaction_request();
-    let total = payments
+    let total_zat = payments
         .total()
         .ok()
         .flatten()
@@ -5461,7 +5461,7 @@ fn summarize_payments_proposal<FeeRuleT, NoteRef>(
         })?;
     let target_height: zcash_protocol::consensus::BlockHeight = proposal.min_target_height().into();
     Ok(crate::wallet::ProposalSummary {
-        total_zat: Zatoshis::from(total),
+        total_zat: Zatoshis::from(total_zat),
         fee_zat: Zatoshis::from(step.balance().fee_required()),
         min_target_height: BlockHeight::from(u32::from(target_height)),
         output_count: payments.payments().len(),
