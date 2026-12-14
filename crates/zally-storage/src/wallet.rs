@@ -1149,7 +1149,9 @@ pub trait WalletStorage: Send + Sync + 'static {
     ///
     /// Zally-created PCZTs carry an opaque lock-owner token while the storage backend
     /// retains the matching output references. The operation is idempotent after the
-    /// first successful release. PCZTs created outside this storage backend are rejected.
+    /// first successful release. Extraction transfers the reservation to the transaction,
+    /// so abandoning a copy of the proposal no longer releases those inputs. PCZTs created
+    /// outside this storage backend are rejected.
     ///
     /// `not_retryable` on malformed or foreign PCZTs; `retryable` on transient storage I/O.
     async fn abandon_pczt(&self, pczt_bytes: Vec<u8>) -> Result<(), StorageError>;

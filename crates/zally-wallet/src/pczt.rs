@@ -147,8 +147,9 @@ impl Wallet {
     /// Abandons a Zally-created PCZT and releases only the inputs reserved for it.
     ///
     /// Call this when a custody, proving, signing, or facilitator flow will not complete.
-    /// The operation is idempotent after its first successful release. Foreign PCZTs do not
-    /// carry Zally's opaque lock-owner token and are rejected.
+    /// The operation is idempotent. After extraction, abandoning a copy of the proposal
+    /// cannot release inputs reserved for the transaction. Foreign PCZTs lack Zally's
+    /// opaque lock-owner token and are rejected.
     ///
     /// `not_retryable` on malformed or foreign PCZTs; `retryable` on transient storage I/O.
     pub async fn abandon_pczt(&self, pczt: &PcztBytes) -> Result<(), WalletError> {
@@ -185,7 +186,9 @@ impl Wallet {
     /// This boundary is for embedders whose external facilitator or custody system owns
     /// submission. Extraction updates the wallet's sent-transaction state and retains the
     /// finalized PCZT as payment-disclosure source material. The returned transaction ID can
-    /// be compared with the external submitter's response.
+    /// be compared with the external submitter's response. SQLite preserves the reservation
+    /// through the transaction's expiry across a birthday rebuild. The caller still owns
+    /// submission.
     ///
     /// A PCZT that can never be mined fails with [`WalletError::TransactionUnmineable`]
     /// before its transaction is stored, and the inputs held for it are released.

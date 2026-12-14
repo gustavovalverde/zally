@@ -25,6 +25,7 @@ mod create_then_open_round_trip_in_memory;
 mod derive_address_populates_transparent;
 mod export_payment_disclosure_requires_retained_pczt;
 mod export_viewing_keys_round_trip;
+mod extracted_pczt_inputs_survive_a_rebuild;
 mod get_account_balance_round_trip;
 mod incoming_memo_is_retrieved_on_request;
 mod list_exposed_addresses_round_trip;

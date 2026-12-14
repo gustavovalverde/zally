@@ -43,11 +43,13 @@ let outcome = wallet.extract_and_submit_pczt(&proven, &submitter).await?;
 
 Record `outcome.tx_id()`. Continue syncing and check for the matching `WalletEvent::TransactionConfirmed` through a subscription opened with `wallet.observe()` before submission. A reorg can reverse a confirmation. Reconcile the destination and the source balance at the required confirmation depth.
 
+If another system broadcasts the payment, use `wallet.extract_pczt(&proven).await?` and retain the transaction ID. A birthday rebuild preserves the reservation through the extracted transaction's expiry. The wallet does not broadcast the payment as part of recovery. Abandoning a copy of the proposal after extraction cannot release its inputs.
+
 ## Recover a transfer
 
 | Condition | Action |
 | --- | --- |
-| The signer declines or the transfer is cancelled before submission | Once you know the payment cannot be broadcast elsewhere, call `wallet.abandon_pczt(&original).await?` to release its inputs. |
+| The signer declines or the transfer is cancelled before extraction | Once you know the payment cannot be broadcast elsewhere, call `wallet.abandon_pczt(&original).await?` to release its inputs. |
 | `StorageError::PcztLockOwnerMissing` | The exported copy cannot release the locks. Use the retained original. |
 | `PcztError::NetworkMismatch` or `PcztError::NoMatchingKeys` | Stop and check the network and signing account. Never change a tag to force a match. |
 | `PcztError::UpstreamFailed` while signing a shielded spend | The spend may have inconsistent keys, a missing witness, or incomplete verification fields. Do not sign the copy. Check how it was transferred and export a fresh copy from the retained original. |
@@ -55,6 +57,6 @@ Record `outcome.tx_id()`. Continue syncing and check for the matching `WalletEve
 | `PcztError::CombineConflict` | Reject the response and verify which proposal the signer authorized. Keep the original until the discrepancy is resolved. |
 | `PcztError::SaplingSpendAlreadyProven` | The PCZT was proven before export. Export the copy from the unproven original, and prove only after combining the response. |
 | `WalletError::BroadcastUnconfirmed` or an interrupted submission | Check the submitted transaction's status and let the wallet reconcile it before attempting another payment. |
-| `WalletError::TransactionUnmineable` | The wallet released the expired or obsolete proposal's inputs. If another host could have broadcast it, rule out a mined payment before making a new proposal. |
+| `WalletError::TransactionUnmineable` | The wallet releases inputs held for an unextracted proposal. A prior extraction keeps its own reservation. If another host could have broadcast it, rule out a mined payment before making a new proposal. |
 
 The [custody example](../../crates/zally-wallet/examples/custody-with-pczt/main.rs) demonstrates input checks. The [round-trip test](../../crates/zally-wallet/tests/integration/pczt_signer_export_round_trip.rs) exercises the exchange with a simulated signer and submitter.

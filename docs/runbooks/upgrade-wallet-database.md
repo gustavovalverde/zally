@@ -8,7 +8,9 @@ Moving from a release on `zcash_client_sqlite 0.22.0-rc.4` to one on `0.23.0` ap
 
 ## Outstanding signing requests
 
-Before upgrading from Zally 0.3.0, reconcile every PCZT sent to an external signer. In that release, the input lock ends 100 blocks after the proposal's target height. A PCZT can remain mineable beyond that height. The upgrade preserves the remaining lifetime of a lock that still belongs to the proposal. It cannot infer the transaction expiry or restore a lock that the old wallet already lost.
+Before upgrading from Zally 0.3.0, reconcile every PCZT sent to an external signer. For a pending proposal in that release, the input lock ends 100 blocks after the proposal's target height. A PCZT can remain mineable beyond that height. The upgrade preserves the remaining lifetime of a lock that still belongs to the proposal. It cannot infer the transaction expiry or restore a lock that the old wallet already lost.
+
+For an unmined payment already extracted by 0.3.0, the upgrade checks the retained PCZT against the stored transaction and restores reservations for its recorded spends through expiry. With zero expiry, each input remains reserved until a transaction spends it on chain. If a reorg removes that spend, the next scan restores the reservation. A previous rebuild may already have discarded the spend records. If that happened or you see `retained_pczt_unverified`, check outstanding payments against the chain and the signer's records before reusing funds. Rebuilding the wallet never submits these payments.
 
 Keep a single broadcaster. Check whether each payment has already been submitted, and finish it before selecting those inputs again. Abandon a proposal only after accounting for every copy that could still be signed or broadcast. See [the external signing runbook](sweep-with-pczt.md).
 

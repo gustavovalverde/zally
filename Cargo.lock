@@ -4458,6 +4458,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "pczt",
  "rand 0.10.4",
+ "rusqlite",
  "sapling-crypto",
  "secp256k1",
  "serde",
