@@ -1085,16 +1085,16 @@ mod tests {
             ])),
             mempool_capabilities(),
         );
-        let items = source
+        let envelopes = source
             .mempool_event_envelopes(MempoolEventStreamStart::EarliestRetained)
             .await
             .expect("stream opens")
             .collect::<Vec<_>>()
             .await;
-        assert_eq!(items.len(), 2);
-        assert!(items[0].is_ok());
+        assert_eq!(envelopes.len(), 2);
+        assert!(envelopes[0].is_ok());
         assert!(matches!(
-            items[1],
+            envelopes[1],
             Err(ChainSourceError::MempoolCursorExpired)
         ));
     }
@@ -1108,15 +1108,15 @@ mod tests {
             ])),
             mempool_capabilities(),
         );
-        let items = source
+        let envelopes = source
             .mempool_event_envelopes(MempoolEventStreamStart::EarliestRetained)
             .await
             .expect("stream opens")
             .collect::<Vec<_>>()
             .await;
-        assert_eq!(items.len(), 1);
+        assert_eq!(envelopes.len(), 1);
         assert!(matches!(
-            items[0],
+            envelopes[0],
             Err(ChainSourceError::NetworkMismatch { .. })
         ));
     }
