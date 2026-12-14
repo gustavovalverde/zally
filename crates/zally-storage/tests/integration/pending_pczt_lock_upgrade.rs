@@ -6,9 +6,11 @@
 use std::path::Path;
 
 use tempfile::TempDir;
-use zally_core::{AccountId, BlockHeight, Network, TxId, Zatoshis};
+use zally_core::{AccountId, BlockHeight, Network, OutPoint, TxId, Zatoshis};
 use zally_keys::{SeedMaterial, SeedMaterialError};
-use zally_storage::{Sqlite, SqliteOptions, StorageError, TransparentUtxoRow, WalletStorage};
+use zally_storage::{
+    Sqlite, SqliteOptions, StorageError, TransparentUnspentSet, TransparentUtxoRow, WalletStorage,
+};
 use zcash_client_backend::data_api::locking::LockError;
 use zcash_client_backend::data_api::{OutputLockStore as _, WalletRead as _};
 use zcash_client_backend::wallet::{LockOwner, OutputRef};
@@ -47,8 +49,22 @@ type UpstreamWallet = WalletDb<
 >;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_earlier_ledgers_pending_pczt_input_keeps_its_lock_across_a_rebuild()
+async fn recording_utxos_restores_upgraded_reservations_before_reopen() -> Result<(), TestError> {
+    check_recovered_lock(TransparentWrite::Outputs).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_an_unspent_set_restores_upgraded_reservations_before_reopen()
 -> Result<(), TestError> {
+    check_recovered_lock(TransparentWrite::UnspentSet).await
+}
+
+enum TransparentWrite {
+    Outputs,
+    UnspentSet,
+}
+
+async fn check_recovered_lock(write: TransparentWrite) -> Result<(), TestError> {
     let temp = TempDir::new()?;
     let db_path = temp.path().join("wallet.db");
     let network = Network::regtest();
@@ -100,12 +116,15 @@ async fn an_earlier_ledgers_pending_pczt_input_keeps_its_lock_across_a_rebuild()
     storage
         .update_chain_tip(BlockHeight::from(TIP_HEIGHT))
         .await?;
-    storage.record_transparent_utxos(None, utxos).await?;
+    assert_eq!(locked_outputs(&db_path, network)?, Vec::<OutputRef>::new());
+    record_recovered_outputs(&storage, network, utxos, write).await?;
     assert_eq!(
         locked_outputs(&db_path, network)?,
-        Vec::<OutputRef>::new(),
-        "the rebuilt wallet finds the outputs without their locks"
+        vec![held],
+        "the write relocks the reserved output before any later scan or reopen"
     );
+    // Reproduce a crash between recording an output and restoring its lock.
+    assert!(upstream_wallet(&db_path, network)?.unlock_output(&held, LockOwner::new(OWNER))?);
     drop(storage);
 
     let _reopened = open(&db_path, network).await?;
@@ -126,6 +145,34 @@ async fn an_earlier_ledgers_pending_pczt_input_keeps_its_lock_across_a_rebuild()
         upstream.unlock_output(&held, LockOwner::new(OWNER))?,
         "the recorded owner holds the relocked input"
     );
+    Ok(())
+}
+
+async fn record_recovered_outputs(
+    storage: &Sqlite,
+    network: Network,
+    utxos: Vec<TransparentUtxoRow>,
+    write: TransparentWrite,
+) -> Result<(), TestError> {
+    match write {
+        TransparentWrite::Outputs => {
+            assert_eq!(storage.record_transparent_utxos(None, utxos).await?, 2);
+        }
+        TransparentWrite::UnspentSet => {
+            let receiver = utxos
+                .first()
+                .ok_or(TestError::Fixture("missing transparent receiver"))?;
+            let set = TransparentUnspentSet::new(
+                network,
+                receiver.script_pub_key_bytes.clone(),
+                BlockHeight::from(TIP_HEIGHT),
+                utxos,
+            );
+            let recorded = storage.record_transparent_unspent_set(None, set).await?;
+            assert_eq!(recorded.recorded_count, 2);
+            assert_eq!(recorded.retired_outpoints, Vec::<OutPoint>::new());
+        }
+    }
     Ok(())
 }
 

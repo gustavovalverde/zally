@@ -1577,9 +1577,9 @@ impl WalletStorage for Sqlite {
         min_scanned_height: Option<BlockHeight>,
         utxos: Vec<crate::wallet::TransparentUtxoRow>,
     ) -> Result<u64, StorageError> {
-        self.with_db_mut(move |db| {
+        self.with_db_mut_and_ledger(move |db, ledger| {
             ensure_scan_frontier_at_least(db, min_scanned_height)?;
-            put_transparent_utxo_rows(db, utxos)
+            put_transparent_utxo_rows(db, ledger, utxos)
         })
         .await
     }
@@ -1608,7 +1608,7 @@ impl WalletStorage for Sqlite {
                 utxos,
             } = unspent_set;
             let reported_tx_ids: HashSet<TxId> = utxos.iter().map(|utxo| utxo.tx_id).collect();
-            let recorded_count = put_transparent_utxo_rows(db, utxos)?;
+            let recorded_count = put_transparent_utxo_rows(db, ledger, utxos)?;
             let Some(chain_tip) = db.chain_height().map_err(|e| map_sqlite_error(&e))? else {
                 return Ok(crate::wallet::TransparentUnspentSetRecorded {
                     network,
@@ -6568,11 +6568,14 @@ fn ensure_scan_frontier_at_least(
     Ok(())
 }
 
+/// Records `utxos`, then relocks the pending PCZT inputs among them within the same actor
+/// step, so no proposal can select a rediscovered input in between.
 fn put_transparent_utxo_rows(
     db: &mut Db,
+    ledger: &rusqlite::Connection,
     utxos: Vec<crate::wallet::TransparentUtxoRow>,
 ) -> Result<u64, StorageError> {
-    db.transactionally(|wdb| {
+    let recorded_count = db.transactionally(|wdb| {
         let mut recorded_count = 0_u64;
         for utxo in utxos {
             let output = transparent_utxo_row_to_output(utxo)?;
@@ -6580,8 +6583,12 @@ fn put_transparent_utxo_rows(
                 .map_err(|e| map_sqlite_error(&e))?;
             recorded_count = recorded_count.saturating_add(1);
         }
-        Ok(recorded_count)
-    })
+        Ok::<_, StorageError>(recorded_count)
+    })?;
+    if recorded_count > 0 {
+        restore_pending_pczt_locks(db, ledger)?;
+    }
+    Ok(recorded_count)
 }
 
 /// Retirement candidates: outputs recorded at script `?1`, mined at or below `?2`.

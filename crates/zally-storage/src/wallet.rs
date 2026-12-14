@@ -795,11 +795,13 @@ pub trait WalletStorage: Send + Sync + 'static {
     ///
     /// Wraps `WalletWrite::put_received_transparent_utxo` inside `WalletDb::transactionally`.
     /// The operation is idempotent at the upstream wallet database boundary: recording a UTXO
-    /// that already exists returns success without duplicating spendable funds.
+    /// that already exists returns success without duplicating spendable funds. After a
+    /// nonempty write, the SQLite backend restores active PCZT reservations before the next
+    /// storage operation. If that step fails, the rows are already stored and safe to retry.
     ///
     /// `min_scanned_height`, when set, guards the whole batch against a reorg rewind landing
-    /// between the caller's chain read and this write: the guard and the write share one
-    /// transaction, so the write is rejected with [`StorageError::ScanFrontierReceded`] unless
+    /// between the caller's chain read and this write. The guard and the write share one
+    /// storage step. [`StorageError::ScanFrontierReceded`] rejects the write unless
     /// the wallet's `fully_scanned_height` is still at or above `min_scanned_height` at write
     /// time. Pass `None` when the caller holds no scan-frontier floor to protect.
     ///
@@ -815,9 +817,9 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// recorded outputs that the set no longer contains.
     ///
     /// Records every output in `unspent_set` as [`Self::record_transparent_utxos`] does, under
-    /// the same `min_scanned_height` guard, which covers the retirement too. It then retires
-    /// each output recorded at the receiver's script that the set omits, when all of these
-    /// hold:
+    /// the same `min_scanned_height` guard. The SQLite backend restores reservations before
+    /// retiring outputs. The guard covers retirement too. An output at the receiver's script
+    /// that the set omits is retired when all of these hold:
     ///
     /// - its producing transaction is mined at or below `unspent_set.observed_at_height`, so
     ///   the set's epoch could see it. An output known only from the mempool, or mined above
