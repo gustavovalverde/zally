@@ -390,7 +390,6 @@ impl Wallet {
     /// to see received notes, spends, and recoverable outgoing payments. The key cannot
     /// authorize a spend. [`Ufvk::encode`] gives the string form.
     ///
-    /// [`WalletError::NetworkMismatch`] on a foreign source, page, cursor, or event.
     /// `requires_operator` on unknown account, on a storage backend that cannot read the key,
     /// or when storage returns a key for another network; `retryable` on transient storage
     /// I/O.

@@ -214,6 +214,28 @@ impl PendingReceiveObserver {
         }
     }
 
+    async fn recover(
+        &mut self,
+        error: ChainSourceError,
+        read_label: &'static str,
+    ) -> Result<Recovery, WalletError> {
+        if let ChainSourceError::NetworkMismatch {
+            chain_source_network,
+            requested_network,
+        } = error
+        {
+            // A foreign entry and a foreign epoch can put the wallet network on opposite sides.
+            let storage = self.decryption.network;
+            let requested = if chain_source_network == storage {
+                requested_network
+            } else {
+                chain_source_network
+            };
+            return Err(WalletError::NetworkMismatch { storage, requested });
+        }
+        self.recovery.recover(error, read_label).await
+    }
+
     async fn read_snapshot(&mut self) -> Result<PendingReceiveUpdate, WalletError> {
         let mut request = MempoolSnapshotRequest::first_page(SNAPSHOT_PAGE_ENTRY_COUNT);
         let mut walked: HashMap<TxId, Vec<PendingShieldedReceive>> = HashMap::new();
@@ -221,8 +243,7 @@ impl PendingReceiveObserver {
             let page = match self.source.mempool_snapshot(request.clone()).await {
                 Ok(page) => page,
                 Err(error) => {
-                    if self.recovery.recover(error, "mempool_snapshot").await?
-                        == Recovery::ReadFreshSnapshot
+                    if self.recover(error, "mempool_snapshot").await? == Recovery::ReadFreshSnapshot
                     {
                         request = MempoolSnapshotRequest::first_page(SNAPSHOT_PAGE_ENTRY_COUNT);
                         walked.clear();
@@ -265,16 +286,10 @@ impl PendingReceiveObserver {
                 resume: start,
                 has_progress: false,
             },
-            Err(error) => {
-                match self
-                    .recovery
-                    .recover(error, "mempool_event_envelopes")
-                    .await?
-                {
-                    Recovery::RetrySameRead => ObserverPosition::Subscribe(start),
-                    Recovery::ReadFreshSnapshot => ObserverPosition::ReadSnapshot,
-                }
-            }
+            Err(error) => match self.recover(error, "mempool_event_envelopes").await? {
+                Recovery::RetrySameRead => ObserverPosition::Subscribe(start),
+                Recovery::ReadFreshSnapshot => ObserverPosition::ReadSnapshot,
+            },
         };
         Ok(())
     }
@@ -307,11 +322,7 @@ impl PendingReceiveObserver {
             },
         };
         drop(events);
-        self.position = match self
-            .recovery
-            .recover(error, "mempool_event_envelopes")
-            .await?
-        {
+        self.position = match self.recover(error, "mempool_event_envelopes").await? {
             Recovery::RetrySameRead => ObserverPosition::Subscribe(resume),
             Recovery::ReadFreshSnapshot => ObserverPosition::ReadSnapshot,
         };
@@ -514,16 +525,6 @@ impl RecoveryBudget {
         error: ChainSourceError,
         read_label: &'static str,
     ) -> Result<Recovery, WalletError> {
-        if let ChainSourceError::NetworkMismatch {
-            chain_source_network,
-            requested_network,
-        } = error
-        {
-            return Err(WalletError::NetworkMismatch {
-                storage: chain_source_network,
-                requested: requested_network,
-            });
-        }
         let posture = error.posture();
         let recovery = if posture == FailurePosture::Retryable {
             Recovery::RetrySameRead
@@ -588,6 +589,25 @@ mod tests {
             })) if storage == Network::regtest()
         ));
         assert!(observation.next_update().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_source_mismatch_always_names_the_wallet_network_as_storage() {
+        let local = Network::regtest();
+        for (chain_source_network, requested_network) in
+            [(Network::Testnet, local), (local, Network::Testnet)]
+        {
+            let source = Arc::new(MockChainSource::new(local));
+            source
+                .handle()
+                .fail_mempool_snapshots_next(1, || ChainSourceError::NetworkMismatch {
+                    chain_source_network,
+                    requested_network,
+                });
+            let mut observation = observer(local);
+            observation.source = source;
+            assert_foreign_network_ends_stream(observation).await;
+        }
     }
 
     #[tokio::test]
