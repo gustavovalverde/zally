@@ -1,22 +1,10 @@
 //! Sapling proof-generation keys for the spends an account owns.
 
+use sapling::keys::FullViewingKey;
 use sapling::pczt::Spend;
 use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
 use sapling::{PaymentAddress, ProofGenerationKey};
 use zip32::Scope;
-
-/// Derive a missing key only when the note identifies one of the account's scopes.
-pub(crate) fn owned_proof_generation_key(
-    spend: &Spend,
-    account_key: &ExtendedSpendingKey,
-) -> Option<ProofGenerationKey> {
-    let SaplingSpendOwnership::Account { scope: Some(scope) } =
-        sapling_spend_ownership(spend, account_key)
-    else {
-        return None;
-    };
-    scope_proof_generation_key(account_key, scope)
-}
 
 /// How a Sapling spend relates to the account's keys.
 pub(crate) enum SaplingSpendOwnership {
@@ -105,6 +93,17 @@ fn proof_generation_key_scope(
     }
 }
 
+pub(crate) fn scope_full_viewing_key(
+    account_key: &ExtendedSpendingKey,
+    scope: Scope,
+) -> FullViewingKey {
+    let viewing_key = account_key.to_diversifiable_full_viewing_key();
+    match scope {
+        Scope::External => viewing_key.fvk().clone(),
+        Scope::Internal => viewing_key.to_internal_fvk(),
+    }
+}
+
 pub(crate) fn scope_proof_generation_key(
     account_key: &ExtendedSpendingKey,
     scope: Scope,
@@ -161,7 +160,6 @@ mod tests {
                 sapling_spend_ownership(dummy, &account_key),
                 SaplingSpendOwnership::Foreign
             ));
-            assert!(owned_proof_generation_key(dummy, &account_key).is_none());
         }
         Ok(())
     }

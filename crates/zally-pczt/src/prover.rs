@@ -6,8 +6,8 @@
 //! `UnifiedSpendingKey` before proving.
 //!
 //! Upstream Sapling proving creates the proof of every Sapling spend and output again once any
-//! of them lacks one. Before creating any proof, both methods check the note material of every
-//! Sapling spend and output, which no seed restores, and only then each spend's key.
+//! of them lacks one. Before creating any proof, both methods check every Sapling input that no
+//! seed supplies, and only then whether a spend lacks its key.
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -18,7 +18,10 @@ use pczt::roles::{
     verifier::{SaplingError as SaplingVerifierError, Verifier},
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use sapling::keys::FullViewingKey;
 use sapling::pczt::{Bundle as SaplingBundle, ProverError as SaplingProverError, Spend};
+use sapling::zip32::ExtendedSpendingKey;
+use sapling::{Anchor, Node, Note};
 use zally_core::Network;
 use zally_keys::SeedMaterial;
 use zcash_keys::keys::UnifiedSpendingKey;
@@ -26,7 +29,10 @@ use zcash_proofs::prover::LocalTxProver;
 
 use crate::bytes::PcztBytes;
 use crate::error::PcztError;
-use crate::sapling_keys::owned_proof_generation_key;
+use crate::sapling_keys::{
+    SaplingSpendOwnership, sapling_spend_ownership, scope_full_viewing_key,
+    scope_proof_generation_key,
+};
 
 static ORCHARD_PROVING_KEY_FIXED_POST_NU6_2: OnceLock<orchard::circuit::ProvingKey> =
     OnceLock::new();
@@ -61,17 +67,17 @@ impl Prover {
     /// is already proven. A key removed by a redactor counts as missing. A PCZT whose Sapling
     /// proofs are all present needs no key.
     ///
-    /// Before creating proofs, checks the Sapling anchor and the note material that proving
-    /// reads from every Sapling spend and output. Only then does a spend without its key fail
-    /// with [`PcztError::SaplingProofGenerationKeyMissing`]; prove such a PCZT with
-    /// [`Prover::prove_with_seed`] instead. A spend that lacks note material as well as its key
-    /// fails with [`PcztError::UpstreamFailed`], since no seed restores that material. The
-    /// keys are then checked against each spend's nullifier and randomized verification key.
-    /// The upstream prover checks witness paths against the anchor during proof creation.
+    /// Before creating proofs, checks the Sapling anchor, the note material that proving reads
+    /// from every Sapling spend and output, that the witness of each spend whose value is not
+    /// zero roots to the anchor, and each proof-generation key a spend carries against the
+    /// spend's nullifier and randomized verification key. A failed check returns
+    /// [`PcztError::UpstreamFailed`], since no seed corrects it. Only then does a spend without
+    /// its key fail with [`PcztError::SaplingProofGenerationKeyMissing`]; prove such a PCZT
+    /// with [`Prover::prove_with_seed`] instead.
     ///
     /// `requires_operator` when Sapling parameters are unavailable; `not_retryable` when a
-    /// Sapling proof-generation key or note material is missing or inconsistent, the PCZT is
-    /// malformed, or upstream proof creation rejects its contents.
+    /// Sapling proof-generation key, note material, or witness is missing or inconsistent, the
+    /// PCZT is malformed, or upstream proof creation rejects its contents.
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -85,17 +91,19 @@ impl Prover {
     /// Creates required Sapling, Orchard, and Ironwood proofs using keys derived from `seed`.
     ///
     /// Runs the checks of [`Prover::prove`], and derives keys only when a Sapling proof is
-    /// missing, every Sapling spend and output carries the note material proving needs, and a
-    /// spend lacks its key. Each such spend of a note the account received then gets the
-    /// receiving scope's proof-generation key. A PCZT whose Sapling proofs are all present is
-    /// proven without deriving any key, so a key removed by a redactor stays removed. A spend
-    /// that still lacks its key, such as another key's spend or a dummy spend whose key was
+    /// missing, the PCZT passes those checks, and a spend lacks its key. Each such spend of a
+    /// note the account received then gets the receiving scope's proof-generation key, once
+    /// that key matches the spend's nullifier and randomized verification key. A spend that
+    /// names the account in one key field and contradicts it in another fails with
+    /// [`PcztError::UpstreamFailed`]. A PCZT whose Sapling proofs are all present is proven
+    /// without deriving any key, so a key removed by a redactor stays removed. A spend that
+    /// still lacks its key, such as another key's spend or a dummy spend whose key was
     /// redacted, fails with [`PcztError::SaplingProofGenerationKeyMissing`] before any proof
     /// is created. Orchard and Ironwood proving use process-local proving-key caches.
     ///
     /// `requires_operator` when Sapling parameters are unavailable; `not_retryable` when a
-    /// Sapling proof-generation key or note material is missing or inconsistent, the PCZT is
-    /// malformed, or upstream proof creation rejects its contents.
+    /// Sapling proof-generation key, note material, or witness is missing or inconsistent, the
+    /// PCZT is malformed, or upstream proof creation rejects its contents.
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -122,11 +130,17 @@ fn create_required_proofs(
     let mut prover = UpstreamProver::new(pczt);
     let is_sapling_proving_required = prover.requires_sapling_proofs();
     if is_sapling_proving_required {
-        let (mut pczt, is_spend_key_missing) = check_sapling_note_material(prover.finish())?;
-        if is_spend_key_missing && let Some((seed, network)) = seed {
-            pczt = add_sapling_proof_generation_keys(pczt, &account_spending_key(seed, network)?)?;
+        let (mut pczt, keyless_spend) = check_sapling_proving_inputs(prover.finish())?;
+        if let Some(spend_index) = keyless_spend {
+            let Some((seed, network)) = seed else {
+                return Err(PcztError::SaplingProofGenerationKeyMissing { spend_index });
+            };
+            pczt = add_sapling_proof_generation_keys(
+                pczt,
+                account_spending_key(seed, network)?.sapling(),
+            )?;
         }
-        prover = UpstreamProver::new(check_sapling_spend_keys(pczt)?);
+        prover = UpstreamProver::new(pczt);
     }
     if prover.requires_orchard_proof() {
         prover = prover
@@ -157,11 +171,16 @@ fn create_required_proofs(
     Ok(prover.finish())
 }
 
-/// Checks the Sapling anchor and the note material that upstream proving reads from every
-/// spend and output, and reports whether any spend lacks its proof-generation key.
-fn check_sapling_note_material(pczt: pczt::Pczt) -> Result<(pczt::Pczt, bool), PcztError> {
+/// Checks every Sapling proving input that no seed supplies.
+///
+/// Those are the anchor, the note material of every spend and output, each spend's witness,
+/// and each proof-generation key a spend already carries. Returns the index of the first spend
+/// that lacks its key.
+fn check_sapling_proving_inputs(
+    pczt: pczt::Pczt,
+) -> Result<(pczt::Pczt, Option<usize>), PcztError> {
     let has_anchor = pczt.sapling().anchor().is_some();
-    let mut is_spend_key_missing = false;
+    let mut keyless_spend = None;
     let pczt = verify_sapling(pczt, |bundle| {
         if !has_anchor {
             return Err(PcztError::UpstreamFailed {
@@ -182,14 +201,22 @@ fn check_sapling_note_material(pczt: pczt::Pczt) -> Result<(pczt::Pczt, bool), P
             if let Some(err) = missing_spend_note_material(spend) {
                 return Err(unprovable_sapling("spend", spend_index, &err));
             }
+            if !is_witness_rooted_at(spend, bundle.anchor()) {
+                return Err(unprovable_sapling(
+                    "spend",
+                    spend_index,
+                    &"its witness does not root to the bundle anchor",
+                ));
+            }
+            if spend.proof_generation_key().is_some() {
+                check_spend_key(spend, spend_index, None)?;
+            } else {
+                keyless_spend.get_or_insert(spend_index);
+            }
         }
-        is_spend_key_missing = bundle
-            .spends()
-            .iter()
-            .any(|spend| spend.proof_generation_key().is_none());
         Ok(())
     })?;
-    Ok((pczt, is_spend_key_missing))
+    Ok((pczt, keyless_spend))
 }
 
 /// Returns the first note field that upstream spend proving needs and `spend` lacks, besides
@@ -208,25 +235,35 @@ fn missing_spend_note_material(spend: &Spend) -> Option<SaplingProverError> {
     }
 }
 
-/// Checks that every Sapling spend carries its proof-generation key and that the key matches
-/// the spend's nullifier and randomized verification key.
-fn check_sapling_spend_keys(pczt: pczt::Pczt) -> Result<pczt::Pczt, PcztError> {
-    verify_sapling(pczt, |bundle| {
-        if let Some(spend_index) = bundle
-            .spends()
-            .iter()
-            .position(|spend| spend.proof_generation_key().is_none())
-        {
-            return Err(PcztError::SaplingProofGenerationKeyMissing { spend_index });
+/// Whether `spend`'s witness roots to `anchor`, which upstream proving requires of a spend
+/// whose value is not zero. The proof of a zero-valued spend does not constrain its witness.
+fn is_witness_rooted_at(spend: &Spend, anchor: &Anchor) -> bool {
+    match (
+        *spend.recipient(),
+        *spend.value(),
+        *spend.rseed(),
+        spend.witness(),
+    ) {
+        (_, Some(note_value), _, _) if note_value.inner() == 0 => true,
+        (Some(recipient), Some(note_value), Some(rseed), Some(witness)) => {
+            let note = Note::from_parts(recipient, note_value, rseed);
+            Anchor::from(witness.root(Node::from_cmu(&note.cmu()))) == *anchor
         }
-        for (spend_index, spend) in bundle.spends().iter().enumerate() {
-            spend
-                .verify_nullifier(None)
-                .and_then(|()| spend.verify_rk(None))
-                .map_err(|err| unprovable_sapling("spend", spend_index, &err))?;
-        }
-        Ok(())
-    })
+        _ => false,
+    }
+}
+
+/// Checks the proof-generation key of `spend`, or the key of `scope_viewing_key` for a spend
+/// without one, against the spend's nullifier and randomized verification key.
+fn check_spend_key(
+    spend: &Spend,
+    spend_index: usize,
+    scope_viewing_key: Option<&FullViewingKey>,
+) -> Result<(), PcztError> {
+    spend
+        .verify_nullifier(scope_viewing_key)
+        .and_then(|()| spend.verify_rk(scope_viewing_key))
+        .map_err(|err| unprovable_sapling("spend", spend_index, &err))
 }
 
 fn verify_sapling(
@@ -270,33 +307,63 @@ fn account_spending_key(
     })
 }
 
-/// Gives each keyless spend of a note the account received its receiving scope's
-/// proof-generation key. A spend without a recipient cannot be attributed and gets none.
+/// Gives each keyless spend of a note the account received its receiving scope's key.
+///
+/// Each key is checked against its spend's nullifier and randomized verification key before it
+/// is attached. A spend that names the account in one key field and contradicts it in another
+/// fails. A spend that names no account key, such as another party's or a dummy spend, stays
+/// keyless and fails as missing its key.
 fn add_sapling_proof_generation_keys(
     pczt: pczt::Pczt,
-    usk: &UnifiedSpendingKey,
+    account_key: &ExtendedSpendingKey,
 ) -> Result<pczt::Pczt, PcztError> {
+    let mut account_spend_keys = Vec::new();
+    let pczt = verify_sapling(pczt, |bundle| {
+        let mut unowned_spend = None;
+        for (spend_index, spend) in bundle.spends().iter().enumerate() {
+            if spend.proof_generation_key().is_some() {
+                continue;
+            }
+            match sapling_spend_ownership(spend, account_key) {
+                SaplingSpendOwnership::Account { scope: Some(scope) } => {
+                    check_spend_key(
+                        spend,
+                        spend_index,
+                        Some(&scope_full_viewing_key(account_key, scope)),
+                    )?;
+                    let proof_generation_key = scope_proof_generation_key(account_key, scope)
+                        .ok_or_else(|| PcztError::UpstreamFailed {
+                            reason: "sapling internal-scope key derivation failed".to_owned(),
+                            is_retryable: false,
+                        })?;
+                    account_spend_keys.push((spend_index, proof_generation_key));
+                }
+                SaplingSpendOwnership::Inconsistent => {
+                    return Err(PcztError::UpstreamFailed {
+                        reason: format!(
+                            "sapling spend {spend_index} names the account's keys but does not \
+                             match them"
+                        ),
+                        is_retryable: false,
+                    });
+                }
+                SaplingSpendOwnership::Foreign | SaplingSpendOwnership::Account { scope: None } => {
+                    unowned_spend.get_or_insert(spend_index);
+                }
+            }
+        }
+        unowned_spend.map_or(Ok(()), |spend_index| {
+            Err(PcztError::SaplingProofGenerationKeyMissing { spend_index })
+        })
+    })?;
+
     Updater::new(pczt)
         .update_sapling_with(|mut updater| {
-            let owned_keys = updater
-                .bundle()
-                .spends()
-                .iter()
-                .enumerate()
-                .filter(|(_, spend)| {
-                    spend.proof_generation_key().is_none() && spend.recipient().is_some()
-                })
-                .filter_map(|(index, spend)| {
-                    owned_proof_generation_key(spend, usk.sapling()).map(|key| (index, key))
-                })
-                .collect::<Vec<_>>();
-
-            for (index, proof_generation_key) in owned_keys {
+            for (index, proof_generation_key) in account_spend_keys {
                 updater.update_spend_with(index, |mut spend_updater| {
                     spend_updater.set_proof_generation_key(proof_generation_key)
                 })?;
             }
-
             Ok(())
         })
         .map_err(|err| PcztError::UpstreamFailed {
