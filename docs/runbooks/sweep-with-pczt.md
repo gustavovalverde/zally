@@ -21,7 +21,7 @@ let copy = Redactor::new(wallet.network()).export_for_signer(&original)?;
 
 Send only the copy. Carry the network tag with the bytes and check it against the signer's independently configured network. The tag is supplied by the caller when reconstructing `PcztBytes`.
 
-On the signing host, verify the recipients, amounts, fee, change, and expiry against the approved transfer. A network check alone cannot establish that the transaction matches the approval. Sign the verified copy and return the response. The signer derives any Sapling proof-generation keys it needs locally and omits them from the response.
+On the signing host, verify the recipients, amounts, fee, change, and expiry against the approved transfer. A network check alone cannot establish that the transaction matches the approval. Sign the verified copy and return the response. The signer uses each Sapling recipient to select the account scope, derives the missing proof-generation key locally, and omits it from the response. Conflicting account or scope information stops signing even if a spend already has a signature.
 
 The signer leaves other parties' inputs alone. On retry it preserves existing shielded signatures and verifies the transparent signatures for its own inputs. It replaces an invalid transparent signature. If two copies disagree, stop and check the signing records before combining them.
 

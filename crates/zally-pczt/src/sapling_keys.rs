@@ -5,21 +5,17 @@ use sapling::zip32::{DiversifiableFullViewingKey, ExtendedSpendingKey};
 use sapling::{PaymentAddress, ProofGenerationKey};
 use zip32::Scope;
 
-/// Returns the proof-generation key of the account scope that received the note `spend`
-/// spends, or `None` when the note belongs to another key.
-///
-/// A spend missing its recipient cannot be attributed and gets the external key.
+/// Derive a missing key only when the note identifies one of the account's scopes.
 pub(crate) fn owned_proof_generation_key(
     spend: &Spend,
     account_key: &ExtendedSpendingKey,
 ) -> Option<ProofGenerationKey> {
-    let viewing_key = account_key.to_diversifiable_full_viewing_key();
-    match spend.recipient() {
-        Some(recipient) => {
-            scope_proof_generation_key(account_key, receiving_scope(recipient, &viewing_key)?)
-        }
-        None => scope_proof_generation_key(account_key, Scope::External),
-    }
+    let SaplingSpendOwnership::Account { scope: Some(scope) } =
+        sapling_spend_ownership(spend, account_key)
+    else {
+        return None;
+    };
+    scope_proof_generation_key(account_key, scope)
 }
 
 /// How a Sapling spend relates to the account's keys.
