@@ -2383,8 +2383,11 @@ impl WalletStorage for Sqlite {
         })?;
         let lock_owner = pending_pczt_lock_owner(&parsed)?;
         let spent_outputs = pczt_spent_outputs(&parsed);
-        let prover = self.options.resolve_sapling_prover()?;
-        let (spend_vk, output_vk) = prover.verifying_keys();
+        let sapling_verifying_keys = if parsed.has_data_in_pool(PoolType::SAPLING) {
+            Some(self.options.resolve_sapling_prover()?.verifying_keys())
+        } else {
+            None
+        };
 
         self.dispatch(move |state, _options| match state {
             WalletDbState::NotOpened => Err(StorageError::NotOpened),
@@ -2401,7 +2404,9 @@ impl WalletStorage for Sqlite {
                         &clock,
                         &mut rng,
                         parsed,
-                        Some((&spend_vk, &output_vk)),
+                        sapling_verifying_keys
+                            .as_ref()
+                            .map(|(spend_vk, output_vk)| (spend_vk, output_vk)),
                         None,
                     )
                     .map_err(|err| StorageError::SqliteFailed {
@@ -7340,6 +7345,123 @@ mod tests {
             options.resolve_sapling_prover(),
             Err(StorageError::ProverUnavailable)
         ));
+        Ok(())
+    }
+
+    struct ZeroFeeRule;
+
+    impl zcash_primitives::transaction::fees::FeeRule for ZeroFeeRule {
+        type Error = std::convert::Infallible;
+
+        fn fee_required<P: zcash_protocol::consensus::Parameters>(
+            &self,
+            _params: &P,
+            _target_height: zcash_protocol::consensus::BlockHeight,
+            _transparent_input_sizes: impl IntoIterator<
+                Item = zcash_primitives::transaction::fees::transparent::InputSize,
+            >,
+            _transparent_output_sizes: impl IntoIterator<Item = usize>,
+            _sapling_input_count: usize,
+            _sapling_output_count: usize,
+            _orchard_action_count: usize,
+            _ironwood_action_count: usize,
+        ) -> Result<UpstreamZatoshis, Self::Error> {
+            Ok(UpstreamZatoshis::ZERO)
+        }
+    }
+
+    /// A PCZT whose only content is one Sapling output that already carries its proof.
+    fn proven_sapling_output_pczt() -> Result<pczt::Pczt, String> {
+        use zcash_primitives::transaction::builder::{
+            BuildConfig, Builder, BundlePadding, PcztResult,
+        };
+
+        let parameters = activation_test_network().to_parameters();
+        let zip_212_height = parameters
+            .activation_height(NetworkUpgrade::Canopy)
+            .ok_or("Canopy is not scheduled")?
+            + zcash_protocol::consensus::ZIP212_GRACE_PERIOD;
+        let mut builder = Builder::new(
+            parameters,
+            zip_212_height,
+            BuildConfig::Standard {
+                sapling_anchor: Some(sapling::Anchor::empty_tree()),
+                orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        let (_, recipient) = sapling::zip32::ExtendedSpendingKey::master(&[0; 32])
+            .ok_or("Sapling master key derivation failed")?
+            .default_address();
+        builder
+            .add_sapling_output::<std::convert::Infallible>(
+                None,
+                recipient,
+                UpstreamZatoshis::ZERO,
+                zcash_protocol::memo::MemoBytes::empty(),
+            )
+            .map_err(|err| format!("{err:?}"))?;
+        let PcztResult { pczt_parts, .. } = builder
+            .build_for_pczt(storage_os_rng(), &ZeroFeeRule)
+            .map_err(|err| format!("{err:?}"))?;
+        let created = pczt::roles::creator::Creator::build_from_parts(pczt_parts)
+            .ok_or("PCZT creation failed")?;
+        let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
+        let sapling_prover =
+            zcash_proofs::prover::LocalTxProver::from_bytes(&spend_bytes, &output_bytes);
+        pczt::roles::prover::Prover::new(created)
+            .create_sapling_proofs(storage_os_rng(), &sapling_prover, &sapling_prover)
+            .map(pczt::roles::prover::Prover::finish)
+            .map_err(|err| format!("{err:?}"))
+    }
+
+    #[tokio::test]
+    async fn pczt_extraction_requires_sapling_parameters_only_for_sapling_data()
+    -> Result<(), String> {
+        let directory = tempfile::TempDir::new().map_err(|err| err.to_string())?;
+        let storage = Sqlite::new(
+            SqliteOptions::for_network(
+                activation_test_network(),
+                directory.path().join("wallet.db"),
+            )
+            .with_sapling_proving_parameters(
+                directory.path().join(zcash_proofs::SAPLING_SPEND_NAME),
+                directory.path().join(zcash_proofs::SAPLING_OUTPUT_NAME),
+            ),
+        );
+
+        let proven_sapling = proven_sapling_output_pczt()?;
+        assert!(proven_sapling.has_data_in_pool(PoolType::SAPLING));
+        assert!(
+            !pczt::roles::prover::Prover::new(proven_sapling.clone()).requires_sapling_proofs()
+        );
+        let proven_sapling = proven_sapling
+            .serialize()
+            .map_err(|err| format!("{err:?}"))?;
+        let outcome = storage.extract_and_store_pczt(proven_sapling).await;
+        assert!(
+            matches!(outcome, Err(StorageError::ProverUnavailable)),
+            "a proven Sapling PCZT still needs the Sapling parameters: {outcome:?}"
+        );
+
+        let without_sapling = pczt::roles::creator::Creator::new(
+            u32::from(zcash_protocol::consensus::BranchId::Nu6_2),
+            100,
+            1,
+            Some([0; 32]),
+            Some([0; 32]),
+        )
+        .and_then(pczt::roles::creator::Creator::build)
+        .map_err(|err| format!("{err:?}"))?
+        .serialize()
+        .map_err(|err| format!("{err:?}"))?;
+        let outcome = storage.extract_and_store_pczt(without_sapling).await;
+        assert!(
+            matches!(outcome, Err(StorageError::NotOpened)),
+            "a PCZT without Sapling data does not ask for the Sapling parameters: {outcome:?}"
+        );
         Ok(())
     }
 
