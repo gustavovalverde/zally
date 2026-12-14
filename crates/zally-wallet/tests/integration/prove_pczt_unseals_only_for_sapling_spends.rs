@@ -5,13 +5,16 @@
 //! Proving a Sapling output proves every Sapling spend again, so a proven spend whose key was
 //! redacted needs the seed too, and the proofs created again keep the PCZT's signatures valid.
 //! Seeded proving refuses a spend it cannot key, such as another key's spend or a dummy spend
-//! whose key was redacted, before creating any proof. A redacted anchor is reported before a
-//! missing key, since no seed restores it.
+//! whose key was redacted, before creating any proof. A redacted anchor, or a spend's missing
+//! note material, is reported before a missing key, since no seed restores it, so the wallet
+//! never unseals its seed for such a PCZT. Seeded proving leaves a fully proven Sapling bundle
+//! as it is, so a redacted key stays redacted.
 //!
-//! The Sapling PCZTs spend a synthetic Sapling note owned by the account-zero key. The
-//! mixed-pool PCZT moves a synthetic transparent coin into Sapling and Orchard outputs. Sapling
-//! proof creation needs the proving parameters in the platform-default location; without
-//! them, the proving steps stop at `PcztError::ProverUnavailable` after the key checks.
+//! The Sapling PCZTs spend synthetic Sapling notes owned by the account-zero key and, in the
+//! mixed-spend PCZT, by another key. The mixed-pool PCZT moves a synthetic transparent coin
+//! into Sapling and Orchard outputs. Sapling proof creation needs the proving parameters in
+//! the platform-default location; without them, the proving steps stop at
+//! `PcztError::ProverUnavailable` after the key checks.
 
 use std::convert::Infallible;
 
@@ -20,7 +23,10 @@ use orchard::keys::{FullViewingKey as OrchardFullViewingKey, Scope as OrchardSco
 use pczt::roles::{
     creator::Creator,
     io_finalizer::IoFinalizer,
-    redactor::{Redactor, sapling::SaplingRedactor},
+    redactor::{
+        Redactor,
+        sapling::{SaplingRedactor, SpendRedactor},
+    },
     updater::Updater,
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -52,7 +58,8 @@ use super::fixtures::CountingSealing;
 use super::ironwood_note_fixtures::regtest_with_nu7_at;
 
 const INPUT_ZAT: u64 = 100_000;
-const OUTPUT_ZAT: u64 = 90_000;
+/// ZIP 317 fee for up to two Sapling spends and two Sapling outputs after padding.
+const SAPLING_FEE_ZAT: u64 = 10_000;
 const SAPLING_OUTPUT_ZAT: u64 = 40_000;
 /// ZIP 317 fee for one transparent input, two Sapling outputs after padding, and two Orchard
 /// actions after padding.
@@ -63,6 +70,18 @@ const TARGET_HEIGHT: u32 = 40_000;
 /// Far past [`TARGET_HEIGHT`], so the mixed-pool PCZT is built under NU6.3, whose Orchard
 /// circuit can create proofs.
 const NU7_ACTIVATION_HEIGHT: u32 = 1_000_000;
+
+type SpendFieldRedaction = fn(&mut SpendRedactor<'_>);
+
+/// Each removes one spend field that Sapling proof creation reads and no seed restores.
+const SPEND_NOTE_MATERIAL_REDACTIONS: [(&str, SpendFieldRedaction); 6] = [
+    ("recipient", |spend| spend.clear_recipient()),
+    ("value", |spend| spend.clear_value()),
+    ("rseed", |spend| spend.clear_rseed()),
+    ("rcv", |spend| spend.clear_rcv()),
+    ("alpha", |spend| spend.clear_alpha()),
+    ("witness", |spend| spend.clear_witness()),
+];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seed_free_proving_refuses_a_sapling_spend_without_its_proof_generation_key()
@@ -179,14 +198,7 @@ async fn proving_a_sapling_output_again_needs_the_proven_spend_key_and_keeps_sig
     let network = Network::regtest();
     let temp = TempWalletPath::create()?;
     let sealing = CountingSealing::new();
-    let (wallet, _, mnemonic) = Wallet::builder(
-        network,
-        sealing.clone(),
-        Sqlite::new(SqliteOptions::for_network(network, temp.db_path())),
-    )
-    .create(&MockChainSource::new(network), BlockHeight::from(1))
-    .await?;
-    let seed = SeedMaterial::from_mnemonic(&mnemonic, "");
+    let (wallet, seed) = wallet_with_counted_unsealing(network, &sealing, &temp).await?;
     let usk = account_spending_key(network, &seed)?;
     let pczt_prover = Prover::new(network);
     let signed = Signer::new(network)
@@ -255,6 +267,131 @@ async fn seeded_proving_refuses_another_keys_sapling_spend() -> Result<(), TestE
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proving_reports_missing_spend_note_material_before_a_missing_key_without_unsealing()
+-> Result<(), TestError> {
+    let network = Network::regtest();
+    let temp = TempWalletPath::create()?;
+    let sealing = CountingSealing::new();
+    let (wallet, seed) = wallet_with_counted_unsealing(network, &sealing, &temp).await?;
+    let usk = account_spending_key(network, &seed)?;
+    let foreign_usk =
+        account_spending_key(network, &SeedMaterial::from_raw_bytes(vec![0x5d; 32])?)?;
+    let (unkeyed, spend_indices) = sapling_spends_pczt(network, &[&usk, &foreign_usk])?;
+    let &[_, foreign_index] = spend_indices.as_slice() else {
+        return Err(TestError::fixture("the mixed PCZT has two Sapling spends"));
+    };
+    let pczt_prover = Prover::new(network);
+
+    for &spend_index in &spend_indices {
+        for (field, clear) in SPEND_NOTE_MATERIAL_REDACTIONS {
+            let incomplete = redact_sapling(&unkeyed, |mut sapling| {
+                sapling.redact_spend(spend_index, |mut spend| clear(&mut spend));
+            })?;
+            let unseal_attempts_before = sealing.unseal_attempt_count();
+
+            assert!(
+                matches!(
+                    pczt_prover.prove(incomplete.clone()).await,
+                    Err(PcztError::UpstreamFailed {
+                        is_retryable: false,
+                        ..
+                    })
+                ),
+                "seed-free proving reports spend {spend_index}'s missing {field} first"
+            );
+            assert!(
+                matches!(
+                    pczt_prover.prove_with_seed(incomplete.clone(), &seed).await,
+                    Err(PcztError::UpstreamFailed {
+                        is_retryable: false,
+                        ..
+                    })
+                ),
+                "seeded proving reports spend {spend_index}'s missing {field} first"
+            );
+            assert!(
+                matches!(
+                    wallet.prove_pczt(&incomplete).await,
+                    Err(WalletError::Pczt(PcztError::UpstreamFailed {
+                        is_retryable: false,
+                        ..
+                    }))
+                ),
+                "the wallet reports spend {spend_index}'s missing {field}"
+            );
+            assert_eq!(
+                sealing.unseal_attempt_count(),
+                unseal_attempts_before,
+                "no seed restores spend {spend_index}'s {field}"
+            );
+        }
+    }
+
+    assert!(
+        matches!(
+            pczt_prover.prove_with_seed(unkeyed.clone(), &seed).await,
+            Err(PcztError::SaplingProofGenerationKeyMissing { spend_index })
+                if spend_index == foreign_index
+        ),
+        "the seed keys the account's spend and leaves the other key's spend without one"
+    );
+    let unseal_attempts_before = sealing.unseal_attempt_count();
+    assert!(matches!(
+        wallet.prove_pczt(&unkeyed).await,
+        Err(WalletError::Pczt(PcztError::SaplingProofGenerationKeyMissing { spend_index }))
+            if spend_index == foreign_index
+    ));
+    assert_eq!(
+        sealing.unseal_attempt_count(),
+        unseal_attempts_before + 1,
+        "complete note material leaves only keys to supply, so the wallet unseals its seed"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seeded_proving_leaves_a_proven_sapling_bundle_without_its_redacted_keys()
+-> Result<(), TestError> {
+    let network = Network::regtest();
+    let temp = TempWalletPath::create()?;
+    let sealing = CountingSealing::new();
+    let (wallet, seed) = wallet_with_counted_unsealing(network, &sealing, &temp).await?;
+    let pczt_prover = Prover::new(network);
+    let unkeyed = sapling_spend_pczt(network, &account_spending_key(network, &seed)?)?;
+    let proven = match pczt_prover.prove_with_seed(unkeyed, &seed).await {
+        Ok(proven) => proven,
+        Err(PcztError::ProverUnavailable) => return Ok(()),
+        Err(other) => return Err(other.into()),
+    };
+    let proven_and_redacted = redact_sapling(&proven, |mut sapling| {
+        sapling.redact_spends(|mut spend| spend.clear_proof_generation_key());
+    })?;
+    assert_ne!(
+        proven, proven_and_redacted,
+        "seeded proving left the key it supplied on the spend"
+    );
+
+    assert_eq!(
+        pczt_prover
+            .prove_with_seed(proven_and_redacted.clone(), &seed)
+            .await?,
+        proven_and_redacted,
+        "a fully proven Sapling bundle gets no proof-generation key back"
+    );
+    let unseal_attempts_before = sealing.unseal_attempt_count();
+    assert_eq!(
+        wallet.prove_pczt(&proven_and_redacted).await?,
+        proven_and_redacted
+    );
+    assert_eq!(
+        sealing.unseal_attempt_count(),
+        unseal_attempts_before,
+        "a fully proven Sapling bundle needs no seed"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn proving_refuses_a_version_6_sapling_bundle_without_its_anchor() -> Result<(), TestError> {
     let network = regtest_with_nu7_at(1);
@@ -312,6 +449,22 @@ async fn seed_free_proving_proves_orchard_and_sapling_outputs_unless_the_dummy_k
     Ok(())
 }
 
+/// A new wallet whose seed `sealing` holds, and that seed.
+async fn wallet_with_counted_unsealing(
+    network: Network,
+    sealing: &CountingSealing,
+    temp: &TempWalletPath,
+) -> Result<(Wallet, SeedMaterial), TestError> {
+    let (wallet, _, mnemonic) = Wallet::builder(
+        network,
+        sealing.clone(),
+        Sqlite::new(SqliteOptions::for_network(network, temp.db_path())),
+    )
+    .create(&MockChainSource::new(network), BlockHeight::from(1))
+    .await?;
+    Ok((wallet, SeedMaterial::from_mnemonic(&mnemonic, "")))
+}
+
 fn account_spending_key(
     network: Network,
     seed: &SeedMaterial,
@@ -327,46 +480,95 @@ fn account_spending_key(
 /// An unproven PCZT spending a synthetic Sapling note owned by `usk`, with no
 /// proof-generation key on its spend.
 fn sapling_spend_pczt(network: Network, usk: &UnifiedSpendingKey) -> Result<PcztBytes, TestError> {
-    let viewing_key = usk.sapling().to_diversifiable_full_viewing_key();
-    let recipient = viewing_key.default_address().1;
-    let note = recipient.create_note(NoteValue::from_raw(INPUT_ZAT), Rseed::AfterZip212([9; 32]));
+    Ok(sapling_spends_pczt(network, &[usk])?.0)
+}
+
+/// An unproven PCZT spending one synthetic Sapling note owned by each of `owners`, with no
+/// proof-generation key on any spend, paying the first owner.
+///
+/// Returns the bundle index of each owner's spend, since the builder shuffles spends.
+fn sapling_spends_pczt(
+    network: Network,
+    owners: &[&UnifiedSpendingKey],
+) -> Result<(PcztBytes, Vec<usize>), TestError> {
+    let [payee, ..] = owners else {
+        return Err(TestError::fixture("a Sapling spend PCZT needs an owner"));
+    };
+    let spends = owners
+        .iter()
+        .zip(9_u8..)
+        .map(|(owner, rseed_byte)| {
+            let viewing_key = owner.sapling().to_diversifiable_full_viewing_key();
+            let note = viewing_key.default_address().1.create_note(
+                NoteValue::from_raw(INPUT_ZAT),
+                Rseed::AfterZip212([rseed_byte; 32]),
+            );
+            (viewing_key, note)
+        })
+        .collect::<Vec<_>>();
     let mut tree = CommitmentTree::<Node, 32>::empty();
-    tree.append(Node::from_cmu(&note.cmu()))
-        .map_err(|()| TestError::fixture("synthetic tree is full"))?;
-    let witness = IncrementalWitness::from_tree(tree)
-        .ok_or_else(|| TestError::fixture("synthetic tree has no witness"))?;
-    let merkle_path = witness
-        .path()
-        .ok_or_else(|| TestError::fixture("synthetic witness has no path"))?;
+    let mut witnesses: Vec<IncrementalWitness<Node, 32>> = Vec::new();
+    for (_, note) in &spends {
+        let leaf = Node::from_cmu(&note.cmu());
+        for witness in &mut witnesses {
+            witness
+                .append(leaf)
+                .map_err(|()| TestError::fixture("synthetic witness is full"))?;
+        }
+        tree.append(leaf)
+            .map_err(|()| TestError::fixture("synthetic tree is full"))?;
+        witnesses.push(
+            IncrementalWitness::from_tree(tree.clone())
+                .ok_or_else(|| TestError::fixture("synthetic tree has no witness"))?,
+        );
+    }
 
     let mut builder = Builder::new(
         network.to_parameters(),
         zcash_protocol::consensus::BlockHeight::from_u32(TARGET_HEIGHT),
         BuildConfig::Standard {
-            sapling_anchor: Some(witness.root().into()),
+            sapling_anchor: Some(tree.root().into()),
             orchard_anchor: None,
             ironwood_anchor: None,
             orchard_padding: BundlePadding::DEFAULT,
             ironwood_padding: BundlePadding::DEFAULT,
         },
     );
-    builder
-        .add_sapling_spend::<Infallible>(viewing_key.fvk().clone(), note, merkle_path)
-        .map_err(|err| TestError::Fixture(err.to_string()))?;
+    for ((viewing_key, note), witness) in spends.into_iter().zip(&witnesses) {
+        let merkle_path = witness
+            .path()
+            .ok_or_else(|| TestError::fixture("synthetic witness has no path"))?;
+        builder
+            .add_sapling_spend::<Infallible>(viewing_key.fvk().clone(), note, merkle_path)
+            .map_err(|err| TestError::Fixture(err.to_string()))?;
+    }
+    let output_zat = INPUT_ZAT * owners.len() as u64 - SAPLING_FEE_ZAT;
     builder
         .add_sapling_output::<Infallible>(
-            Some(*usk.sapling().expsk().ovk()),
-            recipient,
-            Zatoshis::const_from_u64(OUTPUT_ZAT),
+            Some(*payee.sapling().expsk().ovk()),
+            payee
+                .sapling()
+                .to_diversifiable_full_viewing_key()
+                .default_address()
+                .1,
+            Zatoshis::from_u64(output_zat).map_err(|err| TestError::Fixture(err.to_string()))?,
             MemoBytes::empty(),
         )
         .map_err(|err| TestError::Fixture(err.to_string()))?;
     let built = builder
         .build_for_pczt(StdRng::from_seed([1; 32]), &zip317::FeeRule::standard())
         .map_err(|err| TestError::Fixture(err.to_string()))?;
+    let spend_indices = (0..owners.len())
+        .map(|added| {
+            built
+                .sapling_meta
+                .spend_index(added)
+                .ok_or_else(|| TestError::fixture("a Sapling spend has no bundle index"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let pczt = Creator::build_from_parts(built.pczt_parts)
         .ok_or_else(|| TestError::fixture("builder parts do not form a PCZT"))?;
-    Ok(PcztBytes::from_pczt(pczt, network)?)
+    Ok((PcztBytes::from_pczt(pczt, network)?, spend_indices))
 }
 
 /// An unproven PCZT moving a synthetic transparent coin into Sapling and Orchard outputs.
