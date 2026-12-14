@@ -47,6 +47,9 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `PendingBroadcastUnsettled` | `retryable` | A retried send's idempotency key names a transaction the next block can no longer include, and the pending-broadcast verdict has not settled it. Do not pay again under another key; retry the same key after `PendingBroadcastUnmineable` (the key then builds a replacement) or `TransactionConfirmed`. |
 | `BroadcastUnconfirmed` | `retryable` | The node kept a submitted transaction queued for verification for `WalletOptions::queued_broadcast_confirmation_ms` after its first queued answer and never answered accepted or duplicate, so nothing shows it reached the mempool; a node drops a transaction that fails verification without another answer. The send's idempotency key stays bound to it: retry the same key, which submits the same bytes again, and never pay again under another key. `PendingBroadcastUnmineable` frees the key once the transaction can no longer be mined. |
 | `TransparentUtxoRefreshIncomplete` | Inherits its `source` | A `Wallet::refresh_transparent_utxos` walk stopped before it refreshed every transparent receiver, either on a failure that allows no retry or once its retry policy ran out of attempts. It counts the receivers refreshed and the attempts spent; the refreshed receivers keep their reconciled UTXOs. |
+| `TransactionHistoryCursorStale` | `restartable` | A transaction-history cursor is pinned to a block that a reorg or rebuild replaced, or that the wallet is no longer fully scanned through. List again from the first page. |
+| `TransactionHistoryCursorScopeMismatch` | `not_retryable` | A transaction-history cursor was issued for another account or network. |
+| `TransactionHistoryCursorInvalid` | `not_retryable` | `TransactionHistoryCursor::from_bytes` received bytes that are not a cursor this release encodes. |
 | `SyncDriverFailed` | Carries `FailurePosture` | The sync driver failed outside a wallet operation. Cancellation surfaces `Retryable`; panic surfaces `RequiresOperator`. |
 
 ## ChainSourceError
@@ -124,6 +127,8 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 | `ProposalRejected` | Follows `ProposalRejectionKind` | librustzcash refused to build a proposal or transaction; `kind` says why. |
 | `ProposalBuildFailed` | Carries `FailurePosture` | Zally could not finish a proposal artifact librustzcash built, such as serializing a PCZT. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root write path in this storage backend. |
+| `TransactionHistoryAnchorReorganized` | `restartable` | A continued transaction-history listing is pinned to a block the wallet no longer holds at that height, or is no longer fully scanned through. |
+| `TransactionHistoryUnsupported` | `requires_operator` | The storage backend does not implement `WalletStorage::list_transaction_history`. |
 
 ## ViewingKeyError
 

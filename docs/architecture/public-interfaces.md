@@ -108,11 +108,16 @@ A name must survive a change of its implementation.
 | `ExportPaymentDisclosurePlan` | `zally-wallet` | Network-tagged recipient, transaction, amount, message, and explicit ZIP-311 profile used by `Wallet::export_payment_disclosure`. |
 | `PaymentDisclosure` | `zally-wallet` | Network-tagged wrapper around the portable, canonically encoded disclosure. Its `Debug` output omits messages, proofs, and outgoing cipher keys. |
 | `OutPoint` | `zally-core` | Transparent transaction outpoint (`tx_id` + `output_index`). Zally-owned so the public surface composes only Zally domain types; inside `zally-storage` the upstream `zcash_transparent::bundle::OutPoint` is imported as `UpstreamOutPoint` to avoid the same-name collision. |
+| `TransactionHistoryRequest` | `zally-wallet` | Input to `Wallet::list_transaction_history`: the first page or the page after a cursor, holding 1 to 500 entries. |
+| `TransactionHistoryPage` | `zally-wallet` | One network-tagged page of an account's mined transactions, newest first, with `next_cursor`, `listed_through_height`, `fully_scanned_height`, and `settled_tip_height`. |
+| `TransactionHistoryEntry` | `zally-wallet` | One mined transaction that changed an account's balance: `tx_id`, `mined_height`, signed `delta_zat`, and `fee_zat` (`None` when unknown, never a zero stand-in). |
+| `TransactionHistoryCursor` | `zally-wallet` | Opaque, versioned position in one account's history, pinned to a scanned block. `to_bytes` and `from_bytes` carry it across restarts. See [ADR-0010](../adrs/0010-account-transaction-history.md). |
 | `WalletStatus` | `zally-wallet` | Operator readiness snapshot derived from persisted wallet progress. |
 | `SyncDriver` | `zally-wallet` | Caller-owned continuous sync loop over a `Wallet` and `ChainSource`. |
 | `SyncSnapshot` | `zally-wallet` | Observable state emitted by a running `SyncDriver`. |
 | `SyncObservation` | `zally-wallet` | The wallet's most recent verification of its committed chain state. Freshness comes from a checked scan or an initial recheck of the persisted tip, reported in `SyncSnapshot::last_observation`. |
 | `WalletStorage` | `zally-storage` | Trait abstraction over librustzcash's `WalletRead` + `WalletWrite`. |
+| `TransactionHistoryListing` | `zally-storage` | Rows, anchor, and watermarks returned by `WalletStorage::list_transaction_history`, with `TransactionHistoryRow`, `TransactionHistoryAnchor`, `TransactionHistoryPosition`, and `TransactionHistoryContinuation`. |
 | `PendingBroadcastTransaction` | `zally-storage` | A wallet-owned broadcast whose fate the chain has not settled: transaction ID, stored bytes, and mined height. Returned by `WalletStorage::list_pending_broadcast_transactions`. |
 | `ProposalRejectionKind` | `zally-storage`, re-exported by `zally-wallet` | Why a proposal or its transaction could not be built, with its posture. Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`; see the [error vocabulary](../reference/error-vocabulary.md#proposalrejectionkind). |
 | `ShieldedBlockLimit` | `zally-storage`, re-exported by `zally-wallet` | The ZIP 218 per-block limit a proposal exceeded: Orchard actions, Ironwood actions, Sapling spends and outputs, or all shielded pools together. Carried by `ProposalRejectionKind::ShieldedLimitExceeded`. |
@@ -247,6 +252,10 @@ Judging shielding maturity at the chain source's tip made this breaking change:
 
 - `ShieldTransparentRequest` gained the public field `source_tip_height`, set with `with_source_tip_height`, so code that builds the request with a struct literal must name it. `WalletStorage::shield_transparent_funds` judges maturity at the lower of it and the wallet's chain tip.
 
+Account transaction history made this additive change:
+
+- Added `list_transaction_history` with a default implementation that fails with `StorageError::TransactionHistoryUnsupported`, so existing implementations keep compiling and never answer with a silently empty history.
+
 The minimum source reorg window made this breaking change to `ChainSource`, a public trait:
 
 - Added `reorg_window_blocks`, the depth of the deepest reorg the source follows.
@@ -358,6 +367,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **OBS-3**: `WalletEvent` async stream documented as the canonical push notification channel for state changes.
 - **OBS-4**: `SyncHandle::observe_status() -> SyncSnapshotStream` is the canonical push channel for sync-driver lifecycle state. The driver publishes on every lifecycle transition and republishes its current snapshot on every polling wakeup in every phase, `Waiting` included, even when the chain source emits nothing. While the driver task runs, consecutive snapshots are never further apart than the longer of `SyncDriverOptions::poll_interval_ms` and `SyncDriverOptions::sync_timeout_seconds` plus `SyncRecoveryPolicy::fault_backoff_cap_ms`, so a host can treat a longer silence in `SyncSnapshot::published_at_ms` as a stopped driver.
 - **OBS-5**: `Wallet::get_pending_transparent_inputs` is the operator-facing view of transparent inputs attached to recent wallet-owned broadcasts. Upstream proposal locks and persisted-spend exclusion remain internal storage invariants rather than a second Zally event stream.
+- **OBS-6**: `Wallet::list_transaction_history(account_id, TransactionHistoryRequest) -> TransactionHistoryPage` lists the mined transactions that changed the account's balance, newest first by mined height and then transaction ID, from upstream `v_transactions`. Each entry carries its signed `delta_zat`, received minus spent as the wallet knows them, and `fee_zat`, which is `None` when the fee is unknown. Only transactions mined at or below the contiguous fully scanned height are listed. A listing is pinned to the fully scanned block its first page read: later pages continue strictly after the cursor's entry, so a tip advance repeats and skips nothing, and fail with `WalletError::TransactionHistoryCursorStale` (`restartable`) once a reorg or rebuild replaced that block. A cursor from another account or network fails with `TransactionHistoryCursorScopeMismatch`. The page's watermarks come from the same storage step as its entries. The history is not a full record of the account's transparent addresses: transparent spends made with the same keys by other software are absent. Entries carry no memos, addresses, or raw bytes. See [ADR-0010](../adrs/0010-account-transaction-history.md).
 
 ### Documentation and DX (DOC)
 

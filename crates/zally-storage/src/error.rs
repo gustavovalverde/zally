@@ -321,6 +321,27 @@ pub enum StorageError {
         /// Name of the unsupported [`crate::WalletStorage`] method.
         operation: &'static str,
     },
+ 
+    /// A continued transaction-history listing is pinned to a block the wallet no longer
+    /// holds at `anchor_height`, or the wallet is no longer fully scanned through it: a
+    /// reorg or a rebuild replaced history the earlier pages read.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]; list again from the first page.
+    #[error(
+        "transaction history anchored at height {anchor_height} was reorganized; \
+         list again from the first page"
+    )]
+    TransactionHistoryAnchorReorganized {
+        /// Height of the block the listing was pinned to.
+        anchor_height: BlockHeight,
+    },
+
+    /// This storage backend does not list transaction history.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; use a backend that implements
+    /// [`crate::WalletStorage::list_transaction_history`].
+    #[error("this storage backend does not list transaction history")]
+    TransactionHistoryUnsupported,
 }
 
 impl StorageError {
@@ -349,11 +370,14 @@ impl StorageError {
             | Self::DatabaseLocked { .. }
             | Self::ProverUnavailable
             | Self::ShieldedPoolUnsupported { .. }
-            | Self::RowValueOutOfRange { .. } => FailurePosture::RequiresOperator,
+            | Self::RowValueOutOfRange { .. }
+            | Self::TransactionHistoryUnsupported => FailurePosture::RequiresOperator,
             Self::ChainReorgDetected { .. } | Self::BlockingTaskFailed { .. } => {
                 FailurePosture::Retryable
             }
-            Self::ScanFrontierReceded { .. } => FailurePosture::Restartable,
+            Self::ScanFrontierReceded { .. } | Self::TransactionHistoryAnchorReorganized { .. } => {
+                FailurePosture::Restartable
+            }
             Self::SqliteFailed { posture, .. } | Self::ProposalBuildFailed { posture, .. } => {
                 *posture
             }
@@ -435,6 +459,10 @@ mod tests {
                 min_scanned_height: BlockHeight::from(10),
                 observed: Some(BlockHeight::from(5)),
             },
+            StorageError::TransactionHistoryAnchorReorganized {
+                anchor_height: BlockHeight::from(10),
+            },
+            StorageError::TransactionHistoryUnsupported,
         ];
         for e in variants {
             let _ = e.posture();

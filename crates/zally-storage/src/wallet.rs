@@ -1292,6 +1292,36 @@ pub trait WalletStorage: Send + Sync + 'static {
         account_id: AccountId,
     ) -> Result<Vec<ReceivedShieldedNoteRow>, StorageError>;
 
+    /// Lists up to `max_row_count` mined transactions that changed `account_id`'s balance,
+    /// newest first: by mined height, then by transaction ID bytes, both descending.
+    ///
+    /// Rows cover transactions mined at or below the listing's anchor. Without
+    /// `continuation` the anchor is the wallet's fully scanned block. With it, the listing
+    /// resumes strictly after `continuation.after` and keeps `continuation.anchor`, provided
+    /// the wallet still holds that block at that height and is fully scanned through it.
+    /// The rows, the anchor check, and the returned watermarks come from one storage step,
+    /// so no write lands between them.
+    ///
+    /// Each row's `delta_zat` is the value the account received minus the value it spent in
+    /// the transaction, as the wallet knows them. Transparent value the wallet never
+    /// observed, such as spends made with the same keys by other software, is absent.
+    ///
+    /// The default implementation fails with
+    /// [`StorageError::TransactionHistoryUnsupported`].
+    ///
+    /// `restartable` on [`StorageError::TransactionHistoryAnchorReorganized`];
+    /// `not_retryable` on unknown account; `requires_operator` on a backend without history;
+    /// `retryable` on transient I/O.
+    async fn list_transaction_history(
+        &self,
+        account_id: AccountId,
+        continuation: Option<crate::TransactionHistoryContinuation>,
+        max_row_count: u32,
+    ) -> Result<crate::TransactionHistoryListing, StorageError> {
+        let _ = (account_id, continuation, max_row_count);
+        Err(StorageError::TransactionHistoryUnsupported)
+    }
+
     /// Returns the decoded text memo for a shielded note the wallet owns.
     ///
     /// Returns `Ok(Some(text))` only when the memo encodes a UTF-8 string per

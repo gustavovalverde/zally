@@ -69,10 +69,13 @@ use zcash_protocol::{PoolType, ShieldedPool};
 use zcash_transparent::address::Script;
 use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
 
-use crate::ProposalRejectionKind;
 use crate::error::StorageError;
 use crate::wallet::{ChainTips, WalletStorage};
 use crate::zip218::check_zip218_limits;
+use crate::{
+    ProposalRejectionKind, TransactionHistoryAnchor, TransactionHistoryContinuation,
+    TransactionHistoryListing, TransactionHistoryPosition, TransactionHistoryRow,
+};
 
 type StorageClock = SystemClock;
 type StorageOsRng = rand::rand_core::UnwrapErr<SysRng>;
@@ -2552,51 +2555,7 @@ impl WalletStorage for Sqlite {
     }
 
     async fn find_chain_tips(&self) -> Result<Option<ChainTips>, StorageError> {
-        self.with_ledger(move |conn| {
-            let outcome = conn
-                .query_row(
-                    "SELECT visible_tip_height, settled_tip_height \
-                     FROM ext_zally_chain_tips WHERE id = 0",
-                    [],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()
-                .map_err(|err| StorageError::SqliteFailed {
-                    reason: format!("ext_zally_chain_tips pair lookup failed: {err}"),
-                    posture: FailurePosture::NotRetryable,
-                })?;
-            outcome
-                .map(|(visible_raw, settled_raw)| {
-                    let visible_tip = u32::try_from(visible_raw).map(BlockHeight::from).map_err(
-                        |_| StorageError::SqliteFailed {
-                            reason: format!(
-                                "ext_zally_chain_tips.visible_tip_height out of u32: {visible_raw}"
-                            ),
-                            posture: FailurePosture::NotRetryable,
-                        },
-                    )?;
-                    let settled_tip = u32::try_from(settled_raw).map(BlockHeight::from).map_err(
-                        |_| StorageError::SqliteFailed {
-                            reason: format!(
-                                "ext_zally_chain_tips.settled_tip_height out of u32: {settled_raw}"
-                            ),
-                            posture: FailurePosture::NotRetryable,
-                        },
-                    )?;
-                    if settled_tip > visible_tip {
-                        return Err(StorageError::InvalidChainTips {
-                            visible_tip,
-                            settled_tip,
-                        });
-                    }
-                    Ok(ChainTips {
-                        visible: visible_tip,
-                        settled: settled_tip,
-                    })
-                })
-                .transpose()
-        })
-        .await
+        self.with_ledger(find_chain_tips_on).await
     }
 
     async fn find_settled_tip(&self) -> Result<Option<BlockHeight>, StorageError> {
@@ -3195,6 +3154,73 @@ impl WalletStorage for Sqlite {
                     posture: FailurePosture::NotRetryable,
                 })?;
             collect_received_shielded_note_rows(mapped, account_uuid, account_id)
+        })
+        .await
+    }
+
+    async fn list_transaction_history(
+        &self,
+        account_id: AccountId,
+        continuation: Option<TransactionHistoryContinuation>,
+        max_row_count: u32,
+    ) -> Result<TransactionHistoryListing, StorageError> {
+        let network = self.options.network;
+        self.with_db_and_ledger(move |db, ledger| {
+            let account_uuid = resolve_account_uuid(db, network, account_id)?;
+            let fully_scanned =
+                WalletRead::block_fully_scanned(db).map_err(|e| map_sqlite_error(&e))?;
+            let fully_scanned_height = fully_scanned
+                .as_ref()
+                .map(|block| BlockHeight::from(u32::from(block.block_height())));
+            let chain_tips = find_chain_tips_on(ledger)?;
+            let anchor = match continuation {
+                Some(continuation) => {
+                    let anchor = continuation.anchor;
+                    let held_hash = WalletRead::get_block_hash(
+                        db,
+                        zcash_protocol::consensus::BlockHeight::from(anchor.height.as_u32()),
+                    )
+                    .map_err(|e| map_sqlite_error(&e))?
+                    .map(|hash| BlockHash::from_bytes(hash.0));
+                    let is_scanned_through = fully_scanned_height >= Some(anchor.height);
+                    if !is_scanned_through || held_hash != Some(anchor.block_hash) {
+                        return Err(StorageError::TransactionHistoryAnchorReorganized {
+                            anchor_height: anchor.height,
+                        });
+                    }
+                    Some(anchor)
+                }
+                None => fully_scanned.map(|block| TransactionHistoryAnchor {
+                    height: BlockHeight::from(u32::from(block.block_height())),
+                    block_hash: BlockHash::from_bytes(block.block_hash().0),
+                }),
+            };
+            let Some(anchor) = anchor else {
+                return Ok(TransactionHistoryListing::new(
+                    Vec::new(),
+                    None,
+                    false,
+                    fully_scanned_height,
+                    chain_tips,
+                ));
+            };
+            let mut rows = query_transaction_history_rows(
+                ledger,
+                account_uuid,
+                anchor.height,
+                continuation.map(|continuation| continuation.after),
+                max_row_count.saturating_add(1),
+            )?;
+            let max_row_len = usize::try_from(max_row_count).unwrap_or(usize::MAX);
+            let has_more_rows = rows.len() > max_row_len;
+            rows.truncate(max_row_len);
+            Ok(TransactionHistoryListing::new(
+                rows,
+                Some(anchor),
+                has_more_rows,
+                fully_scanned_height,
+                chain_tips,
+            ))
         })
         .await
     }
@@ -5263,6 +5289,125 @@ fn spendable_shielded_value_by_pool(
         orchard: Zatoshis::try_from(orchard).unwrap_or(Zatoshis::zero()),
         ironwood: Zatoshis::try_from(ironwood).unwrap_or(Zatoshis::zero()),
     }
+}
+
+/// Reads the visible/settled pair from `ext_zally_chain_tips` through `ledger`.
+fn find_chain_tips_on(conn: &rusqlite::Connection) -> Result<Option<ChainTips>, StorageError> {
+    let outcome = conn
+        .query_row(
+            "SELECT visible_tip_height, settled_tip_height \
+             FROM ext_zally_chain_tips WHERE id = 0",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|err| StorageError::SqliteFailed {
+            reason: format!("ext_zally_chain_tips pair lookup failed: {err}"),
+            posture: FailurePosture::NotRetryable,
+        })?;
+    outcome
+        .map(|(visible_raw, settled_raw)| {
+            let visible_tip = u32::try_from(visible_raw)
+                .map(BlockHeight::from)
+                .map_err(|_| StorageError::SqliteFailed {
+                    reason: format!(
+                        "ext_zally_chain_tips.visible_tip_height out of u32: {visible_raw}"
+                    ),
+                    posture: FailurePosture::NotRetryable,
+                })?;
+            let settled_tip = u32::try_from(settled_raw)
+                .map(BlockHeight::from)
+                .map_err(|_| StorageError::SqliteFailed {
+                    reason: format!(
+                        "ext_zally_chain_tips.settled_tip_height out of u32: {settled_raw}"
+                    ),
+                    posture: FailurePosture::NotRetryable,
+                })?;
+            if settled_tip > visible_tip {
+                return Err(StorageError::InvalidChainTips {
+                    visible_tip,
+                    settled_tip,
+                });
+            }
+            Ok(ChainTips {
+                visible: visible_tip,
+                settled: settled_tip,
+            })
+        })
+        .transpose()
+}
+
+/// Mined transactions of one account at or below a height, newest first.
+///
+/// Reads upstream `v_transactions`, which nets every received and spent output the wallet
+/// knows per account and transaction.
+const TRANSACTION_HISTORY_SQL: &str = "\
+    SELECT txid, mined_height, account_balance_delta, fee_paid \
+    FROM v_transactions \
+    WHERE account_uuid = :account_uuid \
+      AND mined_height IS NOT NULL \
+      AND mined_height <= :through_height \
+      AND (:after_height IS NULL \
+           OR mined_height < :after_height \
+           OR (mined_height = :after_height AND txid < :after_txid)) \
+    ORDER BY mined_height DESC, txid DESC \
+    LIMIT :row_limit";
+
+fn query_transaction_history_rows(
+    ledger: &rusqlite::Connection,
+    account_uuid: AccountUuid,
+    through_height: BlockHeight,
+    after: Option<TransactionHistoryPosition>,
+    row_limit: u32,
+) -> Result<Vec<TransactionHistoryRow>, StorageError> {
+    let query_failed = |err: rusqlite::Error| StorageError::SqliteFailed {
+        reason: format!("transaction history query failed: {err}"),
+        posture: sqlite_failure_posture(&err),
+    };
+    let mut stmt = ledger
+        .prepare(TRANSACTION_HISTORY_SQL)
+        .map_err(query_failed)?;
+    let mapped = stmt
+        .query_map(
+            rusqlite::named_params! {
+                ":account_uuid": account_uuid.expose_uuid().as_bytes().as_slice(),
+                ":through_height": i64::from(through_height.as_u32()),
+                ":after_height": after.map(|position| i64::from(position.mined_height.as_u32())),
+                ":after_txid": after.map(|position| position.tx_id.as_bytes().to_vec()),
+                ":row_limit": i64::from(row_limit),
+            },
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .map_err(query_failed)?;
+    let mut rows = Vec::new();
+    for mapped_row in mapped {
+        let (txid_bytes, mined_height_raw, delta_zat, fee_raw) =
+            mapped_row.map_err(query_failed)?;
+        let tx_id = decode_txid_bytes(txid_bytes, "v_transactions.txid")?;
+        let mined_height = u32::try_from(mined_height_raw)
+            .map(BlockHeight::from)
+            .map_err(|_| StorageError::RowValueOutOfRange {
+                column: "v_transactions.mined_height",
+                raw: mined_height_raw.to_string(),
+            })?;
+        let fee_zat = fee_raw
+            .map(|fee| decode_row_zatoshis(fee, "v_transactions.fee_paid"))
+            .transpose()?;
+        rows.push(TransactionHistoryRow::new(
+            tx_id,
+            mined_height,
+            delta_zat,
+            fee_zat,
+        ));
+    }
+    Ok(rows)
 }
 
 /// Reads the visible tip from `ext_zally_chain_tips` through `ledger` and decodes it into a typed

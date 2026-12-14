@@ -9,6 +9,7 @@ mod proposal_rejection_kind;
 mod reverted_broadcast_row;
 mod send_step_row;
 mod sqlite;
+mod transaction_history;
 mod wallet;
 mod zip218;
 
@@ -21,6 +22,10 @@ pub use proposal_rejection_kind::{ProposalRejectionKind, ShieldedBlockLimit};
 pub use reverted_broadcast_row::RevertedBroadcastRow;
 pub use send_step_row::SendStepRow;
 pub use sqlite::{Sqlite, SqliteOptions};
+pub use transaction_history::{
+    TransactionHistoryAnchor, TransactionHistoryContinuation, TransactionHistoryListing,
+    TransactionHistoryPosition, TransactionHistoryRow,
+};
 pub use wallet::{
     ChainTips, CommitmentTreeRoots, HoldRecord, PendingBroadcastRecord,
     PendingBroadcastTransaction, PreparedTransaction, ProposalPaymentRequest, ProposalSummary,

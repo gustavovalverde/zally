@@ -374,6 +374,35 @@ pub enum WalletError {
         required_blocks: u32,
     },
 
+    /// A transaction-history cursor is pinned to a block a reorg or a rebuild has since
+    /// replaced, so the pages already read may no longer match the chain the wallet follows.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]: list again from
+    /// [`crate::TransactionHistoryRequest::first_page`].
+    #[error(
+        "transaction history cursor anchored at height {} was reorganized; list again from \
+         the first page",
+        anchor_height.as_u32()
+    )]
+    TransactionHistoryCursorStale {
+        /// Height of the block the listing was pinned to.
+        anchor_height: BlockHeight,
+    },
+
+    /// A transaction-history cursor was issued for another account or network.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: pass the cursor with the account whose
+    /// page returned it.
+    #[error("transaction history cursor belongs to another account or network")]
+    TransactionHistoryCursorScopeMismatch,
+
+    /// The bytes passed to [`crate::TransactionHistoryCursor::from_bytes`] are not a cursor
+    /// this release encodes.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`].
+    #[error("transaction history cursor bytes are malformed")]
+    TransactionHistoryCursorInvalid,
+
     /// The sync-driver task panicked. Surfaced only by [`crate::SyncHandle::close`]; the
     /// driver task never fails while its handle is alive.
     ///
@@ -410,6 +439,7 @@ impl WalletError {
             | Self::SourceReorgWindowUnverified { .. }
             | Self::PendingBroadcastUnsettled { .. }
             | Self::BroadcastUnconfirmed { .. } => FailurePosture::Retryable,
+            Self::TransactionHistoryCursorStale { .. } => FailurePosture::Restartable,
             Self::UnverifiedScanChunk { source, .. }
             | Self::TransparentUtxoRefreshIncomplete { source, .. } => source.posture(),
             Self::ProposalRejected { kind, .. } => kind.posture(),
@@ -429,7 +459,9 @@ impl WalletError {
             | Self::TransactionUnmineable { .. }
             | Self::PaymentDisclosureSourceMissing { .. }
             | Self::TargetExpiryStale { .. }
-            | Self::TreeRootsDiverged { .. } => FailurePosture::NotRetryable,
+            | Self::TreeRootsDiverged { .. }
+            | Self::TransactionHistoryCursorScopeMismatch
+            | Self::TransactionHistoryCursorInvalid => FailurePosture::NotRetryable,
         }
     }
 
@@ -482,6 +514,9 @@ impl From<StorageError> for WalletError {
             },
             StorageError::ProposalRejected { kind, reason } => {
                 Self::ProposalRejected { kind, reason }
+            }
+            StorageError::TransactionHistoryAnchorReorganized { anchor_height } => {
+                Self::TransactionHistoryCursorStale { anchor_height }
             }
             other => Self::Storage(other),
         }
@@ -573,6 +608,25 @@ mod tests {
         for e in variants {
             let _ = e.posture();
             let _ = e.is_retryable();
+        }
+    }
+
+    #[test]
+    fn a_reorganized_history_cursor_restarts_from_the_first_page() {
+        let stale = WalletError::from(StorageError::TransactionHistoryAnchorReorganized {
+            anchor_height: BlockHeight::from(7),
+        });
+        assert!(matches!(
+            stale,
+            WalletError::TransactionHistoryCursorStale { anchor_height }
+                if anchor_height == BlockHeight::from(7)
+        ));
+        assert_eq!(stale.posture(), FailurePosture::Restartable);
+        for refused in [
+            WalletError::TransactionHistoryCursorScopeMismatch,
+            WalletError::TransactionHistoryCursorInvalid,
+        ] {
+            assert_eq!(refused.posture(), FailurePosture::NotRetryable);
         }
     }
 

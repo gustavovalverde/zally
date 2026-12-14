@@ -22,6 +22,7 @@ mod source_reorg_window;
 mod spend;
 mod status;
 mod sync;
+mod transaction_history;
 mod transparent_utxo_refresh;
 mod unmineable_transactions;
 mod unspent_note;
@@ -49,6 +50,10 @@ pub use status::{SyncStatus, WalletStatus};
 pub use sync::{
     SyncDriver, SyncDriverOptions, SyncDriverPhase, SyncFault, SyncHandle, SyncObservation,
     SyncOutcome, SyncRecoveryPolicy, SyncRepair, SyncSnapshot, SyncSnapshotStream,
+};
+pub use transaction_history::{
+    TransactionHistoryCursor, TransactionHistoryEntry, TransactionHistoryPage,
+    TransactionHistoryRequest,
 };
 pub use transparent_utxo_refresh::TransparentUtxoRefreshOutcome;
 pub use unspent_note::UnspentShieldedNote;
