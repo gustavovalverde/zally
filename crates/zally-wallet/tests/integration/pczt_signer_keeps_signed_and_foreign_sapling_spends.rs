@@ -265,8 +265,8 @@ impl SaplingParty {
         self.viewing_key().change_address().1
     }
 
-    fn external_note(&self, zat: u64, rseed_byte: u8) -> Note {
-        note_to(self.external_address(), zat, rseed_byte)
+    fn external_note(&self, amount_zat: u64, rseed_byte: u8) -> Note {
+        note_to(self.external_address(), amount_zat, rseed_byte)
     }
 
     fn external_proof_generation_key(&self) -> ProofGenerationKey {
@@ -349,9 +349,9 @@ fn two_party_sapling_pczt(
     ))
 }
 
-fn note_to(recipient: PaymentAddress, zat: u64, rseed_byte: u8) -> Note {
+fn note_to(recipient: PaymentAddress, amount_zat: u64, rseed_byte: u8) -> Note {
     recipient.create_note(
-        NoteValue::from_raw(zat),
+        NoteValue::from_raw(amount_zat),
         Rseed::AfterZip212([rseed_byte; 32]),
     )
 }
@@ -381,12 +381,12 @@ fn sapling_pczt(
             .add_sapling_spend::<Infallible>(viewing_key, note, merkle_path)
             .map_err(|err| TestError::Fixture(err.to_string()))?;
     }
-    for (recipient, zat) in outputs {
+    for (recipient, amount_zat) in outputs {
         builder
             .add_sapling_output::<Infallible>(
                 None,
                 recipient,
-                Zatoshis::const_from_u64(zat),
+                Zatoshis::const_from_u64(amount_zat),
                 MemoBytes::empty(),
             )
             .map_err(|err| TestError::Fixture(err.to_string()))?;

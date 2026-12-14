@@ -229,24 +229,24 @@ fn two_party_transparent_pczt(
             ironwood_padding: BundlePadding::DEFAULT,
         },
     );
-    for (key, prevout, zat) in coins {
+    for (key, prevout, amount_zat) in coins {
         let pubkey = key.public_key();
         let coin = TxOut::new(
-            Zatoshis::const_from_u64(zat),
+            Zatoshis::const_from_u64(amount_zat),
             TransparentAddress::from_pubkey(&pubkey).script().into(),
         );
         builder
             .add_transparent_p2pkh_input(pubkey, OutPoint::new(prevout, 0), coin)
             .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
     }
-    for (key, zat) in [
+    for (key, amount_zat) in [
         (&parties.foreign.external_key, PAYMENT_ZAT),
         (&parties.account.change_key, CHANGE_ZAT),
     ] {
         builder
             .add_transparent_output(
                 &TransparentAddress::from_pubkey(&key.public_key()),
-                Zatoshis::const_from_u64(zat),
+                Zatoshis::const_from_u64(amount_zat),
             )
             .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
     }

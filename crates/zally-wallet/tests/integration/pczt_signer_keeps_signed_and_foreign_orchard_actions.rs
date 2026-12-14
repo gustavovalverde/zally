@@ -325,7 +325,7 @@ impl OrchardParty {
         self.viewing_key.address_at(0_u32, Scope::External)
     }
 
-    fn note(&self, pool: ValuePool, zat: u64, seed_byte: u8) -> Result<Note, TestError> {
+    fn note(&self, pool: ValuePool, amount_zat: u64, seed_byte: u8) -> Result<Note, TestError> {
         let rho = Option::from(Rho::from_bytes(&[seed_byte; 32]))
             .ok_or_else(|| TestError::fixture("rho is not a field element"))?;
         let rseed = Option::from(RandomSeed::from_bytes([seed_byte; 32], &rho))
@@ -336,7 +336,7 @@ impl OrchardParty {
         };
         Option::from(Note::from_parts(
             self.address(),
-            NoteValue::from_raw(zat),
+            NoteValue::from_raw(amount_zat),
             rho,
             rseed,
             note_version,
@@ -458,19 +458,19 @@ fn two_party_pczt(
         }
         .map_err(|err| TestError::Fixture(err.to_string()))?;
     }
-    for (recipient, zat) in outputs {
-        let amount = Zatoshis::const_from_u64(zat);
+    for (recipient, amount_zat) in outputs {
+        let amount_zat = Zatoshis::const_from_u64(amount_zat);
         match pool {
             ValuePool::Orchard => builder.add_orchard_output::<Infallible>(
                 None,
                 recipient,
-                amount,
+                amount_zat,
                 MemoBytes::empty(),
             ),
             ValuePool::Ironwood => builder.add_ironwood_output::<Infallible>(
                 None,
                 recipient,
-                amount,
+                amount_zat,
                 MemoBytes::empty(),
             ),
         }

@@ -21,7 +21,9 @@ let copy = Redactor::new(wallet.network()).export_for_signer(&original)?;
 
 Send only the copy. Carry the network tag with the bytes and check it against the signer's independently configured network. The tag is supplied by the caller when reconstructing `PcztBytes`.
 
-On the signing host, verify the transaction's recipients, amounts, fee, change, and expiry against the approved transfer. A network check alone cannot establish that the transaction matches the approval. Sign the verified copy and return the response. The signer derives the Sapling proof-generation keys it needs from its own seed and leaves them out of the response. It signs only the spends its keys control and keeps any signature already present, so signing the same copy again returns the same signatures.
+On the signing host, verify the recipients, amounts, fee, change, and expiry against the approved transfer. A network check alone cannot establish that the transaction matches the approval. Sign the verified copy and return the response. The signer derives any Sapling proof-generation keys it needs locally and omits them from the response.
+
+The signer leaves other parties' inputs alone. On retry it preserves existing shielded signatures and verifies the transparent signatures for its own inputs. It replaces an invalid transparent signature. If two copies disagree, stop and check the signing records before combining them.
 
 ```rust
 let signed_copy = Signer::new(network).sign_with_seed(copy, &seed).await?;
@@ -44,7 +46,7 @@ Record `outcome.tx_id()`. Continue syncing and check for the matching `WalletEve
 | The signer declines or the transfer is cancelled before submission | Once you know the payment cannot be broadcast elsewhere, call `wallet.abandon_pczt(&original).await?` to release its inputs. |
 | `StorageError::PcztLockOwnerMissing` | The exported copy cannot release the locks. Use the retained original. |
 | `PcztError::NetworkMismatch` or `PcztError::NoMatchingKeys` | Stop and check the network and signing account. Never change a tag to force a match. |
-| `PcztError::UpstreamFailed` while signing a Sapling spend | A spend that claims the signing account does not match its keys, note, or witness. Do not sign the copy. Check how it was transferred and export a fresh copy from the retained original. |
+| `PcztError::UpstreamFailed` while signing a shielded spend | The spend may have inconsistent keys, a missing witness, or incomplete verification fields. Do not sign the copy. Check how it was transferred and export a fresh copy from the retained original. |
 | `PcztError::CombineConflict` | Reject the response and verify which proposal the signer authorized. Keep the original until the discrepancy is resolved. |
 | `PcztError::SaplingSpendAlreadyProven` | The PCZT was proven before export. Export the copy from the unproven original, and prove only after combining the response. |
 | `WalletError::BroadcastUnconfirmed` or an interrupted submission | Check the submitted transaction's status and let the wallet reconcile it before attempting another payment. |

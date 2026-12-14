@@ -78,21 +78,16 @@ impl Signer {
     /// the gap limit. Returns [`PcztError::NoMatchingKeys`] when the seed cannot authorize
     /// any spend in the PCZT.
     ///
-    /// A Sapling spend or an Orchard or Ironwood action that already carries a signature keeps
-    /// it unchanged, so a partially signed PCZT, or one signed again, combines with the other
-    /// signers' responses. Signing does not check an existing signature; extraction does. An
-    /// existing Orchard or Ironwood signature counts as the account's only when the action's
-    /// randomized verification key derives from the account's key, so a PCZT whose only
-    /// signatures are those of other keys or dummy actions returns
-    /// [`PcztError::NoMatchingKeys`]. Spends of another key are left for their own signer. A
-    /// dummy spend is never signed here: its own key signs it when the PCZT's inputs and
-    /// outputs are finalized, before export.
+    /// The signer preserves existing shielded signatures for combination. Extraction
+    /// verifies them. For Orchard and Ironwood, the signing account must match every
+    /// available ownership field if it matches any. These fields are the full viewing
+    /// key, the spent note's recipient, and the randomized verification key when its
+    /// randomizer is present. Contradictions return [`PcztError::UpstreamFailed`]
+    /// (`not_retryable`). Spends belonging to other keys are left to their signers.
     ///
-    /// A transparent input that already carries a signature by its account key keeps it when
-    /// the signature verifies against the input's sighash, even if this signer would produce
-    /// different bytes, as it does for an external signer that uses a randomized nonce.
-    /// Extraction does not check transparent signatures, so a signature by the account key that
-    /// does not verify is replaced with a new one.
+    /// The signer verifies existing transparent signatures for its own keys because
+    /// extraction does not check them. It keeps valid signatures byte for byte and
+    /// replaces invalid ones. This preserves signatures made with a randomized nonce.
     ///
     /// An unsigned Sapling spend the account controls is signed only after its nullifier checks
     /// out against the account's keys, which needs the spend's witness. A spend without a
@@ -336,9 +331,9 @@ fn spend_ownership(
             .as_ref()
             .map(|alpha| validating_key.randomize(alpha) == *spend.rk()),
     ];
-    let names_account = key_fields.contains(&Some(true));
-    let contradicts_account = key_fields.contains(&Some(false));
-    match (names_account, contradicts_account) {
+    let has_matching_field = key_fields.contains(&Some(true));
+    let has_conflicting_field = key_fields.contains(&Some(false));
+    match (has_matching_field, has_conflicting_field) {
         (false, _) => SpendOwnership::Foreign,
         (true, false) => SpendOwnership::Account,
         (true, true) => SpendOwnership::Inconsistent,
