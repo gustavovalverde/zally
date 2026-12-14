@@ -39,6 +39,7 @@ mod open_without_seal_returns_no_sealed_seed;
 mod pczt_signer_export_round_trip;
 mod pczt_signer_keeps_signed_and_foreign_orchard_actions;
 mod pczt_signer_keeps_signed_and_foreign_sapling_spends;
+mod pczt_signer_keeps_signed_transparent_inputs;
 mod pending_broadcast_across_nu7_is_released;
 mod pending_transparent_inputs_round_trip;
 mod propose_previews_the_send;

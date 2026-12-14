@@ -6,10 +6,14 @@
 //! gap limit; matched inputs are signed by deriving the corresponding `secp256k1::SecretKey`
 //! and calling `Signer::sign_transparent`.
 //!
-//! A Sapling spend or an Orchard or Ironwood action that already carries a signature keeps it.
+//! A Sapling spend or an Orchard or Ironwood action that already carries a signature keeps it,
+//! and so does a transparent input whose key has already signed it validly.
 //! An unsigned Sapling spend the account controls but that lacks a proof-generation key
 //! receives the owning scope's key so the upstream signer can check its nullifier. The key is
 //! removed again before the PCZT is returned.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
 
 use orchard::ValuePool;
 use orchard::keys::{FullViewingKey, SpendAuthorizingKey, SpendValidatingKey};
@@ -18,11 +22,14 @@ use pczt::roles::{
     redactor::Redactor as UpstreamRedactor,
     signer::Signer as UpstreamSigner,
     updater::Updater,
-    verifier::{OrchardError as OrchardVerifierError, Verifier},
+    verifier::{
+        OrchardError as OrchardVerifierError, TransparentError as TransparentVerifierError,
+        Verifier,
+    },
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sapling::zip32::ExtendedSpendingKey;
-use secp256k1::{PublicKey, SecretKey};
+use secp256k1::{Message, PublicKey, SecretKey, ecdsa};
 use zally_core::{Network, TransparentGapLimit};
 use zally_keys::SeedMaterial;
 use zcash_keys::keys::UnifiedSpendingKey;
@@ -81,6 +88,12 @@ impl Signer {
     /// dummy spend is never signed here: its own key signs it when the PCZT's inputs and
     /// outputs are finalized, before export.
     ///
+    /// A transparent input that already carries a signature by its account key keeps it when
+    /// the signature verifies against the input's sighash, even if this signer would produce
+    /// different bytes, as it does for an external signer that uses a randomized nonce.
+    /// Extraction does not check transparent signatures, so a signature by the account key that
+    /// does not verify is replaced with a new one.
+    ///
     /// An unsigned Sapling spend the account controls is signed only after its nullifier checks
     /// out against the account's keys, which needs the spend's witness. A spend without a
     /// proof-generation key, such as one in a [`crate::Redactor`] copy, is checked with the
@@ -102,12 +115,7 @@ impl Signer {
         validate_network(&pczt, self.network)?;
 
         let parsed = pczt.parse()?;
-        let transparent_scripts: Vec<Vec<u8>> = parsed
-            .transparent()
-            .inputs()
-            .iter()
-            .map(|input| input.script_pubkey().clone())
-            .collect();
+        let transparent_spends = find_transparent_spends(&parsed)?;
 
         let params = self.network.to_parameters();
         let account = zip32::AccountId::ZERO;
@@ -135,7 +143,7 @@ impl Signer {
         let ironwood_count =
             sign_pool_actions(&mut upstream, ValuePool::Ironwood, &ask, &ironwood_actions)?;
         let transparent_count =
-            sign_transparent_spends(&mut upstream, usk.transparent(), &transparent_scripts)?;
+            sign_transparent_spends(&mut upstream, usk.transparent(), &transparent_spends)?;
         if sapling_count == 0 && orchard_count == 0 && ironwood_count == 0 && transparent_count == 0
         {
             return Err(PcztError::NoMatchingKeys);
@@ -369,28 +377,100 @@ fn pool_name(pool: ValuePool) -> &'static str {
     }
 }
 
+/// A transparent input's spent script and the signatures it carries, by signing pubkey.
+struct TransparentSpend {
+    script_pubkey: Vec<u8>,
+    sighash_type: u8,
+    partial_signatures: BTreeMap<[u8; 33], Vec<u8>>,
+}
+
+fn find_transparent_spends(pczt: &Pczt) -> Result<Vec<TransparentSpend>, PcztError> {
+    let inputs = pczt.transparent().inputs();
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut spends = Vec::with_capacity(inputs.len());
+    Verifier::new(pczt.clone())
+        .with_transparent::<Infallible, _>(|bundle| {
+            for (input, parsed) in inputs.iter().zip(bundle.inputs()) {
+                spends.push(TransparentSpend {
+                    script_pubkey: input.script_pubkey().clone(),
+                    sighash_type: parsed.sighash_type().encode(),
+                    partial_signatures: parsed.partial_signatures().clone(),
+                });
+            }
+            Ok(())
+        })
+        .map_err(|err| match err {
+            TransparentVerifierError::Parser(err) => PcztError::ParseFailed {
+                reason: format!("transparent bundle parse failed: {err:?}"),
+            },
+            TransparentVerifierError::Verifier(err) => PcztError::UpstreamFailed {
+                reason: format!("transparent bundle read failed: {err:?}"),
+                is_retryable: false,
+            },
+            TransparentVerifierError::Custom(never) => match never {},
+        })?;
+    Ok(spends)
+}
+
+/// Signs each account input without a valid signature by its key and returns how many account
+/// inputs the PCZT authorizes.
+///
+/// An input of another key is left untouched for its own signer.
 fn sign_transparent_spends(
     signer: &mut UpstreamSigner,
     account_sk: &AccountPrivKey,
-    script_pubkeys: &[Vec<u8>],
+    spends: &[TransparentSpend],
 ) -> Result<usize, PcztError> {
-    if script_pubkeys.is_empty() {
+    if spends.is_empty() {
         return Ok(0);
     }
     let candidates = derive_candidate_transparent_keys(account_sk)?;
     let mut authorized = 0_usize;
-    for (index, script) in script_pubkeys.iter().enumerate() {
-        if let Some(sk) = match_script_to_key(script, &candidates) {
+    for (index, spend) in spends.iter().enumerate() {
+        let Some(sk) = match_script_to_key(&spend.script_pubkey, &candidates) else {
+            continue;
+        };
+        if !is_signed_by(signer, index, spend, &sk.public_key())? {
             signer
                 .sign_transparent(index, sk)
                 .map_err(|err| PcztError::UpstreamFailed {
                     reason: format!("transparent spend {index} sign failed: {err:?}"),
                     is_retryable: false,
                 })?;
-            authorized += 1;
         }
+        authorized += 1;
     }
     Ok(authorized)
+}
+
+/// Whether `spend` carries a strict-DER signature by `pubkey`, tagged with the input's sighash
+/// type, that verifies against the input's sighash.
+fn is_signed_by(
+    signer: &UpstreamSigner,
+    index: usize,
+    spend: &TransparentSpend,
+    pubkey: &PublicKey,
+) -> Result<bool, PcztError> {
+    let Some((&sighash_type, der)) = spend
+        .partial_signatures
+        .get(&pubkey.serialize())
+        .and_then(|signature| signature.split_last())
+    else {
+        return Ok(false);
+    };
+    let Ok(signature) = ecdsa::Signature::from_der(der) else {
+        return Ok(false);
+    };
+    let sighash = signer
+        .transparent_sighash(index)
+        .map_err(|err| PcztError::UpstreamFailed {
+            reason: format!("transparent spend {index} sighash failed: {err:?}"),
+            is_retryable: false,
+        })?;
+    Ok(sighash_type == spend.sighash_type
+        && ecdsa::verify(&signature, Message::from_digest(sighash), pubkey).is_ok())
 }
 
 fn derive_candidate_transparent_keys(
