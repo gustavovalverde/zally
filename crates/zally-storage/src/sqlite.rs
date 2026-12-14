@@ -2089,6 +2089,91 @@ impl WalletStorage for Sqlite {
         .await
     }
 
+    async fn propose_payments(
+        &self,
+        account_id: AccountId,
+        request: zcash_client_backend::zip321::TransactionRequest,
+    ) -> Result<crate::wallet::ProposalSummary, StorageError> {
+        let network = self.options.network;
+        let params = network.to_parameters();
+        self.with_db_mut(move |db| {
+            let account_uuid = resolve_account_uuid(db, network, account_id)?;
+            let proposal =
+                propose_transfer_proposal(db, &params, account_uuid, request, None, None)?;
+            let summary = summarize_payments_proposal(&proposal)?;
+            check_zip218_limits(&params, &proposal)?;
+            Ok(summary)
+        })
+        .await
+    }
+
+    async fn prepare_payments(
+        &self,
+        account_id: AccountId,
+        request: zcash_client_backend::zip321::TransactionRequest,
+        seed: &SeedMaterial,
+    ) -> Result<crate::wallet::PreparedTransaction, StorageError> {
+        let params = self.options.network.to_parameters();
+        let prover = self.options.resolve_sapling_prover()?;
+        let seed_bytes = SecretVec::new(seed.expose_secret().to_vec());
+        let network = self.options.network;
+
+        self.with_db_mut(move |db| {
+            let account_uuid = resolve_account_uuid(db, network, account_id)?;
+            let usk = derive_unified_spending_key(&params, &seed_bytes)?;
+            let spending_keys = SpendingKeys::from_unified_spending_key(usk);
+            let lock_request = proposal_lock_request();
+            let proposal = propose_transfer_proposal(
+                db,
+                &params,
+                account_uuid,
+                request,
+                None,
+                Some(lock_request),
+            )?;
+            let build_result = (|| {
+                summarize_payments_proposal(&proposal)?;
+                check_zip218_limits(&params, &proposal)?;
+                ensure_proposal_anchors(db, &proposal)?;
+                let clock = storage_clock();
+                let mut rng = storage_os_rng();
+                let txids = zcash_client_backend::data_api::wallet::create_proposed_transactions::<
+                    Db,
+                    NetworkParameters,
+                    zcash_client_sqlite::error::SqliteClientError,
+                    zcash_client_backend::fees::StandardFeeRule,
+                    std::convert::Infallible,
+                    zcash_client_sqlite::ReceivedNoteId,
+                >(
+                    db,
+                    &params,
+                    &clock,
+                    &mut rng,
+                    &prover,
+                    &prover,
+                    &spending_keys,
+                    zcash_client_backend::wallet::OvkPolicy::Sender,
+                    &proposal,
+                    None,
+                )
+                .map_err(|err| classify_proposal_build_error(&err))?;
+
+                let mut prepared =
+                    prepared_transactions_with_inputs(db, &txids, &proposal, "created")?;
+                match (prepared.pop(), prepared.is_empty()) {
+                    (Some(paying), true) => Ok(paying),
+                    _ => Err(StorageError::SqliteFailed {
+                        reason: "a one-step proposal did not create exactly one transaction".into(),
+                        posture: FailurePosture::RequiresOperator,
+                    }),
+                }
+            })();
+
+            release_proposal_inputs_after_failure(db, &proposal, lock_request.owner(), build_result)
+        })
+        .await
+    }
+
     async fn shield_transparent_funds(
         &self,
         request: crate::wallet::ShieldTransparentRequest,
@@ -5239,9 +5324,6 @@ where
             Error = zcash_client_sqlite::error::SqliteClientError,
         >,
 {
-    let change_pool =
-        fallback_change_pool(params, db.chain_height().map_err(|e| map_sqlite_error(&e))?);
-
     let payment = zcash_client_backend::zip321::Payment::new(
         recipient.to_zcash_address(params),
         Some(amount),
@@ -5259,6 +5341,53 @@ where
             reason: format!("could not construct transaction request: {err}"),
             posture: FailurePosture::NotRetryable,
         })?;
+    propose_transfer_proposal(
+        db,
+        params,
+        account_uuid,
+        transaction_request,
+        source_pool,
+        lock_request,
+    )
+}
+
+/// Proposes `transaction_request` from `account_uuid` with Zally's ZIP-317 fee rule, change
+/// strategy, and confirmations policy.
+///
+/// Shared by the single-payment path and [`WalletStorage::propose_payments`] /
+/// [`WalletStorage::prepare_payments`], so a payment request is selected and costed exactly as
+/// a single payment is.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is required by propose_transfer; collapsing into a struct would \
+              just relocate the boilerplate"
+)]
+fn propose_transfer_proposal<DbT>(
+    db: &mut DbT,
+    params: &NetworkParameters,
+    account_uuid: AccountUuid,
+    transaction_request: zcash_client_backend::zip321::TransactionRequest,
+    source_pool: Option<ShieldedPool>,
+    lock_request: Option<LockRequest>,
+) -> Result<
+    zcash_client_backend::proposal::Proposal<
+        zcash_client_backend::fees::StandardFeeRule,
+        <DbT as zcash_client_backend::data_api::InputSource>::NoteRef,
+    >,
+    StorageError,
+>
+where
+    DbT: zcash_client_backend::data_api::WalletWrite
+        + zcash_client_backend::data_api::WalletRead<
+            AccountId = AccountUuid,
+            Error = zcash_client_sqlite::error::SqliteClientError,
+        > + zcash_client_backend::data_api::InputSource<
+            AccountId = AccountUuid,
+            Error = zcash_client_sqlite::error::SqliteClientError,
+        >,
+{
+    let change_pool =
+        fallback_change_pool(params, db.chain_height().map_err(|e| map_sqlite_error(&e))?);
     let input_selector = GreedyInputSelector::<DbT>::new();
     let change_strategy = standard::SingleOutputChangeStrategy::<DbT>::new(
         StandardFeeRule::Zip317,
@@ -5289,6 +5418,45 @@ where
         None,
     )
     .map_err(|err| classify_proposal_build_error(&err))
+}
+
+/// Summarizes a proposal that pays a whole payment request in one transaction, or refuses
+/// one that needs more.
+///
+/// A ZIP 320 TEX payment makes librustzcash split the request: the first transaction pays
+/// every other recipient and the second pays the TEX address. The send's idempotency key binds
+/// only the last transaction, so a released second step after an accepted first one would let
+/// a retry pay the other recipients twice.
+fn summarize_payments_proposal<FeeRuleT, NoteRef>(
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
+) -> Result<crate::wallet::ProposalSummary, StorageError> {
+    let steps = proposal.steps();
+    if steps.len() != 1 {
+        return Err(StorageError::ProposalRejected {
+            kind: ProposalRejectionKind::Other,
+            reason: format!(
+                "paying the request takes {} transactions; a payment request is paid by one",
+                steps.len()
+            ),
+        });
+    }
+    let step = steps.first();
+    let payments = step.transaction_request();
+    let total = payments
+        .total()
+        .ok()
+        .flatten()
+        .ok_or_else(|| StorageError::ProposalRejected {
+            kind: ProposalRejectionKind::Other,
+            reason: "every payment of the request needs an amount within MAX_MONEY".into(),
+        })?;
+    let target_height: zcash_protocol::consensus::BlockHeight = proposal.min_target_height().into();
+    Ok(crate::wallet::ProposalSummary {
+        total_zat: Zatoshis::from(total),
+        fee_zat: Zatoshis::from(step.balance().fee_required()),
+        min_target_height: BlockHeight::from(u32::from(target_height)),
+        output_count: payments.payments().len(),
+    })
 }
 
 fn proposal_lock_request() -> LockRequest {

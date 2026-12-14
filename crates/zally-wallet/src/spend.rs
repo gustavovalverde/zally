@@ -3,7 +3,8 @@
 //! Carries the ZIP-302, ZIP-320, and ZIP-321 guards on the wallet layer. `Wallet::propose`
 //! drives `propose_standard_transfer_to_address` against the live `WalletDb`;
 //! `Wallet::send_payment` adds signing and submission through the caller-supplied
-//! `Submitter`.
+//! `Submitter`. `Wallet::propose_payment_request` and `Wallet::send_payment_request` do the
+//! same for every payment of a ZIP-321 request at once, in one transaction.
 
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use zally_core::{
 };
 use zally_storage::ProposalRejectionKind;
 
-use crate::error::WalletError;
+use crate::error::{PaymentRequestRejectionKind, WalletError};
 use crate::wallet::{Wallet, current_unix_ms};
 
 /// Submit-time context bundled per spend call.
@@ -53,27 +54,94 @@ enum SubmitAcknowledgement {
 }
 
 /// Parsed ZIP-321 payment request.
-#[derive(Clone, Debug)]
+///
+/// Every recipient is encoded for the request's network and decodes as the address kind its
+/// [`PaymentRecipient`] variant names. `Debug` shows the network and the payment count, not the
+/// recipients, memos, labels, or messages.
+#[derive(Clone)]
 pub struct PaymentRequest {
     payments: Vec<ParsedPayment>,
     network: Network,
 }
 
 impl PaymentRequest {
-    /// Parses `uri` into a Zally payment request.
+    /// Parses `uri` into a Zally payment request on `network`.
     ///
-    /// `not_retryable`: a malformed URI fails the same way every time.
+    /// Each recipient must be encoded for `network`. Regtest transparent addresses share the
+    /// Testnet encoding, so a Regtest request accepts either. A recipient encoded for another
+    /// network fails with [`WalletError::PaymentRequestRejected`] and
+    /// [`PaymentRequestRejectionKind::RecipientNetworkMismatch`], and one that is not a payable
+    /// Zcash address with [`PaymentRequestRejectionKind::RecipientMalformed`], at the payment's
+    /// index. A request that pays a TEX address still parses;
+    /// [`Wallet::propose_payment_request`] refuses it.
+    ///
+    /// ```
+    /// use zally_core::Network;
+    /// use zally_wallet::{PaymentRequest, PaymentRequestRejectionKind, WalletError};
+    ///
+    /// let uri = "zcash:zs1z7rejlpsa98s2rrrfkwmaxu53e4ue0ulcrw0h4x5g8jl04tak0d3mm47vdtahatqrlkngh9slya?amount=0.0001";
+    /// assert!(PaymentRequest::from_uri(uri, Network::Mainnet).is_ok());
+    /// assert!(matches!(
+    ///     PaymentRequest::from_uri(uri, Network::Testnet),
+    ///     Err(WalletError::PaymentRequestRejected {
+    ///         payment_index: Some(0),
+    ///         kind: PaymentRequestRejectionKind::RecipientNetworkMismatch,
+    ///     })
+    /// ));
+    /// ```
+    ///
+    /// `not_retryable`: a malformed URI or recipient fails the same way every time.
     pub fn from_uri(uri: &str, network: Network) -> Result<Self, WalletError> {
         let request = zip321::TransactionRequest::from_uri(uri).map_err(|err| {
             WalletError::PaymentRequestParseFailed {
-                reason: err.to_string(),
+                reason: zip321_failure_reason(&err),
             }
         })?;
         let payments = request
             .payments()
             .values()
-            .map(|payment| ParsedPayment::from_zip321(payment, network))
+            .enumerate()
+            .map(|(payment_index, payment)| {
+                ParsedPayment::from_zip321(payment, payment_index, network)
+            })
             .collect::<Result<Vec<_>, WalletError>>()?;
+        Ok(Self { payments, network })
+    }
+
+    /// Builds a payment request on `network` from typed payments.
+    ///
+    /// Fails with [`WalletError::PaymentRequestRejected`] when `payments` is empty, or at the
+    /// first payment whose recipient is tagged with or encoded for another network, or does not
+    /// decode as the address kind its [`PaymentRecipient`] variant names.
+    /// [`Wallet::propose_payment_request`] and [`Wallet::send_payment_request`] check every
+    /// payment in full before any IO.
+    ///
+    /// `not_retryable`: the same payments fail the same way.
+    pub fn from_payments(
+        payments: Vec<ParsedPayment>,
+        network: Network,
+    ) -> Result<Self, WalletError> {
+        if payments.is_empty() {
+            return Err(WalletError::PaymentRequestRejected {
+                payment_index: None,
+                kind: PaymentRequestRejectionKind::NoPayments,
+            });
+        }
+        if let Some((payment_index, kind)) =
+            payments
+                .iter()
+                .enumerate()
+                .find_map(|(payment_index, payment)| {
+                    checked_recipient(&payment.recipient, network)
+                        .err()
+                        .map(|kind| (payment_index, kind))
+                })
+        {
+            return Err(WalletError::PaymentRequestRejected {
+                payment_index: Some(payment_index),
+                kind,
+            });
+        }
         Ok(Self { payments, network })
     }
 
@@ -112,8 +180,21 @@ impl PaymentRequest {
     }
 }
 
+impl std::fmt::Debug for PaymentRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PaymentRequest")
+            .field("network", &self.network)
+            .field("payment_count", &self.payments.len())
+            .finish()
+    }
+}
+
 /// One payment within a [`PaymentRequest`].
-#[derive(Clone, Debug)]
+///
+/// `Debug` shows the recipient's network, the amount, and whether a memo is attached, not the
+/// recipient address, memo, label, or message.
+#[derive(Clone)]
 pub struct ParsedPayment {
     /// Recipient address.
     pub recipient: PaymentRecipient,
@@ -128,9 +209,37 @@ pub struct ParsedPayment {
 }
 
 impl ParsedPayment {
-    fn from_zip321(payment: &zip321::Payment, network: Network) -> Result<Self, WalletError> {
-        let encoded = payment.recipient_address().encode();
-        let recipient = classify_recipient(&encoded, network);
+    /// A payment of `amount` to `recipient` with no memo, label, or message.
+    #[must_use]
+    pub const fn new(recipient: PaymentRecipient, amount: Zatoshis) -> Self {
+        Self {
+            recipient,
+            amount,
+            memo: None,
+            label: None,
+            message: None,
+        }
+    }
+
+    /// Returns the payment with `memo` attached.
+    #[must_use]
+    pub fn with_memo(mut self, memo: Memo) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+
+    fn from_zip321(
+        payment: &zip321::Payment,
+        payment_index: usize,
+        network: Network,
+    ) -> Result<Self, WalletError> {
+        let recipient =
+            recipient_on_network(payment.recipient_address(), network).map_err(|kind| {
+                WalletError::PaymentRequestRejected {
+                    payment_index: Some(payment_index),
+                    kind,
+                }
+            })?;
         let upstream_amount =
             payment
                 .amount()
@@ -153,51 +262,91 @@ impl ParsedPayment {
     }
 }
 
-fn classify_recipient(encoded: &str, network: Network) -> PaymentRecipient {
-    let parsed_kind = encoded
-        .parse::<zcash_address::ZcashAddress>()
-        .ok()
-        .and_then(|address| address.convert::<zcash_keys::address::Address>().ok());
-    match parsed_kind {
-        Some(zcash_keys::address::Address::Unified(_)) => PaymentRecipient::UnifiedAddress {
-            encoded: encoded.to_owned(),
-            network,
-        },
-        Some(zcash_keys::address::Address::Sapling(_)) => PaymentRecipient::SaplingAddress {
-            encoded: encoded.to_owned(),
-            network,
-        },
-        Some(zcash_keys::address::Address::Transparent(_)) => {
-            PaymentRecipient::TransparentAddress {
-                encoded: encoded.to_owned(),
-                network,
+impl std::fmt::Debug for ParsedPayment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ParsedPayment")
+            .field("network", &self.recipient.network())
+            .field("amount", &self.amount)
+            .field("has_memo", &self.memo.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Describes a ZIP-321 failure without echoing URI text, which can carry addresses and memos.
+fn zip321_failure_reason(err: &zip321::Zip321Error) -> String {
+    if let zip321::Zip321Error::ParseError(_) = err {
+        "the URI is not a well-formed ZIP-321 payment request".to_owned()
+    } else if let zip321::Zip321Error::InvalidBase64(_) = err {
+        "a memo is not valid base64url".to_owned()
+    } else {
+        err.to_string()
+    }
+}
+
+/// Decodes `address` as a payable address on `network`, following upstream network rules,
+/// including the transparent encoding Regtest shares with Testnet.
+fn address_on_network(
+    address: zcash_address::ZcashAddress,
+    network: Network,
+) -> Result<zcash_keys::address::Address, PaymentRequestRejectionKind> {
+    let network_type =
+        zcash_protocol::consensus::Parameters::network_type(&network.to_parameters());
+    address
+        .convert_if_network::<zcash_keys::address::Address>(network_type)
+        .map_err(|err| match err {
+            zcash_address::ConversionError::IncorrectNetwork { .. } => {
+                PaymentRequestRejectionKind::RecipientNetworkMismatch
             }
-        }
-        Some(zcash_keys::address::Address::Tex(_)) => PaymentRecipient::TexAddress {
-            encoded: encoded.to_owned(),
-            network,
-        },
-        None if encoded.starts_with("tex") => PaymentRecipient::TexAddress {
-            encoded: encoded.to_owned(),
-            network,
-        },
-        None if encoded.starts_with('u') => PaymentRecipient::UnifiedAddress {
-            encoded: encoded.to_owned(),
-            network,
-        },
-        None if encoded.starts_with("zs")
-            || encoded.starts_with("ztestsapling")
-            || encoded.starts_with("zregtestsapling") =>
-        {
-            PaymentRecipient::SaplingAddress {
-                encoded: encoded.to_owned(),
-                network,
+            zcash_address::ConversionError::Unsupported(_)
+            | zcash_address::ConversionError::User(_) => {
+                PaymentRequestRejectionKind::RecipientMalformed
             }
-        }
-        None => PaymentRecipient::TransparentAddress {
-            encoded: encoded.to_owned(),
-            network,
-        },
+        })
+}
+
+/// The recipient `address` names on `network`, tagged with `network`.
+fn recipient_on_network(
+    address: &zcash_address::ZcashAddress,
+    network: Network,
+) -> Result<PaymentRecipient, PaymentRequestRejectionKind> {
+    use zcash_keys::address::Address;
+    let encoded = address.encode();
+    Ok(match address_on_network(address.clone(), network)? {
+        Address::Unified(_) => PaymentRecipient::UnifiedAddress { encoded, network },
+        Address::Sapling(_) => PaymentRecipient::SaplingAddress { encoded, network },
+        Address::Transparent(_) => PaymentRecipient::TransparentAddress { encoded, network },
+        Address::Tex(_) => PaymentRecipient::TexAddress { encoded, network },
+    })
+}
+
+/// Decodes a typed `recipient` on `network` and checks it is the address kind its variant names.
+fn checked_recipient(
+    recipient: &PaymentRecipient,
+    network: Network,
+) -> Result<(zcash_address::ZcashAddress, zcash_keys::address::Address), PaymentRequestRejectionKind>
+{
+    use zcash_keys::address::Address;
+    if recipient.network() != network {
+        return Err(PaymentRequestRejectionKind::RecipientNetworkMismatch);
+    }
+    let address = zcash_address::ZcashAddress::try_from_encoded(recipient.encoded())
+        .map_err(|_| PaymentRequestRejectionKind::RecipientMalformed)?;
+    let decoded = address_on_network(address.clone(), network)?;
+    let declared_kind_matches = matches!(
+        (recipient, &decoded),
+        (PaymentRecipient::UnifiedAddress { .. }, Address::Unified(_))
+            | (PaymentRecipient::SaplingAddress { .. }, Address::Sapling(_))
+            | (
+                PaymentRecipient::TransparentAddress { .. },
+                Address::Transparent(_)
+            )
+            | (PaymentRecipient::TexAddress { .. }, Address::Tex(_))
+    );
+    if declared_kind_matches {
+        Ok((address, decoded))
+    } else {
+        Err(PaymentRequestRejectionKind::RecipientMalformed)
     }
 }
 
@@ -275,6 +424,38 @@ impl Proposal {
     #[must_use]
     pub fn output_count(&self) -> usize {
         self.output_count
+    }
+}
+
+/// Preview of paying every payment of a [`PaymentRequest`] in one transaction.
+///
+/// Returned by [`Wallet::propose_payment_request`]. Nothing is locked or recorded, so a send
+/// that follows selects its notes again and can pay a different fee when the wallet's notes
+/// changed in between.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaymentRequestProposal {
+    payment_count: usize,
+    total_zat: Zatoshis,
+    fee_zat: Zatoshis,
+}
+
+impl PaymentRequestProposal {
+    /// Number of payments, each paid by its own output.
+    #[must_use]
+    pub const fn payment_count(&self) -> usize {
+        self.payment_count
+    }
+
+    /// Sum of the payment amounts, excluding the fee.
+    #[must_use]
+    pub const fn total_zat(&self) -> Zatoshis {
+        self.total_zat
+    }
+
+    /// ZIP-317 fee of the transaction that pays the request.
+    #[must_use]
+    pub const fn fee_zat(&self) -> Zatoshis {
+        self.fee_zat
     }
 }
 
@@ -469,6 +650,128 @@ impl Wallet {
             },
             broadcast: BroadcastOutcome {
                 tx_id: result_tx_id,
+                broadcast_at_height: visible_tip.unwrap_or_else(|| BlockHeight::from(0)),
+            },
+        })
+    }
+
+    /// Previews paying every payment of `request` from `account_id` in one transaction.
+    ///
+    /// Checks the whole request before reading any note: the request's network, then each
+    /// payment's recipient network and address kind, amount, and memo, then the total. Input
+    /// selection then runs as for [`Wallet::propose`], and a request that the account cannot
+    /// fund or that needs more shielded actions than ZIP 218 allows fails here as it would on
+    /// send. Nothing is locked or recorded.
+    ///
+    /// `not_retryable` on [`WalletError::PaymentRequestRejected`] or insufficient balance;
+    /// `requires_operator` on a request for another network; a rejected proposal follows its
+    /// [`ProposalRejectionKind`]; `retryable` on transient I/O against the wallet database.
+    pub async fn propose_payment_request(
+        &self,
+        account_id: AccountId,
+        request: &PaymentRequest,
+    ) -> Result<PaymentRequestProposal, WalletError> {
+        let transaction_request = zip321_transaction_request(request, self.network())?;
+        let summary = self
+            .inner
+            .storage
+            .propose_payments(account_id, transaction_request)
+            .await?;
+        Ok(PaymentRequestProposal {
+            payment_count: summary.output_count,
+            total_zat: summary.total_zat,
+            fee_zat: summary.fee_zat,
+        })
+    }
+
+    /// Pays every payment of `plan.payment_request` in one transaction and broadcasts it via
+    /// `plan.submitter`.
+    ///
+    /// Runs the checks of [`Wallet::propose_payment_request`] before taking the key lock,
+    /// reading notes, or unsealing the seed. The wallet then selects and locks inputs, builds
+    /// and signs one transaction with an output per payment, and releases the inputs again if
+    /// the build fails. It never splits a request across transactions: a request that needs
+    /// more than one, such as one paying a ZIP 320 TEX address, fails with
+    /// [`WalletError::PaymentRequestRejected`] or [`WalletError::ProposalRejected`] and
+    /// records nothing.
+    ///
+    /// `plan.idempotency` works as for [`Wallet::send_payment`]: the key is bound to the
+    /// transaction before it is submitted, and a key that already names a transaction returns
+    /// that transaction, submitting it again while the wallet has not seen it mined. The
+    /// wallet does not compare the request with the one the key was first used for, so a
+    /// retry with a changed request still returns the first transaction and pays nothing
+    /// new. Use a new key for a new request.
+    ///
+    /// The fee is not reported on the outcome: `outcome.signed.fee_zat` is zero, as for
+    /// [`Wallet::send_payment`]. Read the fee from [`Wallet::propose_payment_request`].
+    ///
+    /// `not_retryable` on [`WalletError::PaymentRequestRejected`] or insufficient balance;
+    /// `requires_operator` on a request or submitter for another network or missing prover
+    /// params; a rejected proposal follows its [`ProposalRejectionKind`]; `retryable` on
+    /// transient submitter failures and on [`WalletError::BroadcastUnconfirmed`].
+    pub async fn send_payment_request(
+        &self,
+        plan: SendPaymentRequestPlan<'_>,
+    ) -> Result<SendOutcome, WalletError> {
+        let transaction_request =
+            zip321_transaction_request(&plan.payment_request, self.network())?;
+        if plan.submitter.network() != self.network() {
+            return Err(WalletError::NetworkMismatch {
+                storage: self.network(),
+                requested: plan.submitter.network(),
+            });
+        }
+
+        let _key_guard = self
+            .inner
+            .idempotency_key_locks
+            .lock(&plan.idempotency)
+            .await;
+        if let Some(bound) = self
+            .resubmit_bound_send(
+                &plan.idempotency,
+                plan.submitter,
+                "send_payment_request.resubmit",
+            )
+            .await?
+        {
+            return Ok(bound);
+        }
+        self.ensure_source_following()?;
+
+        let seed = self
+            .inner
+            .sealing
+            .unseal_seed()
+            .await
+            .map_err(WalletError::from)?;
+        let prepared = self
+            .inner
+            .storage
+            .prepare_payments(plan.account_id, transaction_request, &seed)
+            .await?;
+        let visible_tip = self.inner.storage.find_visible_tip().await?;
+        let (tx_id, tx_expiry_height) = self
+            .submit_and_record_pending(
+                SubmissionContext {
+                    operation: "send_payment_request.submit",
+                    submitter: plan.submitter,
+                    account_id: plan.account_id,
+                    visible_tip,
+                    idempotency: &plan.idempotency,
+                },
+                vec![prepared],
+            )
+            .await?;
+
+        Ok(SendOutcome {
+            signed: SignedPczt {
+                tx_id,
+                fee_zat: Zatoshis::zero(),
+                tx_expiry_height,
+            },
+            broadcast: BroadcastOutcome {
+                tx_id,
                 broadcast_at_height: visible_tip.unwrap_or_else(|| BlockHeight::from(0)),
             },
         })
@@ -1152,6 +1455,49 @@ impl<'submitter> ShieldTransparentPlan<'submitter> {
     }
 }
 
+/// Inputs to [`Wallet::send_payment_request`].
+#[non_exhaustive]
+pub struct SendPaymentRequestPlan<'submitter> {
+    /// Account that funds the payments.
+    pub account_id: AccountId,
+    /// Caller-supplied idempotency key for the whole request.
+    pub idempotency: IdempotencyKey,
+    /// Payments to make, all in one transaction.
+    pub payment_request: PaymentRequest,
+    /// Submitter that delivers the signed transaction.
+    pub submitter: &'submitter dyn Submitter,
+}
+
+impl<'submitter> SendPaymentRequestPlan<'submitter> {
+    /// Constructs a ZIP-317 conventional-fee plan that pays `payment_request`.
+    #[must_use]
+    pub const fn new(
+        account_id: AccountId,
+        idempotency: IdempotencyKey,
+        payment_request: PaymentRequest,
+        submitter: &'submitter dyn Submitter,
+    ) -> Self {
+        Self {
+            account_id,
+            idempotency,
+            payment_request,
+            submitter,
+        }
+    }
+}
+
+impl std::fmt::Debug for SendPaymentRequestPlan<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SendPaymentRequestPlan")
+            .field("account_id", &self.account_id)
+            .field("idempotency", &self.idempotency)
+            .field("network", &self.payment_request.network())
+            .field("payment_count", &self.payment_request.payments().len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'submitter> SendPaymentPlan<'submitter> {
     /// Constructs a ZIP-317 conventional-fee send plan with no memo.
     #[must_use]
@@ -1235,13 +1581,7 @@ fn is_transparent_only_unified_address(recipient: &PaymentRecipient) -> bool {
     encoded
         .parse::<zcash_address::ZcashAddress>()
         .ok()
-        .and_then(|address| {
-            address
-                .convert_if_network::<zcash_keys::address::Address>(
-                    zcash_protocol::consensus::Parameters::network_type(&network.to_parameters()),
-                )
-                .ok()
-        })
+        .and_then(|address| address_on_network(address, *network).ok())
         .is_some_and(|address| {
             matches!(
                 address,
@@ -1249,6 +1589,89 @@ fn is_transparent_only_unified_address(recipient: &PaymentRecipient) -> bool {
                     if !unified.has_orchard() && !unified.has_sapling()
             )
         })
+}
+
+/// Checks every payment of `request` and builds the upstream request that pays them.
+fn zip321_transaction_request(
+    request: &PaymentRequest,
+    wallet_network: Network,
+) -> Result<zip321::TransactionRequest, WalletError> {
+    if request.network() != wallet_network {
+        return Err(WalletError::NetworkMismatch {
+            storage: wallet_network,
+            requested: request.network(),
+        });
+    }
+    if request.payments().is_empty() {
+        return Err(WalletError::PaymentRequestRejected {
+            payment_index: None,
+            kind: PaymentRequestRejectionKind::NoPayments,
+        });
+    }
+    let payments = request
+        .payments()
+        .iter()
+        .enumerate()
+        .map(|(payment_index, payment)| {
+            checked_zip321_payment(payment, wallet_network).map_err(|kind| {
+                WalletError::PaymentRequestRejected {
+                    payment_index: Some(payment_index),
+                    kind,
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, WalletError>>()?;
+    let total_zat = request
+        .payments()
+        .iter()
+        .try_fold(0_u64, |sum_zat, payment| {
+            sum_zat.checked_add(payment.amount.as_u64())
+        });
+    if total_zat.is_none_or(|sum_zat| Zatoshis::try_from(sum_zat).is_err()) {
+        return Err(WalletError::PaymentRequestRejected {
+            payment_index: None,
+            kind: PaymentRequestRejectionKind::TotalOverflow,
+        });
+    }
+    zip321::TransactionRequest::new(payments).map_err(|err| {
+        WalletError::PaymentRequestParseFailed {
+            reason: err.to_string(),
+        }
+    })
+}
+
+/// Decodes one payment's recipient on `network` and checks it can be paid in the request's
+/// single transaction.
+fn checked_zip321_payment(
+    payment: &ParsedPayment,
+    network: Network,
+) -> Result<zip321::Payment, PaymentRequestRejectionKind> {
+    use zcash_keys::address::Address;
+    let (address, decoded) = checked_recipient(&payment.recipient, network)?;
+    if matches!(decoded, Address::Tex(_)) {
+        return Err(PaymentRequestRejectionKind::TexRecipient);
+    }
+    if payment.amount.as_u64() == 0 {
+        return Err(PaymentRequestRejectionKind::ZeroAmount);
+    }
+    let memo = match &payment.memo {
+        None | Some(Memo::Empty) => None,
+        Some(_) if !address.can_receive_memo() => {
+            return Err(PaymentRequestRejectionKind::MemoOnTransparentRecipient);
+        }
+        Some(memo) => Some(MemoBytes::from(memo)),
+    };
+    let amount = zcash_protocol::value::Zatoshis::from_u64(payment.amount.as_u64())
+        .map_err(|_| PaymentRequestRejectionKind::TotalOverflow)?;
+    zip321::Payment::new(address, Some(amount), memo, None, None, vec![]).map_err(|err| match err {
+        zip321::PaymentError::TransparentMemo => {
+            PaymentRequestRejectionKind::MemoOnTransparentRecipient
+        }
+        zip321::PaymentError::ZeroValuedTransparentOutput => {
+            PaymentRequestRejectionKind::ZeroAmount
+        }
+        zip321::PaymentError::SproutAddress => PaymentRequestRejectionKind::RecipientMalformed,
+    })
 }
 
 fn validate_non_zero(amount_zat: Zatoshis) -> Result<(), WalletError> {
@@ -1314,17 +1737,26 @@ mod tests {
     }
 
     #[test]
-    fn classify_recipient_recognizes_testnet_sapling_address() {
+    fn recipient_on_network_recognizes_testnet_sapling_address() {
         let encoded = "ztestsapling12p79hg7sffq7j2ukmpur208cyy7cxdr4mkwnn8eh09w3hgnysv6dmtwuwy8z7e6lvgmngrxeh6g";
-        let recipient = classify_recipient(encoded, Network::Testnet);
+        let recipient = recipient_from_encoding(encoded, Network::Testnet);
 
         assert!(matches!(
             recipient,
-            PaymentRecipient::SaplingAddress {
+            Ok(PaymentRecipient::SaplingAddress {
                 encoded: recipient_encoded,
                 network: Network::Testnet,
-            } if recipient_encoded == encoded
+            }) if recipient_encoded == encoded
         ));
+    }
+
+    fn recipient_from_encoding(
+        encoded: &str,
+        network: Network,
+    ) -> Result<PaymentRecipient, PaymentRequestRejectionKind> {
+        let address = zcash_address::ZcashAddress::try_from_encoded(encoded)
+            .map_err(|_| PaymentRequestRejectionKind::RecipientMalformed)?;
+        recipient_on_network(&address, network)
     }
 
     fn golden_ufvk(
@@ -1369,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_recipient_recognizes_revision_2_unified_addresses() -> Result<(), WalletError> {
+    fn recipient_on_network_recognizes_revision_2_unified_addresses() -> Result<(), WalletError> {
         use zcash_keys::keys::UnifiedAddressRequest;
         for (network, shielded_hrp, transparent_hrp) in [
             (Network::Mainnet, "zu1", "tu1"),
@@ -1391,8 +1823,8 @@ mod tests {
             );
             for encoded in [shielded, with_transparent] {
                 assert!(matches!(
-                    classify_recipient(&encoded, network),
-                    PaymentRecipient::UnifiedAddress { encoded: classified, .. }
+                    recipient_from_encoding(&encoded, network),
+                    Ok(PaymentRecipient::UnifiedAddress { encoded: classified, .. })
                         if classified == encoded
                 ));
             }
@@ -1584,6 +2016,481 @@ mod tests {
         let regenerated_uri = parsed.to_uri()?;
         assert!(regenerated_uri.starts_with("zcash:"));
         Ok(())
+    }
+
+    mod payment_request_checks {
+        use zcash_transparent::address::TransparentAddress;
+
+        use super::*;
+
+        fn sapling() -> Result<PaymentRecipient, WalletError> {
+            let ufvk = golden_ufvk(regtest())?;
+            let sapling_key =
+                ufvk.sapling()
+                    .ok_or_else(|| WalletError::PaymentRequestParseFailed {
+                        reason: "no Sapling key".into(),
+                    })?;
+            let (_, address) = sapling_key.default_address();
+            Ok(PaymentRecipient::SaplingAddress {
+                encoded: zcash_keys::address::Address::from(address)
+                    .encode(&regtest().to_parameters()),
+                network: regtest(),
+            })
+        }
+
+        fn transparent() -> PaymentRecipient {
+            PaymentRecipient::TransparentAddress {
+                encoded: zcash_keys::address::Address::Transparent(
+                    TransparentAddress::PublicKeyHash([0x11; 20]),
+                )
+                .encode(&regtest().to_parameters()),
+                network: regtest(),
+            }
+        }
+
+        fn tex() -> PaymentRecipient {
+            PaymentRecipient::TexAddress {
+                encoded: zcash_keys::address::Address::Tex([0x11; 20])
+                    .encode(&regtest().to_parameters()),
+                network: regtest(),
+            }
+        }
+
+        fn zat(zat: u64) -> Zatoshis {
+            Zatoshis::try_from(zat).unwrap_or(Zatoshis::MAX)
+        }
+
+        fn text_memo() -> Result<Memo, WalletError> {
+            Memo::from_bytes(b"invoice 7").map_err(|err| WalletError::PaymentRequestParseFailed {
+                reason: err.to_string(),
+            })
+        }
+
+        fn rejection_of(
+            payments: Vec<ParsedPayment>,
+        ) -> Option<(Option<usize>, PaymentRequestRejectionKind)> {
+            let request = PaymentRequest {
+                payments,
+                network: regtest(),
+            };
+            if let Err(WalletError::PaymentRequestRejected {
+                payment_index,
+                kind,
+            }) = zip321_transaction_request(&request, regtest())
+            {
+                Some((payment_index, kind))
+            } else {
+                None
+            }
+        }
+
+        #[test]
+        fn a_valid_request_keeps_every_payment_in_order() -> Result<(), WalletError> {
+            let request = PaymentRequest::from_payments(
+                vec![
+                    ParsedPayment::new(transparent(), zat(1_000)).with_memo(Memo::Empty),
+                    ParsedPayment::new(sapling()?, zat(2_000)).with_memo(text_memo()?),
+                ],
+                regtest(),
+            )?;
+            let upstream = zip321_transaction_request(&request, regtest())?;
+            let payments: Vec<_> = upstream.payments().values().collect();
+            assert_eq!(payments.len(), 2);
+            assert_eq!(
+                payments
+                    .iter()
+                    .map(|payment| payment
+                        .amount()
+                        .map(zcash_protocol::value::Zatoshis::into_u64))
+                    .collect::<Vec<_>>(),
+                vec![Some(1_000), Some(2_000)]
+            );
+            assert!(
+                payments
+                    .first()
+                    .is_some_and(|payment| payment.memo().is_none()),
+                "an empty memo for a transparent recipient is dropped"
+            );
+            assert!(
+                payments
+                    .get(1)
+                    .is_some_and(|payment| payment.memo().is_some())
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_request_for_another_network_is_refused() -> Result<(), WalletError> {
+            let request = PaymentRequest {
+                payments: vec![ParsedPayment::new(sapling()?, zat(1_000))],
+                network: Network::Testnet,
+            };
+            assert!(matches!(
+                zip321_transaction_request(&request, regtest()),
+                Err(WalletError::NetworkMismatch { .. })
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn an_empty_request_is_refused() {
+            assert!(matches!(
+                PaymentRequest::from_payments(Vec::new(), regtest()),
+                Err(WalletError::PaymentRequestRejected {
+                    payment_index: None,
+                    kind: PaymentRequestRejectionKind::NoPayments,
+                })
+            ));
+            assert_eq!(
+                rejection_of(Vec::new()),
+                Some((None, PaymentRequestRejectionKind::NoPayments))
+            );
+        }
+
+        #[test]
+        fn a_recipient_on_another_network_is_refused() -> Result<(), WalletError> {
+            let tagged_for_testnet = PaymentRecipient::SaplingAddress {
+                encoded: sapling()?.encoded().to_owned(),
+                network: Network::Testnet,
+            };
+            assert!(matches!(
+                PaymentRequest::from_payments(
+                    vec![
+                        ParsedPayment::new(sapling()?, zat(1_000)),
+                        ParsedPayment::new(tagged_for_testnet.clone(), zat(1_000)),
+                    ],
+                    regtest(),
+                ),
+                Err(WalletError::PaymentRequestRejected {
+                    payment_index: Some(1),
+                    kind: PaymentRequestRejectionKind::RecipientNetworkMismatch,
+                })
+            ));
+            assert_eq!(
+                rejection_of(vec![ParsedPayment::new(tagged_for_testnet, zat(1_000))]),
+                Some((
+                    Some(0),
+                    PaymentRequestRejectionKind::RecipientNetworkMismatch
+                ))
+            );
+            let encoded_for_mainnet = PaymentRecipient::SaplingAddress {
+                encoded: ROUND_TRIP_SAPLING_ADDRESS.to_owned(),
+                network: regtest(),
+            };
+            assert_eq!(
+                rejection_of(vec![ParsedPayment::new(encoded_for_mainnet, zat(1_000))]),
+                Some((
+                    Some(0),
+                    PaymentRequestRejectionKind::RecipientNetworkMismatch
+                ))
+            );
+            Ok(())
+        }
+
+        fn unified() -> Result<PaymentRecipient, WalletError> {
+            let address = default_address(
+                regtest(),
+                zcash_keys::keys::UnifiedAddressRequest::AllAvailableKeys,
+            )?;
+            Ok(PaymentRecipient::UnifiedAddress {
+                encoded: address.encode(&regtest().to_parameters()),
+                network: regtest(),
+            })
+        }
+
+        /// A real Unified Address with its last character changed, so its checksum fails.
+        fn corrupted_unified() -> Result<PaymentRecipient, WalletError> {
+            let mut encoded = unified()?.encoded().to_owned();
+            let replacement = if encoded.pop() == Some('q') { 'p' } else { 'q' };
+            encoded.push(replacement);
+            Ok(PaymentRecipient::UnifiedAddress {
+                encoded,
+                network: regtest(),
+            })
+        }
+
+        fn sprout_as_sapling() -> PaymentRecipient {
+            PaymentRecipient::SaplingAddress {
+                encoded: <zcash_address::ZcashAddress as zcash_address::ToAddress>::from_sprout(
+                    zcash_protocol::consensus::NetworkType::Test,
+                    [0x33; 64],
+                )
+                .encode(),
+                network: regtest(),
+            }
+        }
+
+        fn uri_of(recipients: &[&PaymentRecipient]) -> String {
+            let params = recipients
+                .iter()
+                .enumerate()
+                .map(|(index, recipient)| {
+                    let suffix = if index == 0 {
+                        String::new()
+                    } else {
+                        format!(".{index}")
+                    };
+                    format!(
+                        "address{suffix}={}&amount{suffix}=0.0001",
+                        recipient.encoded()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            format!("zcash:?{params}")
+        }
+
+        fn rejection_from_payments(
+            recipients: Vec<PaymentRecipient>,
+        ) -> Option<(Option<usize>, PaymentRequestRejectionKind)> {
+            let payments = recipients
+                .into_iter()
+                .map(|recipient| ParsedPayment::new(recipient, zat(1_000)))
+                .collect();
+            if let Err(WalletError::PaymentRequestRejected {
+                payment_index,
+                kind,
+            }) = PaymentRequest::from_payments(payments, regtest())
+            {
+                Some((payment_index, kind))
+            } else {
+                None
+            }
+        }
+
+        #[test]
+        fn a_recipient_that_is_not_its_declared_kind_is_refused() -> Result<(), WalletError> {
+            let sapling_as_transparent = PaymentRecipient::TransparentAddress {
+                encoded: sapling()?.encoded().to_owned(),
+                network: regtest(),
+            };
+            for recipient in [
+                sapling_as_transparent,
+                corrupted_unified()?,
+                sprout_as_sapling(),
+            ] {
+                assert_eq!(
+                    rejection_of(vec![ParsedPayment::new(recipient.clone(), zat(1_000))]),
+                    Some((Some(0), PaymentRequestRejectionKind::RecipientMalformed))
+                );
+                assert_eq!(
+                    rejection_from_payments(vec![sapling()?, recipient]),
+                    Some((Some(1), PaymentRequestRejectionKind::RecipientMalformed))
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_typed_recipient_encoded_for_another_network_is_refused() -> Result<(), WalletError> {
+            let mainnet_as_regtest = PaymentRecipient::SaplingAddress {
+                encoded: ROUND_TRIP_SAPLING_ADDRESS.to_owned(),
+                network: regtest(),
+            };
+            assert_eq!(
+                rejection_from_payments(vec![sapling()?, transparent(), mainnet_as_regtest]),
+                Some((
+                    Some(2),
+                    PaymentRequestRejectionKind::RecipientNetworkMismatch
+                ))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_regtest_request_accepts_every_regtest_recipient_kind() -> Result<(), WalletError> {
+            let recipients = [unified()?, sapling()?, transparent(), tex()];
+            let typed = PaymentRequest::from_payments(
+                recipients
+                    .iter()
+                    .map(|recipient| ParsedPayment::new(recipient.clone(), zat(10_000)))
+                    .collect(),
+                regtest(),
+            )?;
+            let parsed = PaymentRequest::from_uri(&typed.to_uri()?, regtest())?;
+            assert_eq!(
+                parsed
+                    .payments()
+                    .iter()
+                    .map(|payment| &payment.recipient)
+                    .collect::<Vec<_>>(),
+                recipients.iter().collect::<Vec<_>>()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_uri_recipient_encoded_for_another_network_is_refused_at_its_index()
+        -> Result<(), WalletError> {
+            let mainnet_sapling = PaymentRecipient::SaplingAddress {
+                encoded: ROUND_TRIP_SAPLING_ADDRESS.to_owned(),
+                network: Network::Mainnet,
+            };
+            let uri = uri_of(&[&sapling()?, &transparent(), &mainnet_sapling]);
+            assert!(matches!(
+                PaymentRequest::from_uri(&uri, regtest()),
+                Err(WalletError::PaymentRequestRejected {
+                    payment_index: Some(2),
+                    kind: PaymentRequestRejectionKind::RecipientNetworkMismatch,
+                })
+            ));
+            let regtest_sapling = uri_of(&[&sapling()?]);
+            for network in [Network::Mainnet, Network::Testnet] {
+                assert!(matches!(
+                    PaymentRequest::from_uri(&regtest_sapling, network),
+                    Err(WalletError::PaymentRequestRejected {
+                        payment_index: Some(0),
+                        kind: PaymentRequestRejectionKind::RecipientNetworkMismatch,
+                    })
+                ));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_transparent_recipient_uses_the_encoding_testnet_and_regtest_share() {
+            let shared = uri_of(&[&transparent()]);
+            for network in [Network::Testnet, regtest()] {
+                assert!(matches!(
+                    PaymentRequest::from_uri(&shared, network).map(|request| request
+                        .payments()
+                        .first()
+                        .map(|payment| payment.recipient.clone())),
+                    Ok(Some(PaymentRecipient::TransparentAddress { network: tagged, .. }))
+                        if tagged == network
+                ));
+            }
+            assert!(matches!(
+                PaymentRequest::from_uri(&shared, Network::Mainnet),
+                Err(WalletError::PaymentRequestRejected {
+                    payment_index: Some(0),
+                    kind: PaymentRequestRejectionKind::RecipientNetworkMismatch,
+                })
+            ));
+        }
+
+        #[test]
+        fn a_tex_only_uri_parses_but_cannot_be_paid_as_a_batch() -> Result<(), WalletError> {
+            let request = PaymentRequest::from_uri(&uri_of(&[&tex()]), regtest())?;
+            assert!(
+                request
+                    .payments()
+                    .first()
+                    .is_some_and(|payment| payment.recipient.is_tex())
+            );
+            assert!(matches!(
+                zip321_transaction_request(&request, regtest()),
+                Err(WalletError::PaymentRequestRejected {
+                    payment_index: Some(0),
+                    kind: PaymentRequestRejectionKind::TexRecipient,
+                })
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn a_malformed_uri_error_does_not_echo_the_uri() -> Result<(), WalletError> {
+            let corrupted = corrupted_unified()?;
+            let outcome = PaymentRequest::from_uri(&uri_of(&[&corrupted]), regtest());
+            assert!(matches!(
+                &outcome,
+                Err(WalletError::PaymentRequestParseFailed { reason })
+                    if !reason.contains(corrupted.encoded())
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn a_request_debug_names_no_recipient_memo_or_label() -> Result<(), WalletError> {
+            let recipient = sapling()?;
+            let mut payment =
+                ParsedPayment::new(recipient.clone(), zat(1_000)).with_memo(text_memo()?);
+            payment.label = Some("payroll label".to_owned());
+            let request = PaymentRequest::from_payments(vec![payment], regtest())?;
+            for rendered in [format!("{request:?}"), format!("{:?}", request.payments())] {
+                assert!(!rendered.contains(recipient.encoded()), "{rendered}");
+                assert!(!rendered.contains("invoice 7"), "{rendered}");
+                assert!(!rendered.contains("payroll label"), "{rendered}");
+            }
+            assert!(format!("{request:?}").contains("payment_count: 1"));
+            Ok(())
+        }
+
+        #[test]
+        fn a_tex_recipient_is_refused() -> Result<(), WalletError> {
+            assert_eq!(
+                rejection_of(vec![
+                    ParsedPayment::new(sapling()?, zat(1_000)),
+                    ParsedPayment::new(tex(), zat(1_000)),
+                ]),
+                Some((Some(1), PaymentRequestRejectionKind::TexRecipient))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_zero_amount_is_refused() -> Result<(), WalletError> {
+            assert_eq!(
+                rejection_of(vec![
+                    ParsedPayment::new(transparent(), zat(1_000)),
+                    ParsedPayment::new(sapling()?, Zatoshis::zero()),
+                ]),
+                Some((Some(1), PaymentRequestRejectionKind::ZeroAmount))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_memo_for_a_transparent_recipient_is_refused() -> Result<(), WalletError> {
+            assert_eq!(
+                rejection_of(vec![
+                    ParsedPayment::new(transparent(), zat(1_000)).with_memo(text_memo()?)
+                ]),
+                Some((
+                    Some(0),
+                    PaymentRequestRejectionKind::MemoOnTransparentRecipient
+                ))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn amounts_beyond_max_money_are_refused() -> Result<(), WalletError> {
+            assert_eq!(
+                rejection_of(vec![
+                    ParsedPayment::new(sapling()?, Zatoshis::MAX),
+                    ParsedPayment::new(transparent(), zat(1)),
+                ]),
+                Some((None, PaymentRequestRejectionKind::TotalOverflow))
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn a_send_plan_debug_names_no_recipient_or_memo() -> Result<(), WalletError> {
+            let recipient = sapling()?;
+            let request = PaymentRequest::from_payments(
+                vec![ParsedPayment::new(recipient.clone(), zat(1_000)).with_memo(text_memo()?)],
+                regtest(),
+            )?;
+            let submitter = zally_testkit::MockSubmitter::accepting(regtest());
+            let idempotency = IdempotencyKey::try_from("payout-batch-0001").map_err(|err| {
+                WalletError::PaymentRequestParseFailed {
+                    reason: err.to_string(),
+                }
+            })?;
+            let plan = SendPaymentRequestPlan::new(
+                AccountId::from_uuid(uuid::Uuid::nil()),
+                idempotency,
+                request,
+                &submitter,
+            );
+            let rendered = format!("{plan:?}");
+            assert!(rendered.contains("payment_count: 1"));
+            assert!(!rendered.contains(recipient.encoded()));
+            assert!(!rendered.contains("invoice 7"));
+            Ok(())
+        }
     }
 
     #[allow(

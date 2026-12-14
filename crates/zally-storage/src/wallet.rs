@@ -32,6 +32,7 @@ pub struct ChainTips {
 }
 use zally_keys::{SeedMaterial, Ufvk};
 use zcash_client_backend::data_api::scanning::ScanRange;
+use zcash_client_backend::zip321::TransactionRequest;
 use zcash_keys::address::UnifiedAddress;
 use zcash_protocol::ShieldedPool;
 
@@ -926,6 +927,53 @@ pub trait WalletStorage: Send + Sync + 'static {
         &self,
         request: ProposalPaymentRequest,
     ) -> Result<ProposalSummary, StorageError>;
+
+    /// Builds a ZIP-317 conventional-fee proposal that pays every payment of `request` from
+    /// `account_id` in one transaction, and summarizes it.
+    ///
+    /// Selects inputs as [`Self::propose_payment`] does. The summary's `total_zat` is the sum
+    /// of the payment amounts, `fee_zat` the fee of that one transaction, and `output_count`
+    /// the number of payments. Refuses a request librustzcash can only pay with more than one
+    /// transaction, such as one paying a ZIP 320 TEX address, and one whose transaction
+    /// exceeds a ZIP 218 limit. Storage retains no proposal state between calls.
+    ///
+    /// The default implementation returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `not_retryable` on insufficient balance, an invalid recipient, or a request that needs
+    /// more than one transaction; `retryable` on transient I/O.
+    async fn propose_payments(
+        &self,
+        _account_id: AccountId,
+        _request: TransactionRequest,
+    ) -> Result<ProposalSummary, StorageError> {
+        Err(StorageError::OperationUnsupported {
+            operation: "propose_payments",
+        })
+    }
+
+    /// Builds, signs, and stores the one transaction that pays every payment of `request`
+    /// from `account_id`, and returns it ready to broadcast.
+    ///
+    /// Builds the proposal of [`Self::propose_payments`] with its inputs locked, as
+    /// [`Self::prepare_payment`] does, and releases the locks on any failure. A request that
+    /// needs more than one transaction or exceeds a ZIP 218 limit is refused before a
+    /// transaction is created, so nothing is stored for it.
+    ///
+    /// The default implementation returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `not_retryable` on insufficient balance, an invalid recipient, or a request that needs
+    /// more than one transaction; `requires_operator` on missing Sapling parameters;
+    /// `retryable` on transient I/O and on inputs a concurrent proposal locked.
+    async fn prepare_payments(
+        &self,
+        _account_id: AccountId,
+        _request: TransactionRequest,
+        _seed: &SeedMaterial,
+    ) -> Result<PreparedTransaction, StorageError> {
+        Err(StorageError::OperationUnsupported {
+            operation: "prepare_payments",
+        })
+    }
 
     /// Builds an unsigned PCZT (raw bytes) for `request` by composing
     /// `propose_standard_transfer_to_address` and

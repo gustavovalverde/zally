@@ -12,6 +12,7 @@ This documentation set defines Zally's product scope, library boundaries, and na
 - [ADR-0001: Workspace crate boundaries](adrs/0001-workspace-crate-boundaries.md)
 - [ADR-0007: Incubate ZIP-311 payment disclosures in Zally](adrs/0007-payment-disclosure-incubation.md)
 - [ADR-0008: Seed-free UFVK wallets](adrs/0008-seed-free-ufvk-wallets.md)
+- [ADR-0009: Pay a ZIP-321 payment request in one transaction](adrs/0009-one-transaction-payment-requests.md)
 - [ADR-0010: Account transaction history](adrs/0010-account-transaction-history.md)
 - [ADR-0011: Retrieve shielded receive memos only on request](adrs/0011-shielded-receive-memo-retrieval.md)
 - [ADR-0012: Mempool snapshots and events](adrs/0012-mempool-read-boundary.md)

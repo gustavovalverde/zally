@@ -167,6 +167,15 @@ pub(crate) async fn funded_chain_with_gap_limit(
     pre_funding_tip: u32,
     gap_limit: TransparentGapLimit,
 ) -> Result<FundedChain, FixtureError> {
+    funded_chain_worth(pre_funding_tip, gap_limit, TRANSPARENT_UTXO_ZAT).await
+}
+
+/// Same as [`funded_chain_with_gap_limit`], shielding a transparent UTXO worth `funding_zat`.
+pub(crate) async fn funded_chain_worth(
+    pre_funding_tip: u32,
+    gap_limit: TransparentGapLimit,
+    funding_zat: u64,
+) -> Result<FundedChain, FixtureError> {
     let base = chain_wallet_with_gap_limit(
         pre_funding_tip.saturating_sub(100),
         WalletOptions::default(),
@@ -179,7 +188,7 @@ pub(crate) async fn funded_chain_with_gap_limit(
     base.chain_handle
         .advance_tip(BlockHeight::from(pre_funding_tip));
     sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
-    record_transparent_utxo(&base, TRANSPARENT_FUNDING_TX_ID).await?;
+    record_transparent_utxo_worth(&base, TRANSPARENT_FUNDING_TX_ID, 1, funding_zat).await?;
 
     let submitter = Arc::new(transaction_id_submitter(base.network));
     let shielding_key = IdempotencyKey::try_from(SHIELDING_KEY.to_owned())
@@ -235,6 +244,16 @@ pub(crate) async fn record_transparent_utxo_at(
     funding_tx_id: [u8; 32],
     mined_height: u32,
 ) -> Result<Vec<u8>, FixtureError> {
+    record_transparent_utxo_worth(base, funding_tx_id, mined_height, TRANSPARENT_UTXO_ZAT).await
+}
+
+/// Same as [`record_transparent_utxo_at`], for an output worth `value_zat`.
+pub(crate) async fn record_transparent_utxo_worth(
+    base: &ChainWallet,
+    funding_tx_id: [u8; 32],
+    mined_height: u32,
+    value_zat: u64,
+) -> Result<Vec<u8>, FixtureError> {
     let address = base
         .storage
         .derive_next_address_with_transparent(base.account_id)
@@ -244,7 +263,7 @@ pub(crate) async fn record_transparent_utxo_at(
     ))?;
     let script_pub_key_bytes = Script::from(transparent.script()).0.0;
     let tx_id = TxId::from_bytes(funding_tx_id);
-    let value_zat = zatoshis(TRANSPARENT_UTXO_ZAT)?;
+    let value_zat = zatoshis(value_zat)?;
     let mined_height = BlockHeight::from(mined_height);
     base.chain_handle.serve_transparent_utxos(
         script_pub_key_bytes.clone(),

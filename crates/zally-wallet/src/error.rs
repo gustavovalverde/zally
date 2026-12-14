@@ -499,6 +499,23 @@ pub enum WalletError {
         /// Underlying join-error description.
         reason: String,
     },
+
+    /// A payment request cannot be paid as given in one transaction.
+    ///
+    /// Returned by [`crate::Wallet::propose_payment_request`],
+    /// [`crate::Wallet::send_payment_request`], [`crate::PaymentRequest::from_payments`], and
+    /// [`crate::PaymentRequest::from_uri`] before the wallet reads its notes, unseals its seed,
+    /// or records anything.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: the caller must change the request.
+    #[error("payment request rejected ({kind:?}) at payment {payment_index:?}")]
+    PaymentRequestRejected {
+        /// Position of the offending payment in [`crate::PaymentRequest::payments`], or `None`
+        /// when the request as a whole is at fault.
+        payment_index: Option<usize>,
+        /// What is wrong with the request.
+        kind: PaymentRequestRejectionKind,
+    },
 }
 
 impl WalletError {
@@ -540,6 +557,7 @@ impl WalletError {
             | Self::ShieldedInputsOnTexRecipient
             | Self::InsufficientBalance { .. }
             | Self::PaymentRequestParseFailed { .. }
+            | Self::PaymentRequestRejected { .. }
             | Self::SubmissionRejected { .. }
             | Self::TransactionUnmineable { .. }
             | Self::PaymentDisclosureSourceMissing { .. }
@@ -560,6 +578,32 @@ impl WalletError {
     pub fn is_retryable(&self) -> bool {
         self.posture().allows_retry()
     }
+}
+
+/// Why a payment request cannot be paid as given in one transaction.
+///
+/// Carried by [`WalletError::PaymentRequestRejected`]. Every kind is
+/// [`FailurePosture::NotRetryable`]: the same request fails the same way.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum PaymentRequestRejectionKind {
+    /// The request carries no payments.
+    NoPayments,
+    /// The payment amounts add up to more than `MAX_MONEY` (21,000,000 ZEC).
+    TotalOverflow,
+    /// A payment's amount is zero.
+    ZeroAmount,
+    /// A recipient address belongs to another network than the request's.
+    RecipientNetworkMismatch,
+    /// A recipient's encoded address does not decode, or decodes as another kind of address
+    /// than its [`zally_core::PaymentRecipient`] variant names.
+    RecipientMalformed,
+    /// A payment carries a memo for a recipient that can only be paid transparently
+    /// (ZIP-302), including a Unified Address whose only receiver is transparent.
+    MemoOnTransparentRecipient,
+    /// A recipient is a ZIP 320 TEX address. Paying one takes two transactions, and a payment
+    /// request is paid by one; pay it with [`crate::Wallet::send_payment`] instead.
+    TexRecipient,
 }
 
 /// Maps the two-state retry posture exposed by boundary errors that still expose
@@ -633,6 +677,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one entry per WalletError variant keeps the posture check exhaustive"
+    )]
     fn wallet_error_posture_match_complete() {
         let variants = [
             WalletError::Sealing(SealingError::NoSealedSeed),
@@ -709,6 +757,10 @@ mod tests {
                 source: Box::new(WalletError::AccountNotFound),
             },
             WalletError::SyncDriverFailed { reason: "x".into() },
+            WalletError::PaymentRequestRejected {
+                payment_index: Some(0),
+                kind: PaymentRequestRejectionKind::TexRecipient,
+            },
         ];
         for e in variants {
             let _ = e.posture();
@@ -789,6 +841,23 @@ mod tests {
         assert_eq!(unverified.posture(), FailurePosture::RequiresOperator);
         let blocking = WalletError::BlockingTaskFailed { reason: "x".into() };
         assert_eq!(blocking.posture(), FailurePosture::RequiresOperator);
+    }
+
+    #[test]
+    fn a_rejected_payment_request_is_not_retryable() {
+        let err = WalletError::PaymentRequestRejected {
+            payment_index: None,
+            kind: PaymentRequestRejectionKind::NoPayments,
+        };
+        assert_eq!(err.posture(), FailurePosture::NotRetryable);
+    }
+
+    #[test]
+    fn an_unsupported_storage_operation_requires_operator() {
+        let err = WalletError::from(StorageError::OperationUnsupported {
+            operation: "prepare_payments",
+        });
+        assert_eq!(err.posture(), FailurePosture::RequiresOperator);
     }
 
     #[test]
