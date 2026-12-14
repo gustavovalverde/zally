@@ -8,7 +8,7 @@ Use this procedure to move a chosen amount to a verified receiver while the wall
 
 1. Sync the source wallet. Verify the destination address and network independently and agree on the amount and maximum fee with the signer.
 2. Arrange for the wallet to be the sole broadcaster. Redaction preserves any existing proofs and signatures. Export the unsigned proposal before proving it. The wallet refuses to export an unsigned Sapling spend that already has a proof.
-3. Keep the original PCZT in protected storage until submission or abandonment. The wallet needs its lock-owner token and proposal metadata. Losing the original can leave the inputs locked.
+3. Keep the original PCZT in protected storage until submission or abandonment. The wallet needs its lock-owner token and proposal metadata. If you lose the original, the inputs stay locked until the PCZT expires, and for at least 100 blocks after it was created.
 
 A wallet opened from a full viewing key can prove Orchard and Ironwood payments. If any Sapling spend or output needs a proof, the prover rebuilds the entire Sapling bundle's proofs. Check that the original has every Sapling spend's proof-generation key, or arrange for a trusted prover to complete the bundle. Keep the original until submission succeeds or you abandon the proposal.
 

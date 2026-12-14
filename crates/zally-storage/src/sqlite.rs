@@ -33,6 +33,7 @@ use zally_core::{
 use zally_keys::{KeyDerivationError, SeedMaterial, Ufvk, derive_ufvk};
 use zcash_address::unified::Revision;
 use zcash_client_backend::data_api::chain::{ChainState, CommitmentTreeRoot};
+use zcash_client_backend::data_api::locking::LockError;
 use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_client_backend::data_api::wallet::{
     ConfirmationsPolicy, LockRequest, SpendingKeys,
@@ -2344,6 +2345,12 @@ impl WalletStorage for Sqlite {
                         zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
                     )
                     .map_err(|err| classify_proposal_build_error(&err))?;
+                    lock_proposal_inputs_while_pczt_mineable(
+                        db,
+                        &proposal,
+                        lock_owner,
+                        *pczt.global().expiry_height(),
+                    )?;
                     let pczt = pczt::roles::updater::Updater::new(pczt)
                         .update_global_with(|mut global| {
                             global.set_proprietary(
@@ -5690,6 +5697,58 @@ fn proposal_input_refs<FeeRuleT, NoteRefT>(
                 }))
         })
         .collect()
+}
+
+/// Extends the proposal's input locks to the PCZT's expiry height when the PCZT can be mined
+/// after the proposal's lock window ends.
+///
+/// An external signer can hold the PCZT for as long as it is mineable, and a lock that ends
+/// earlier lets another proposal select the same inputs. Same-owner relocking updates the
+/// upstream lock in place. A zero expiry height never expires, so no finite lock covers it.
+fn lock_proposal_inputs_while_pczt_mineable<FeeRuleT, NoteRefT>(
+    db: &mut Db,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRefT>,
+    lock_owner: LockOwner,
+    pczt_expiry_height: u32,
+) -> Result<(), StorageError> {
+    if pczt_expiry_height == 0 {
+        return Err(StorageError::ProposalRejected {
+            kind: ProposalRejectionKind::Other,
+            reason: "a PCZT with expiry height 0 never expires, so its inputs cannot stay \
+                     locked while it can be mined"
+                .to_owned(),
+        });
+    }
+    let pczt_expiry_height = zcash_protocol::consensus::BlockHeight::from(pczt_expiry_height);
+    let proposal_lock_expiry_height =
+        zcash_protocol::consensus::BlockHeight::from(proposal.min_target_height())
+            + PROPOSAL_INPUT_LOCK_BLOCKS;
+    if pczt_expiry_height <= proposal_lock_expiry_height {
+        return Ok(());
+    }
+    db.lock_outputs(
+        &proposal_input_refs(proposal),
+        lock_owner,
+        pczt_expiry_height,
+    )
+    .map(|_| ())
+    .map_err(|err| {
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "the error is non_exhaustive; variants without a typed kind are Other"
+        )]
+        match err {
+            LockError::LockFailure(output) => StorageError::ProposalRejected {
+                kind: ProposalRejectionKind::InputsLocked,
+                reason: format!("extending the PCZT input lock failed at {output:?}"),
+            },
+            LockError::Storage(err) => map_sqlite_error(&err),
+            other => StorageError::ProposalRejected {
+                kind: ProposalRejectionKind::Other,
+                reason: format!("extending the PCZT input lock failed: {other:?}"),
+            },
+        }
+    })
 }
 
 fn release_proposal_inputs_after_failure<T, FeeRuleT, NoteRefT>(
