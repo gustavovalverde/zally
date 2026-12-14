@@ -139,26 +139,25 @@ async fn exported_ufvk_tracks_the_funded_account_and_refuses_local_spending()
         .await?;
     assert!(address.has_orchard());
 
+    assert_can_preview_without_signing(
+        &replica,
+        base.network,
+        address.encode(&base.network.to_parameters()),
+    )
+    .await?;
     assert_local_spending_is_refused(&funded, &replica).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_ufvk_wallet_previews_a_payment_request_but_cannot_send_it() -> Result<(), FixtureError> {
-    let funded = funded_chain(PRE_FUNDING_TIP_HEIGHT).await?;
-    let network = funded.base.network;
-    let replica = ufvk_replica(&funded).await?;
+async fn assert_can_preview_without_signing(
+    replica: &UfvkReplica,
+    network: Network,
+    encoded: String,
+) -> Result<(), FixtureError> {
     let submitter = transaction_id_submitter(network);
     let request_key = key("ufvk-request-0001")?;
     let request = PaymentRequest::from_payments(
         vec![ParsedPayment::new(
-            PaymentRecipient::UnifiedAddress {
-                encoded: replica
-                    .wallet
-                    .derive_next_address(replica.account_id)
-                    .await?
-                    .encode(&network.to_parameters()),
-                network,
-            },
+            PaymentRecipient::UnifiedAddress { encoded, network },
             zatoshis(50_000)?,
         )],
         network,

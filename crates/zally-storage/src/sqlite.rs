@@ -2055,36 +2055,15 @@ impl WalletStorage for Sqlite {
                 source_pool,
                 Some(lock_request),
             )?;
-            let build_result = (|| {
-                check_zip218_limits(&params, &proposal)?;
-                ensure_proposal_anchors(db, &proposal)?;
-                let clock = storage_clock();
-                let mut rng = storage_os_rng();
-                let txids = zcash_client_backend::data_api::wallet::create_proposed_transactions::<
-                    Db,
-                    NetworkParameters,
-                    zcash_client_sqlite::error::SqliteClientError,
-                    zcash_client_backend::fees::StandardFeeRule,
-                    std::convert::Infallible,
-                    zcash_client_sqlite::ReceivedNoteId,
-                >(
-                    db,
-                    &params,
-                    &clock,
-                    &mut rng,
-                    &prover,
-                    &prover,
-                    &spending_keys,
-                    zcash_client_backend::wallet::OvkPolicy::Sender,
-                    &proposal,
-                    None,
-                )
-                .map_err(|err| classify_proposal_build_error(&err))?;
-
-                prepared_transactions_with_inputs(db, &txids, &proposal, "created")
-            })();
-
-            release_proposal_inputs_after_failure(db, &proposal, lock_request.owner(), build_result)
+            let built_transactions = check_zip218_limits(&params, &proposal).and_then(|()| {
+                create_payment_transactions(db, &params, &prover, &spending_keys, &proposal)
+            });
+            release_proposal_inputs_after_failure(
+                db,
+                &proposal,
+                lock_request.owner(),
+                built_transactions,
+            )
         })
         .await
     }
@@ -2134,39 +2113,7 @@ impl WalletStorage for Sqlite {
             let built_transaction = (|| {
                 summarize_payments_proposal(&proposal)?;
                 check_zip218_limits(&params, &proposal)?;
-                ensure_proposal_anchors(db, &proposal)?;
-                let clock = storage_clock();
-                let mut rng = storage_os_rng();
-                let txids = zcash_client_backend::data_api::wallet::create_proposed_transactions::<
-                    Db,
-                    NetworkParameters,
-                    zcash_client_sqlite::error::SqliteClientError,
-                    zcash_client_backend::fees::StandardFeeRule,
-                    std::convert::Infallible,
-                    zcash_client_sqlite::ReceivedNoteId,
-                >(
-                    db,
-                    &params,
-                    &clock,
-                    &mut rng,
-                    &prover,
-                    &prover,
-                    &spending_keys,
-                    zcash_client_backend::wallet::OvkPolicy::Sender,
-                    &proposal,
-                    None,
-                )
-                .map_err(|err| classify_proposal_build_error(&err))?;
-
-                let mut prepared =
-                    prepared_transactions_with_inputs(db, &txids, &proposal, "created")?;
-                match (prepared.pop(), prepared.is_empty()) {
-                    (Some(paying), true) => Ok(paying),
-                    _ => Err(StorageError::SqliteFailed {
-                        reason: "a one-step proposal did not create exactly one transaction".into(),
-                        posture: FailurePosture::RequiresOperator,
-                    }),
-                }
+                create_one_transaction(db, &params, &prover, &spending_keys, &proposal)
             })();
 
             release_proposal_inputs_after_failure(
@@ -5354,6 +5301,63 @@ where
         source_pool,
         lock_request,
     )
+}
+
+fn create_payment_transactions(
+    db: &mut Db,
+    params: &NetworkParameters,
+    prover: &zcash_proofs::prover::LocalTxProver,
+    spending_keys: &SpendingKeys,
+    proposal: &zcash_client_backend::proposal::Proposal<
+        StandardFeeRule,
+        zcash_client_sqlite::ReceivedNoteId,
+    >,
+) -> Result<Vec<crate::wallet::PreparedTransaction>, StorageError> {
+    ensure_proposal_anchors(db, proposal)?;
+    let clock = storage_clock();
+    let mut rng = storage_os_rng();
+    let txids = zcash_client_backend::data_api::wallet::create_proposed_transactions::<
+        Db,
+        NetworkParameters,
+        SqliteClientError,
+        StandardFeeRule,
+        std::convert::Infallible,
+        zcash_client_sqlite::ReceivedNoteId,
+    >(
+        db,
+        params,
+        &clock,
+        &mut rng,
+        prover,
+        prover,
+        spending_keys,
+        zcash_client_backend::wallet::OvkPolicy::Sender,
+        proposal,
+        None,
+    )
+    .map_err(|err| classify_proposal_build_error(&err))?;
+
+    prepared_transactions_with_inputs(db, &txids, proposal, "created")
+}
+
+fn create_one_transaction(
+    db: &mut Db,
+    params: &NetworkParameters,
+    prover: &zcash_proofs::prover::LocalTxProver,
+    spending_keys: &SpendingKeys,
+    proposal: &zcash_client_backend::proposal::Proposal<
+        StandardFeeRule,
+        zcash_client_sqlite::ReceivedNoteId,
+    >,
+) -> Result<crate::wallet::PreparedTransaction, StorageError> {
+    let mut prepared = create_payment_transactions(db, params, prover, spending_keys, proposal)?;
+    match (prepared.pop(), prepared.is_empty()) {
+        (Some(paying), true) => Ok(paying),
+        _ => Err(StorageError::SqliteFailed {
+            reason: "a one-step proposal did not create exactly one transaction".into(),
+            posture: FailurePosture::RequiresOperator,
+        }),
+    }
 }
 
 /// Proposes `transaction_request` from `account_uuid` with Zally's ZIP-317 fee rule, change
