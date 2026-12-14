@@ -10,6 +10,8 @@ Use this procedure to move a chosen amount to a verified receiver while the wall
 2. Arrange for the wallet to be the sole broadcaster. Redaction preserves any existing proofs and signatures. Export the unsigned proposal before proving it. The wallet refuses to export an unsigned Sapling spend that already has a proof.
 3. Keep the original PCZT in protected storage until submission or abandonment. The wallet needs its lock-owner token and proposal metadata. Losing the original can leave the inputs locked.
 
+A wallet opened from a full viewing key can prove Orchard and Ironwood transactions and Sapling outputs. A Sapling spend also needs its proof-generation key. If the original lacks that key, arrange for a trusted prover to supply the proof before submission. The signer copy alone omits information needed to complete the transaction.
+
 ## Exchange the proposal and signature
 
 Create a [`ProposalPlan`](../../crates/zally-wallet/src/spend.rs) for the agreed payment. On the wallet host, use [`Redactor`](../../crates/zally-pczt/src/redactor.rs) to make a copy for the signer.
@@ -47,6 +49,7 @@ Record `outcome.tx_id()`. Continue syncing and check for the matching `WalletEve
 | `StorageError::PcztLockOwnerMissing` | The exported copy cannot release the locks. Use the retained original. |
 | `PcztError::NetworkMismatch` or `PcztError::NoMatchingKeys` | Stop and check the network and signing account. Never change a tag to force a match. |
 | `PcztError::UpstreamFailed` while signing a shielded spend | The spend may have inconsistent keys, a missing witness, or incomplete verification fields. Do not sign the copy. Check how it was transferred and export a fresh copy from the retained original. |
+| `WalletError::SpendingKeyUnavailable` during proving | The wallet needs a Sapling spend proof. Keep the original and the signature. Have the authorized prover complete the proof before extraction. |
 | `PcztError::CombineConflict` | Reject the response and verify which proposal the signer authorized. Keep the original until the discrepancy is resolved. |
 | `PcztError::SaplingSpendAlreadyProven` | The PCZT was proven before export. Export the copy from the unproven original, and prove only after combining the response. |
 | `WalletError::BroadcastUnconfirmed` or an interrupted submission | Check the submitted transaction's status and let the wallet reconcile it before attempting another payment. |

@@ -225,6 +225,7 @@ Carried by `WalletError::ShieldedSweepRejected`. Every kind is `not_retryable`: 
 | `SerializeFailed` | `not_retryable` | PCZT or transaction bytes could not be serialized. |
 | `NetworkMismatch` | `requires_operator` | A PCZT's network did not match the configured role network. |
 | `NoMatchingKeys` | `not_retryable` | The supplied seed could not authorize any PCZT spend. |
+| `SaplingProofGenerationKeyMissing` | `not_retryable` | Seed-free proving found a Sapling spend that lacks both its proof and its proof-generation key. Set the key with an Updater, or prove with the seed that controls the spend. |
 | `NotFinalized` | `requires_operator` | Extraction found a PCZT that still lacked required authorizations or proofs. |
 | `CombineConflict` | `not_retryable` | Combining multiple PCZTs found incompatible contents. |
 | `UpstreamFailed` | Carries `is_retryable` | The upstream `pczt` role rejected the operation. |

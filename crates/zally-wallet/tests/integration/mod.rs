@@ -45,6 +45,7 @@ mod pending_transparent_inputs_round_trip;
 mod propose_previews_the_send;
 mod propose_rejects_memo_on_transparent;
 mod propose_rejects_network_mismatch;
+mod prove_pczt_unseals_only_for_sapling_spends;
 mod reserve_hold_round_trip;
 mod reserve_rechecks_spendable_notes;
 mod send_binds_its_key_before_submitting;

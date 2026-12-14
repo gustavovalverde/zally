@@ -1,13 +1,17 @@
 //! `Prover` role: creates Sapling, Orchard, and Ironwood proofs for a PCZT.
 //!
-//! Derives the account-zero ZIP-32 `UnifiedSpendingKey` from the supplied seed so Sapling
-//! proof-generation keys can be inserted before proving. Orchard and Ironwood proof creation
-//! do not require the spending key, but the same single-call surface keeps the in-process
-//! Zally wallet flow ergonomic.
+//! Orchard and Ironwood proofs, and Sapling output proofs, need no spending-key material, so
+//! [`Prover::prove`] creates them without a seed. A Sapling spend proof needs the spend's
+//! proof-generation key: [`Prover::prove_with_seed`] derives it from the account-zero ZIP-32
+//! `UnifiedSpendingKey` before proving.
 
 use std::sync::OnceLock;
 
-use pczt::roles::{prover::Prover as UpstreamProver, updater::Updater};
+use pczt::roles::{
+    prover::Prover as UpstreamProver,
+    updater::Updater,
+    verifier::{SaplingError as SaplingVerifierError, Verifier},
+};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use zally_core::Network;
 use zally_keys::SeedMaterial;
@@ -42,6 +46,29 @@ impl Prover {
         self.network
     }
 
+    /// Creates required Sapling, Orchard, and Ironwood proofs without spending-key material.
+    ///
+    /// Use this on a machine that holds no seed. Orchard, Ironwood, and Sapling output proofs
+    /// need no key. A Sapling spend proof needs the spend's proof-generation key, which this
+    /// method never derives: a Sapling spend that lacks both its proof and its
+    /// proof-generation key fails with [`PcztError::SaplingProofGenerationKeyMissing`] before
+    /// any proof is created. A key removed by a redactor counts as missing. Prove such a PCZT
+    /// with [`Prover::prove_with_seed`] instead.
+    ///
+    /// `requires_operator` when Sapling parameters are unavailable; `not_retryable` when a
+    /// Sapling proof-generation key is missing, the PCZT is malformed, or upstream proof
+    /// creation rejects its contents.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "async surface matches the other zally-pczt role APIs and leaves room for scheduled proof creation"
+    )]
+    pub async fn prove(&self, pczt: PcztBytes) -> Result<PcztBytes, PcztError> {
+        validate_network(&pczt, self.network)?;
+        let pczt = ensure_sapling_proof_generation_keys(pczt.parse()?)?;
+        PcztBytes::from_pczt(create_required_proofs(pczt)?, self.network)
+    }
+
     /// Creates required Sapling, Orchard, and Ironwood proofs using keys derived from `seed`.
     ///
     /// The Sapling proving path needs both Sapling proving parameters and the account's
@@ -70,37 +97,68 @@ impl Prover {
                 })?;
 
         let pczt = add_sapling_proof_generation_keys(pczt.parse()?, &usk)?;
-        let consensus_branch_id = *pczt.global().consensus_branch_id();
-        let mut prover = UpstreamProver::new(pczt);
-        if prover.requires_orchard_proof() {
-            prover = prover
-                .create_orchard_proof(UnwrapErr(SysRng), orchard_proving_key(consensus_branch_id)?)
-                .map_err(|err| PcztError::UpstreamFailed {
-                    reason: format!("orchard proof creation failed: {err:?}"),
-                    is_retryable: false,
-                })?;
-        }
-        if prover.requires_ironwood_proof() {
-            prover = prover
-                .create_ironwood_proof(UnwrapErr(SysRng), ironwood_proving_key())
-                .map_err(|err| PcztError::UpstreamFailed {
-                    reason: format!("ironwood proof creation failed: {err:?}"),
-                    is_retryable: false,
-                })?;
-        }
-        if prover.requires_sapling_proofs() {
-            let sapling_prover =
-                LocalTxProver::with_default_location().ok_or(PcztError::ProverUnavailable)?;
-            prover = prover
-                .create_sapling_proofs(UnwrapErr(SysRng), &sapling_prover, &sapling_prover)
-                .map_err(|err| PcztError::UpstreamFailed {
-                    reason: format!("sapling proof creation failed: {err:?}"),
-                    is_retryable: false,
-                })?;
-        }
-
-        PcztBytes::from_pczt(prover.finish(), self.network)
+        PcztBytes::from_pczt(create_required_proofs(pczt)?, self.network)
     }
+}
+
+fn create_required_proofs(pczt: pczt::Pczt) -> Result<pczt::Pczt, PcztError> {
+    let consensus_branch_id = *pczt.global().consensus_branch_id();
+    let mut prover = UpstreamProver::new(pczt);
+    if prover.requires_orchard_proof() {
+        prover = prover
+            .create_orchard_proof(UnwrapErr(SysRng), orchard_proving_key(consensus_branch_id)?)
+            .map_err(|err| PcztError::UpstreamFailed {
+                reason: format!("orchard proof creation failed: {err:?}"),
+                is_retryable: false,
+            })?;
+    }
+    if prover.requires_ironwood_proof() {
+        prover = prover
+            .create_ironwood_proof(UnwrapErr(SysRng), ironwood_proving_key())
+            .map_err(|err| PcztError::UpstreamFailed {
+                reason: format!("ironwood proof creation failed: {err:?}"),
+                is_retryable: false,
+            })?;
+    }
+    if prover.requires_sapling_proofs() {
+        let sapling_prover =
+            LocalTxProver::with_default_location().ok_or(PcztError::ProverUnavailable)?;
+        prover = prover
+            .create_sapling_proofs(UnwrapErr(SysRng), &sapling_prover, &sapling_prover)
+            .map_err(|err| PcztError::UpstreamFailed {
+                reason: format!("sapling proof creation failed: {err:?}"),
+                is_retryable: false,
+            })?;
+    }
+    Ok(prover.finish())
+}
+
+fn ensure_sapling_proof_generation_keys(pczt: pczt::Pczt) -> Result<pczt::Pczt, PcztError> {
+    Verifier::new(pczt)
+        .with_sapling(|bundle| {
+            bundle
+                .spends()
+                .iter()
+                .position(|spend| {
+                    spend.zkproof().is_none() && spend.proof_generation_key().is_none()
+                })
+                .map_or(Ok(()), |spend_index| {
+                    Err(SaplingVerifierError::Custom(spend_index))
+                })
+        })
+        .map(Verifier::finish)
+        .map_err(|err| match err {
+            SaplingVerifierError::Custom(spend_index) => {
+                PcztError::SaplingProofGenerationKeyMissing { spend_index }
+            }
+            SaplingVerifierError::Parser(err) => PcztError::ParseFailed {
+                reason: format!("sapling bundle parse failed: {err:?}"),
+            },
+            SaplingVerifierError::Verifier(err) => PcztError::UpstreamFailed {
+                reason: format!("sapling bundle verification failed: {err:?}"),
+                is_retryable: false,
+            },
+        })
 }
 
 fn add_sapling_proof_generation_keys(
@@ -208,5 +266,21 @@ mod tests {
         let seed = SeedMaterial::from_mnemonic(&mnemonic, "");
         let outcome = prover.prove_with_seed(pczt, &seed).await;
         assert!(matches!(outcome, Err(PcztError::NetworkMismatch { .. })));
+    }
+
+    #[tokio::test]
+    async fn seed_free_prover_rejects_mismatched_network() {
+        let prover = Prover::new(Network::Mainnet);
+        let pczt = PcztBytes::from_serialized(vec![0_u8; 4], Network::Testnet);
+        let outcome = prover.prove(pczt).await;
+        assert!(matches!(outcome, Err(PcztError::NetworkMismatch { .. })));
+    }
+
+    #[tokio::test]
+    async fn seed_free_prover_rejects_malformed_pczt() {
+        let prover = Prover::new(Network::Testnet);
+        let pczt = PcztBytes::from_serialized(vec![0_u8; 4], Network::Testnet);
+        let outcome = prover.prove(pczt).await;
+        assert!(matches!(outcome, Err(PcztError::ParseFailed { .. })));
     }
 }

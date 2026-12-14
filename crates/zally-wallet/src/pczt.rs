@@ -1,7 +1,8 @@
 //! PCZT roles bound to a `Wallet`.
 //!
 //! `Wallet::propose_pczt` builds an unsigned PCZT against the wallet's live notes.
-//! `Wallet::prove_pczt` creates required zero-knowledge proofs.
+//! `Wallet::prove_pczt` creates required zero-knowledge proofs, unsealing the seed only for
+//! a Sapling spend that lacks its proof-generation key.
 //! `Wallet::sign_pczt` authorizes a PCZT with the sealed seed.
 //! `Wallet::extract_pczt` extracts a finalized PCZT and persists the transaction
 //! in the wallet DB. `Wallet::extract_and_submit_pczt` additionally broadcasts it
@@ -14,7 +15,7 @@
 
 use zally_chain::Submitter;
 use zally_core::{BlockHeight, Network, TxId};
-use zally_pczt::{PcztBytes, Prover, Signer};
+use zally_pczt::{PcztBytes, PcztError, Prover, Signer};
 use zally_storage::ProposalRejectionKind;
 
 use crate::error::WalletError;
@@ -83,7 +84,13 @@ impl Wallet {
         Ok(authorized)
     }
 
-    /// Creates Sapling, Orchard, and Ironwood proofs for `pczt` using the sealed seed when needed.
+    /// Creates Sapling, Orchard, and Ironwood proofs for `pczt`, unsealing the seed only when
+    /// a Sapling spend needs its proof-generation key.
+    ///
+    /// Orchard, Ironwood, and Sapling output proofs need no key, so a PCZT without an unproven
+    /// Sapling spend is proven through [`Prover::prove`] and the seed is never unsealed. A
+    /// Sapling spend that lacks both its proof and its proof-generation key, including one
+    /// whose key was redacted, is proven with keys derived from the unsealed seed.
     ///
     /// The returned PCZT remains unsigned unless it was already signed. For the local
     /// single-key path, call [`Wallet::prove_pczt`] and [`Wallet::sign_pczt`] before
@@ -95,19 +102,26 @@ impl Wallet {
     /// before any proof is created, and the inputs held for it are released.
     /// The verdict is safe only while this wallet is the PCZT's sole broadcaster.
     ///
-    /// The proving path derives Sapling proof-generation keys from the seed, so a wallet that
-    /// tracks an imported UFVK fails with [`WalletError::SpendingKeyUnavailable`] before
-    /// anything else and keeps the PCZT's inputs held; its external signer creates the proofs.
+    /// If a Sapling spend needs a proof-generation key, a UFVK wallet reports
+    /// [`WalletError::SpendingKeyUnavailable`] and keeps the inputs held. Have a trusted
+    /// prover with the required key complete the proof before extraction.
     ///
     /// `requires_operator` on missing Sapling proving parameters; `not_retryable` on
     /// malformed PCZT contents, an unmineable PCZT, or a missing spending key; `retryable` on
     /// transient sealing I/O.
     pub async fn prove_pczt(&self, pczt: &PcztBytes) -> Result<PcztBytes, WalletError> {
-        let sealing = self.seed_sealing("prove_pczt")?;
         validate_pczt_network(pczt.network(), self.network())?;
         self.reject_unmineable_pczt(pczt).await?;
-        let seed = sealing.unseal_seed().await.map_err(WalletError::from)?;
         let pczt_prover = Prover::new(self.network());
+        match pczt_prover.prove(pczt.clone()).await {
+            Err(PcztError::SaplingProofGenerationKeyMissing { .. }) => {}
+            proven => return Ok(proven?),
+        }
+        let seed = self
+            .seed_sealing("prove_pczt")?
+            .unseal_seed()
+            .await
+            .map_err(WalletError::from)?;
         let proven = pczt_prover.prove_with_seed(pczt.clone(), &seed).await?;
         Ok(proven)
     }

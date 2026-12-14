@@ -91,6 +91,17 @@ pub enum PcztError {
         /// Index of the first such spend in the PCZT's Sapling bundle.
         spend_index: usize,
     },
+
+    /// A Sapling spend needs a proof but carries no proof-generation key, so it cannot be
+    /// proven without spending-key material.
+    ///
+    /// `not_retryable`: an Updater must set the key, or the caller must prove with the seed
+    /// that controls the spend.
+    #[error("Sapling spend {spend_index} lacks the proof-generation key its proof requires")]
+    SaplingProofGenerationKeyMissing {
+        /// Index of the first such spend in the PCZT's Sapling bundle.
+        spend_index: usize,
+    },
 }
 
 impl PcztError {
@@ -103,6 +114,7 @@ impl PcztError {
             | Self::SerializeFailed { .. }
             | Self::NetworkMismatch { .. }
             | Self::NoMatchingKeys
+            | Self::SaplingProofGenerationKeyMissing { .. }
             | Self::NotFinalized { .. }
             | Self::CombineConflict { .. }
             | Self::ProverUnavailable
@@ -125,6 +137,7 @@ mod tests {
                 configured_network: Network::Testnet,
             },
             PcztError::NoMatchingKeys,
+            PcztError::SaplingProofGenerationKeyMissing { spend_index: 0 },
             PcztError::NotFinalized { reason: "x".into() },
             PcztError::CombineConflict { reason: "x".into() },
             PcztError::UpstreamFailed {

@@ -65,9 +65,10 @@ pub enum Capability {
     /// down. Cleared automatically when the breaker re-closes.
     CircuitBroken,
     /// The wallet holds its account's spending key behind its seed sealing, so
-    /// `Wallet::send_payment`, `Wallet::shield_transparent_funds`, `Wallet::prove_pczt`,
+    /// `Wallet::send_payment`, `Wallet::shield_transparent_funds`,
     /// `Wallet::sign_pczt`, and `Wallet::export_payment_disclosure` run in process. A wallet
     /// that tracks an imported UFVK lacks it, reports `SealingCapability::NoSeed`, and refuses
-    /// those calls with [`crate::WalletError::SpendingKeyUnavailable`].
+    /// those calls with [`crate::WalletError::SpendingKeyUnavailable`]. It can still prove
+    /// a PCZT that carries every required Sapling proof-generation key.
     LocalSpendAuthority,
 }

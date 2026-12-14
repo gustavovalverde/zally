@@ -8,11 +8,12 @@
 //! On a chain where NU7 activates after the PCZT is created, the PCZT is bound to the NU6.3
 //! branch, and the wallet refuses it once NU7 is the next block, releasing the note it held.
 
+use super::fixtures::CountingSealing;
 use tempfile::TempDir;
 use zally_chain::{SubmitterError, UnmineableReason};
 use zally_core::{BlockHeight, PaymentRecipient, TxId};
 use zally_keys::{SeedMaterial, SeedSealing as _};
-use zally_pczt::{PcztBytes, Prover, Signer};
+use zally_pczt::{Combiner, PcztBytes, Prover, Redactor, Signer};
 use zally_storage::{ProposalPaymentRequest, ScanRequest, WalletStorage};
 use zally_testkit::{InMemorySealing, MockChainSource, MockSubmitter};
 use zally_wallet::{ProposalPlan, RetryPolicy, Wallet, WalletError};
@@ -411,8 +412,8 @@ async fn a_pczt_submission_retried_after_a_lost_acknowledgement_submits_the_same
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_ufvk_wallet_submits_a_pczt_its_external_signer_proved_and_signed()
--> Result<(), TestError> {
+async fn a_ufvk_wallet_proves_and_submits_a_pczt_signed_on_a_remote_copy() -> Result<(), TestError>
+{
     let network = regtest_with_nu7_at(1);
     let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
         .map_err(|err| TestError::fixture(err.to_string()))?;
@@ -448,24 +449,22 @@ async fn a_ufvk_wallet_submits_a_pczt_its_external_signer_proved_and_signed()
     );
 
     let created = wallet.propose_pczt(payment.clone(), None).await?;
-    for refused in [
-        wallet.prove_pczt(&created).await,
-        wallet.sign_pczt(&created).await,
-    ] {
-        assert!(
-            matches!(refused, Err(WalletError::SpendingKeyUnavailable { .. })),
-            "{refused:?}"
-        );
-    }
+    let refused = wallet.sign_pczt(&created).await;
+    assert!(
+        matches!(refused, Err(WalletError::SpendingKeyUnavailable { .. })),
+        "{refused:?}"
+    );
     assert!(
         wallet.propose_pczt(payment, None).await.is_err(),
         "a refused PCZT keeps holding the wallet's only note for the external signer"
     );
 
-    let proved = Prover::new(network).prove_with_seed(created, &seed).await?;
-    let signed = Signer::new(network).sign_with_seed(proved, &seed).await?;
+    let copy = Redactor::new(network).export_for_signer(&created)?;
+    let response = Signer::new(network).sign_with_seed(copy, &seed).await?;
+    let signed = Combiner::new().combine(vec![created, response])?;
+    let proven = wallet.prove_pczt(&signed).await?;
     let submitter = MockSubmitter::accepting(network).with_tx_id_derivation(nu7_transaction_id);
-    let outcome = wallet.extract_and_submit_pczt(&signed, &submitter).await?;
+    let outcome = wallet.extract_and_submit_pczt(&proven, &submitter).await?;
     assert_eq!(
         submitter
             .handle()
@@ -481,6 +480,68 @@ async fn a_ufvk_wallet_submits_a_pczt_its_external_signer_proved_and_signed()
             .iter()
             .all(|note| note.tx_id != TxId::from_bytes(*shielding.txid().as_ref())),
         "the seed-free wallet records its own spend of the note"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wallet_proves_an_ironwood_pczt_without_unsealing_its_seed() -> Result<(), TestError> {
+    let network = regtest_with_nu7_at(1);
+    let temp = TempDir::new()?;
+    let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+        .map_err(|err| TestError::fixture(err.to_string()))?;
+    let IronwoodNoteWallet {
+        storage,
+        account_id,
+        ..
+    } = wallet_with_ironwood_note(network, &temp, &seed).await?;
+    let tip = BlockHeight::from(PCZT_CHAIN_TIP_HEIGHT);
+    storage.record_chain_tips(tip, tip).await?;
+    let sealing = CountingSealing::new();
+    sealing.seal_seed(&seed).await?;
+    let (wallet, _) = Wallet::builder(network, sealing.clone(), storage.clone())
+        .open()
+        .await?;
+    sealing.refuse_unsealing();
+    let unseal_attempts_after_open = sealing.unseal_attempt_count();
+    let payment = ProposalPlan::conventional(
+        account_id,
+        PaymentRecipient::UnifiedAddress {
+            encoded: storage
+                .derive_next_address(account_id)
+                .await?
+                .encode(&network.to_parameters()),
+            network,
+        },
+        zatoshis(PAYMENT_ZAT)?,
+        None,
+    );
+
+    let created = wallet.propose_pczt(payment, None).await?;
+    let proved = wallet.prove_pczt(&created).await?;
+    assert_eq!(
+        sealing.unseal_attempt_count(),
+        unseal_attempts_after_open,
+        "proving an Ironwood PCZT never asks for the seed"
+    );
+    assert!(
+        matches!(
+            Prover::new(network).prove(proved.clone()).await,
+            Ok(reproved) if reproved == proved
+        ),
+        "a proven PCZT needs no further proofs"
+    );
+
+    let signed = Signer::new(network).sign_with_seed(proved, &seed).await?;
+    let tx_id = wallet.extract_pczt(&signed).await?;
+    let extracted = storage.extract_and_store_pczt(signed.into_bytes()).await?;
+    assert_eq!(extracted.tx_id, tx_id);
+    let transaction = Transaction::read(extracted.raw_bytes.as_slice(), BranchId::Nu7)?;
+    assert!(transaction.ironwood_bundle().is_some());
+    assert_eq!(
+        sealing.unseal_attempt_count(),
+        unseal_attempts_after_open,
+        "extraction never asks for the seed"
     );
     Ok(())
 }
