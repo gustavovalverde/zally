@@ -619,7 +619,10 @@ impl Wallet {
     /// new row.
     ///
     /// Fails with [`WalletError::InsufficientBalance`] when `amount_zat` exceeds the
-    /// current `spendable_for_next_dispense` view.
+    /// current `spendable_for_next_dispense` view. Storage checks that view again against the
+    /// notes still spendable in the step that records the hold, so a send, a PCZT, or a tip
+    /// change that takes the notes after the wallet read them also fails the call with
+    /// `InsufficientBalance` instead of recording a hold the notes no longer cover.
     ///
     /// `not_retryable` on `InsufficientBalance`; `requires_operator` on `AccountNotFound`;
     /// `retryable` on transient storage I/O.
@@ -693,7 +696,7 @@ impl Wallet {
         };
         self.inner
             .storage
-            .create_hold(record)
+            .create_hold_within_spendable_notes(record)
             .await
             .map_err(WalletError::from)?;
 

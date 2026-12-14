@@ -3217,31 +3217,8 @@ impl WalletStorage for Sqlite {
         target_height: BlockHeight,
     ) -> Result<Vec<crate::wallet::UnspentShieldedNoteRow>, StorageError> {
         let network = self.options.network;
-        let target = zcash_client_backend::data_api::wallet::TargetHeight::from(
-            zcash_protocol::consensus::BlockHeight::from(target_height.as_u32()),
-        );
         self.with_db(move |db| {
-            let account_uuid = resolve_account_uuid(db, network, account_id)?;
-            let received = zcash_client_backend::data_api::InputSource::select_spendable_notes(
-                db,
-                account_uuid,
-                TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
-                &[
-                    zcash_protocol::ShieldedPool::Sapling,
-                    zcash_protocol::ShieldedPool::Orchard,
-                    zcash_protocol::ShieldedPool::Ironwood,
-                ],
-                target,
-                ConfirmationsPolicy::default(),
-                &[],
-                LockFilter::Policy(&LockedInputPolicy::Exclude),
-            )
-            .map_err(|err| StorageError::SqliteFailed {
-                reason: format!("select_spendable_notes failed: {err}"),
-                posture: FailurePosture::NotRetryable,
-            })?;
-
-            shielded_note_rows(&received)
+            select_spendable_shielded_notes(db, network, account_id, target_height)
         })
         .await
     }
@@ -3442,73 +3419,28 @@ impl WalletStorage for Sqlite {
     }
 
     async fn create_hold(&self, record: crate::wallet::HoldRecord) -> Result<(), StorageError> {
-        let crate::wallet::HoldRecord {
-            hold_id,
-            request_id,
-            idempotency_key,
-            account_id,
-            amount_zat,
-            spendable_for_check_zat,
-            locked_notes,
-            reserved_at_ms,
-        } = record;
-        let reservation_uuid_bytes = hold_id.as_uuid().as_bytes().to_vec();
-        let request_id_str = request_id.as_str().to_owned();
-        let idempotency_key_str = idempotency_key.as_str().to_owned();
-        let account_uuid_bytes = account_id.as_uuid().as_bytes().to_vec();
-        let amount_zat_i64 = clamp_unsigned_to_i64(amount_zat.as_u64());
-        let spendable_zat_u64 = spendable_for_check_zat.as_u64();
-        let reserved_at_ms_i64 = clamp_unsigned_to_i64(reserved_at_ms);
-        let locked_notes_blob = encode_locked_notes(&locked_notes);
+        let spendable_zat = record.spendable_for_check_zat.as_u64();
+        self.with_ledger(move |ledger| insert_hold(ledger, record, spendable_zat))
+            .await
+    }
 
-        self.with_ledger(move |conn| {
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|err| StorageError::SqliteFailed {
-                    reason: format!("dispense reservation tx start failed: {err}"),
-                    posture: FailurePosture::Retryable,
-                })?;
-
-            if find_active_reservation_id_by_request(&tx, &request_id_str)?.is_some() {
-                return Err(StorageError::HoldRequestConflict);
-            }
-
-            let active_sum = sum_active_reservations(&tx, &account_uuid_bytes)?;
-            let projected = active_sum.saturating_add(amount_zat.as_u64());
-            if projected > spendable_zat_u64 {
-                let available_zat =
-                    Zatoshis::try_from(spendable_zat_u64.saturating_sub(active_sum))
-                        .unwrap_or_else(|_| Zatoshis::zero());
-                return Err(StorageError::InsufficientFunds {
-                    required_zat: amount_zat,
-                    available_zat,
-                });
-            }
-
-            tx.execute(
-                "INSERT INTO ext_zally_holds \
-                     (hold_id, request_id, idempotency_key, account_id, amount_zat, \
-                      locked_notes, reserved_at_ms, finalized_tx_id, released_at_ms) \
-                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)",
-                rusqlite::params![
-                    &reservation_uuid_bytes,
-                    &request_id_str,
-                    &idempotency_key_str,
-                    &account_uuid_bytes,
-                    amount_zat_i64,
-                    &locked_notes_blob,
-                    reserved_at_ms_i64,
-                ],
-            )
-            .map_err(|err| StorageError::SqliteFailed {
-                reason: format!("dispense reservation insert failed: {err}"),
-                posture: FailurePosture::NotRetryable,
-            })?;
-
-            tx.commit().map_err(|err| StorageError::SqliteFailed {
-                reason: format!("dispense reservation tx commit failed: {err}"),
-                posture: FailurePosture::Retryable,
-            })
+    async fn create_hold_within_spendable_notes(
+        &self,
+        record: crate::wallet::HoldRecord,
+    ) -> Result<(), StorageError> {
+        let network = self.options.network;
+        self.with_db_and_ledger(move |db, ledger| {
+            let target_height = find_visible_tip_on(ledger)?.map_or_else(
+                || BlockHeight::from(0),
+                |tip| BlockHeight::from(tip.as_u32().saturating_add(1)),
+            );
+            let spendable_notes =
+                select_spendable_shielded_notes(db, network, record.account_id, target_height)?;
+            let notes_zat = spendable_notes.iter().fold(0_u64, |total, note| {
+                total.saturating_add(note.value_zat.as_u64())
+            });
+            let spendable_zat = notes_zat.min(record.spendable_for_check_zat.as_u64());
+            insert_hold(ledger, record, spendable_zat)
         })
         .await
     }
@@ -6628,6 +6560,100 @@ fn decode_locked_notes(blob: &[u8]) -> Result<Vec<crate::HeldNote>, StorageError
         cursor += LOCKED_NOTE_RECORD_BYTES;
     }
     Ok(notes)
+}
+
+fn select_spendable_shielded_notes(
+    db: &Db,
+    network: Network,
+    account_id: AccountId,
+    target_height: BlockHeight,
+) -> Result<Vec<crate::wallet::UnspentShieldedNoteRow>, StorageError> {
+    let account_uuid = resolve_account_uuid(db, network, account_id)?;
+    let target = zcash_client_backend::data_api::wallet::TargetHeight::from(
+        zcash_protocol::consensus::BlockHeight::from(target_height.as_u32()),
+    );
+    let received = zcash_client_backend::data_api::InputSource::select_spendable_notes(
+        db,
+        account_uuid,
+        TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+        &[
+            zcash_protocol::ShieldedPool::Sapling,
+            zcash_protocol::ShieldedPool::Orchard,
+            zcash_protocol::ShieldedPool::Ironwood,
+        ],
+        target,
+        ConfirmationsPolicy::default(),
+        &[],
+        LockFilter::Policy(&LockedInputPolicy::Exclude),
+    )
+    .map_err(|err| StorageError::SqliteFailed {
+        reason: format!("select_spendable_notes failed: {err}"),
+        posture: FailurePosture::NotRetryable,
+    })?;
+    shielded_note_rows(&received)
+}
+
+fn insert_hold(
+    ledger: &rusqlite::Connection,
+    record: crate::wallet::HoldRecord,
+    spendable_zat: u64,
+) -> Result<(), StorageError> {
+    let crate::wallet::HoldRecord {
+        hold_id,
+        request_id,
+        idempotency_key,
+        account_id,
+        amount_zat,
+        spendable_for_check_zat: _,
+        locked_notes,
+        reserved_at_ms,
+    } = record;
+    let account_uuid_bytes = account_id.as_uuid().as_bytes().to_vec();
+    let tx = ledger
+        .unchecked_transaction()
+        .map_err(|err| StorageError::SqliteFailed {
+            reason: format!("dispense reservation tx start failed: {err}"),
+            posture: FailurePosture::Retryable,
+        })?;
+
+    if find_active_reservation_id_by_request(&tx, request_id.as_str())?.is_some() {
+        return Err(StorageError::HoldRequestConflict);
+    }
+
+    let active_sum = sum_active_reservations(&tx, &account_uuid_bytes)?;
+    if active_sum.saturating_add(amount_zat.as_u64()) > spendable_zat {
+        let available_zat = Zatoshis::try_from(spendable_zat.saturating_sub(active_sum))
+            .unwrap_or_else(|_| Zatoshis::zero());
+        return Err(StorageError::InsufficientFunds {
+            required_zat: amount_zat,
+            available_zat,
+        });
+    }
+
+    tx.execute(
+        "INSERT INTO ext_zally_holds \
+             (hold_id, request_id, idempotency_key, account_id, amount_zat, \
+              locked_notes, reserved_at_ms, finalized_tx_id, released_at_ms) \
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)",
+        rusqlite::params![
+            hold_id.as_uuid().as_bytes().as_slice(),
+            request_id.as_str(),
+            idempotency_key.as_str(),
+            &account_uuid_bytes,
+            clamp_unsigned_to_i64(amount_zat.as_u64()),
+            encode_locked_notes(&locked_notes),
+            clamp_unsigned_to_i64(reserved_at_ms),
+        ],
+    )
+    .map_err(|err| StorageError::SqliteFailed {
+        reason: format!("dispense reservation insert failed: {err}"),
+        posture: FailurePosture::NotRetryable,
+    })?;
+
+    tx.commit().map_err(|err| StorageError::SqliteFailed {
+        reason: format!("dispense reservation tx commit failed: {err}"),
+        posture: FailurePosture::Retryable,
+    })
 }
 
 fn find_active_reservation_id_by_request(

@@ -479,6 +479,8 @@ pub struct HoldRecord {
     /// `total_spendable - sum_active_reservations`; the storage layer rechecks the same
     /// invariant inside its sqlite transaction so two concurrent reservations cannot
     /// both pass an overlapping pre-check.
+    /// [`WalletStorage::create_hold_within_spendable_notes`] also bounds it by the notes
+    /// still spendable when the row is inserted.
     pub spendable_for_check_zat: Zatoshis,
     /// Notes the wallet considered locked at reservation time. Informational only;
     /// the enforcement contract is amount-based.
@@ -1556,6 +1558,30 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// `not_retryable` on `InsufficientFunds` and `HoldRequestConflict`;
     /// `retryable` on transient I/O.
     async fn create_hold(&self, record: HoldRecord) -> Result<(), StorageError>;
+
+    /// Persists a fresh dispense reservation row like [`Self::create_hold`], checked against
+    /// the spendable notes the account holds in the same storage step as the insert.
+    ///
+    /// The step reads the visible tip and selects the notes
+    /// [`Self::list_spendable_shielded_notes`] returns for the next block, so it leaves out
+    /// notes a stored transaction spends and notes a proposal or PCZT locks. Active
+    /// reservations plus `record.amount_zat` must stay within the smaller of
+    /// `record.spendable_for_check_zat` and those notes' value. A send, a PCZT, or a tip change
+    /// that lands between the caller's read and this call therefore fails the reservation
+    /// with [`StorageError::InsufficientFunds`] when the notes left no longer cover it.
+    ///
+    /// The default implementation delegates to [`Self::create_hold`], which checks only the
+    /// caller's `spendable_for_check_zat`. A backend that can read its spendable notes in the
+    /// same step as the insert overrides it.
+    ///
+    /// `not_retryable` on `InsufficientFunds`, `HoldRequestConflict`, and an unknown account;
+    /// `retryable` on transient I/O.
+    async fn create_hold_within_spendable_notes(
+        &self,
+        record: HoldRecord,
+    ) -> Result<(), StorageError> {
+        self.create_hold(record).await
+    }
 
     /// Marks `hold_id` as released. The row stays in storage for audit; subsequent
     /// reads see `released_at_ms = Some(now)` and the reservation no longer contributes
