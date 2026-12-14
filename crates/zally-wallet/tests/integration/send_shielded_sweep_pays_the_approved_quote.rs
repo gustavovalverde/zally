@@ -1,9 +1,8 @@
 //! `Wallet::send_shielded_sweep` sends every spendable note of one pool, less the fee, only
 //! when the sweep pays the amount and fee the caller approved.
 //!
-//! The funded wallet holds one Sapling note, so a sweep spends that note and a later sweep
-//! succeeds only if an earlier refusal released it. Another wallet holds more Sapling notes
-//! than one block can spend, paid to it as real encrypted outputs in one compact block.
+//! Most cases spend one Sapling note. The size test confirms a second batch of encrypted
+//! notes between approval and signing. Each deposit fits in a block, but their sweep cannot.
 
 use rand::{SeedableRng as _, rngs::StdRng};
 use sapling::builder::{Builder as SaplingBuilder, BundleType as SaplingBundleType};
@@ -39,7 +38,8 @@ const TEX_HASH: [u8; 20] = [0x33; 20];
 /// One more Sapling note than ZIP 218 lets a block spend, so sweeping them all exceeds the
 /// limit before the padded outputs are counted.
 const OVERSIZED_NOTE_COUNT: usize = 301;
-const OVERSIZED_DEPOSIT_HEIGHT: u32 = 11;
+const FIRST_DEPOSIT_HEIGHT: u32 = 11;
+const SECOND_DEPOSIT_HEIGHT: u32 = 32;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_pays_the_approved_amount_and_fee() -> Result<(), FixtureError> {
@@ -330,13 +330,34 @@ async fn a_tex_or_foreign_recipient_is_refused_before_anything_is_recorded()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_oversized_sweep_reports_the_block_limit_whatever_was_approved()
+async fn deposits_that_push_an_approved_sweep_over_the_block_limit_require_a_smaller_payment()
 -> Result<(), FixtureError> {
-    let base = wallet_with_sapling_notes(OVERSIZED_NOTE_COUNT).await?;
+    let base = chain_wallet(FIRST_DEPOSIT_HEIGHT - 1).await?;
+    base.wallet.set_retry_policy(RetryPolicy::none());
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
+    let first_count = OVERSIZED_NOTE_COUNT / 2;
+    let first = sapling_deposit(&base, first_count, 7)?;
+    base.chain_handle.mine_transactions(
+        BlockHeight::from(FIRST_DEPOSIT_HEIGHT),
+        vec![compact_transaction(&first, 0)?],
+        sapling_trees_after(&[&first])?,
+    );
+    base.chain_handle
+        .advance_tip(BlockHeight::from(SECOND_DEPOSIT_HEIGHT - 1));
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
     let plan = OutsideRecipient::on(base.network)?.sweep_of(&base);
+    let stale_approval = base.wallet.propose_shielded_sweep(&plan).await?;
     let submitter = transaction_id_submitter(base.network);
 
-    let stale_approval = ShieldedSweepQuote::new(plan.clone(), zatoshis(1)?, zatoshis(10_000)?);
+    let second = sapling_deposit(&base, OVERSIZED_NOTE_COUNT - first_count, 8)?;
+    base.chain_handle.mine_transactions(
+        BlockHeight::from(SECOND_DEPOSIT_HEIGHT),
+        vec![compact_transaction(&second, 0)?],
+        sapling_trees_after(&[&first, &second])?,
+    );
+    base.chain_handle
+        .advance_tip(BlockHeight::from(SECOND_DEPOSIT_HEIGHT + 20));
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
     let refused = sweep(&base, stale_approval, &submitter).await;
     let previewed = base.wallet.propose_shielded_sweep(&plan).await;
     for outcome in [refused.map(|_| ()), previewed.map(|_| ())] {
@@ -359,10 +380,12 @@ async fn an_oversized_sweep_reports_the_block_limit_whatever_was_approved()
     Ok(())
 }
 
-/// A wallet whose default Sapling address a payer paid `note_count` notes in one block.
-async fn wallet_with_sapling_notes(note_count: usize) -> Result<ChainWallet, FixtureError> {
-    let base = chain_wallet(OVERSIZED_DEPOSIT_HEIGHT - 1).await?;
-    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
+/// The mock scans real ciphertexts and never submits this synthetic deposit.
+fn sapling_deposit(
+    base: &ChainWallet,
+    note_count: usize,
+    rng_seed: u64,
+) -> Result<Transaction, FixtureError> {
     let ufvk = zally_keys::derive_ufvk(base.network, &base.seed, zip32::AccountId::ZERO)
         .map_err(|_| FixtureError::Fixture("wallet viewing key"))?;
     let (_, wallet_address) = ufvk
@@ -381,7 +404,10 @@ async fn wallet_with_sapling_notes(note_count: usize) -> Result<ChainWallet, Fix
             .map_err(|_| FixtureError::Fixture("Sapling output"))?;
     }
     let (bundle, _) = builder
-        .build::<SpendParameters, OutputParameters, _, ZatBalance>(&[], StdRng::seed_from_u64(7))
+        .build::<SpendParameters, OutputParameters, _, ZatBalance>(
+            &[],
+            StdRng::seed_from_u64(rng_seed),
+        )
         .map_err(|_| FixtureError::Fixture("Sapling bundle"))?
         .ok_or(FixtureError::Fixture("empty Sapling bundle"))?;
     let bundle = bundle.map_authorization::<(), sapling::bundle::Authorized>(
@@ -403,16 +429,7 @@ async fn wallet_with_sapling_notes(note_count: usize) -> Result<ChainWallet, Fix
         None,
     )
     .freeze()?;
-    base.chain_handle.mine_transactions(
-        BlockHeight::from(OVERSIZED_DEPOSIT_HEIGHT),
-        vec![compact_transaction(&deposit, 0)?],
-        sapling_trees_after(&[&deposit])?,
-    );
-    base.chain_handle
-        .advance_tip(BlockHeight::from(OVERSIZED_DEPOSIT_HEIGHT + 20));
-    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
-    base.wallet.set_retry_policy(RetryPolicy::none());
-    Ok(base)
+    Ok(deposit)
 }
 
 /// What a submitted Sapling-only transaction pays a recipient, read from its bytes.
