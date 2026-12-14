@@ -2127,9 +2127,7 @@ impl WalletStorage for Sqlite {
             refuse_sweep_with_active_holds(ledger, request.account_id)?;
             let proposal =
                 propose_shielded_sweep_proposal(db, &params, account_uuid, request, None)?;
-            refuse_more_than_one_transaction(&proposal)?;
-            check_block_limits(&params, &proposal)?;
-            summarize_proposal(db, &params, &proposal)
+            summarize_sweep(db, &params, &proposal)
         })
         .await
     }
@@ -2161,8 +2159,7 @@ impl WalletStorage for Sqlite {
                 Some(lock_request),
             )?;
             let built_transaction = (|| {
-                refuse_more_than_one_transaction(&proposal)?;
-                let summary = summarize_proposal(db, &params, &proposal)?;
+                let summary = summarize_sweep(db, &params, &proposal)?;
                 if summary.total_zat != approved_total_zat || summary.fee_zat != approved_fee_zat {
                     return Err(StorageError::ProposalRejected {
                         kind: ProposalRejectionKind::QuoteChanged {
@@ -2179,7 +2176,6 @@ impl WalletStorage for Sqlite {
                         ),
                     });
                 }
-                check_block_limits(&params, &proposal)?;
                 create_one_transaction(db, &params, &prover, &spending_keys, &proposal)
             })();
 
@@ -5519,19 +5515,19 @@ fn refuse_sweep_with_active_holds(
     })
 }
 
-/// Refuses a proposal whose transaction exceeds the block size or, once NU7 is active, a
-/// ZIP 218 limit.
-///
-/// `propose_send_max_transfer` checks neither, so a sweep preview checks both here to fail
-/// as its send would.
-fn check_block_limits<FeeRuleT, NoteRef>(
+/// A preview or changed quote must describe a buildable transaction.
+/// `propose_send_max_transfer` omits both block-size and ZIP 218 checks.
+fn summarize_sweep<FeeRuleT, NoteRef>(
+    db: &Db,
     params: &NetworkParameters,
     proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
-) -> Result<(), StorageError> {
+) -> Result<crate::wallet::ProposalSummary, StorageError> {
+    refuse_more_than_one_transaction(proposal)?;
     proposal
         .check_transaction_size()
         .map_err(|err| classify_proposal_build_error(&err))?;
-    check_zip218_limits(params, proposal)
+    check_zip218_limits(params, proposal)?;
+    summarize_proposal(db, params, proposal)
 }
 
 /// Refuses a proposal that pays a payment request with more than one transaction.

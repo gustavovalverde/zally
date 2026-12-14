@@ -32,7 +32,7 @@ A send-max amount also moves with the wallet. A note that arrives, confirms, or 
 
 4. **Active holds prevent a sweep.** Each hold reserves an amount across the account (ADR-0003). A sweep could spend funds needed to honor it. Storage checks the account's active holds in the same step as selection and returns `ProposalRejectionKind::HoldsOutstanding` if any remain.
 
-5. **Locked notes stay out, and limits are checked before the build.** Selection uses `LockedInputPolicy::Exclude`, so notes a proposal or PCZT has locked stay in the pool, and so do notes that lack the default confirmations. Both the quote and the send check the block size with the proposal's own `check_transaction_size` and the ZIP 218 limits of SPEND-12. A preview therefore fails as its send would.
+5. **Locked notes stay out, and limits are checked before the build.** Selection uses `LockedInputPolicy::Exclude`, so notes a proposal or PCZT has locked stay in the pool, and so do notes that lack the default confirmations. Both the quote and the send check the block size with the proposal's own `check_transaction_size` and the ZIP 218 limits of SPEND-12. Both paths refuse an oversized transaction before returning any amounts, even if the balance has changed since approval.
 
 6. **The idempotency key keeps its CORE-5 meaning.** The key is bound to the transaction before submission. A retry under a bound key returns and resubmits that transaction without selecting notes or comparing the approval. The swept notes are spent by then, so a new selection would find nothing to pay, and a retry never builds a second transaction.
 
