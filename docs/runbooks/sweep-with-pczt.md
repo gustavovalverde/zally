@@ -21,7 +21,7 @@ let copy = Redactor::new(wallet.network()).export_for_signer(&original)?;
 
 Send only the copy. Carry the network tag with the bytes and check it against the signer's independently configured network. The tag is supplied by the caller when reconstructing `PcztBytes`.
 
-On the signing host, verify the transaction's recipients, amounts, fee, change, and expiry against the approved transfer. A network check alone cannot establish that the transaction matches the approval. Sign the verified copy and return the response. The signer derives the Sapling proof-generation keys it needs from its own seed and leaves them out of the response. It signs only the Sapling spends its keys control and keeps any signature already present.
+On the signing host, verify the transaction's recipients, amounts, fee, change, and expiry against the approved transfer. A network check alone cannot establish that the transaction matches the approval. Sign the verified copy and return the response. The signer derives the Sapling proof-generation keys it needs from its own seed and leaves them out of the response. It signs only the spends its keys control and keeps any signature already present, so signing the same copy again returns the same signatures.
 
 ```rust
 let signed_copy = Signer::new(network).sign_with_seed(copy, &seed).await?;

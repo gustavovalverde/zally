@@ -313,6 +313,76 @@ async fn a_remote_signature_combines_into_the_retained_pczt_and_submits() -> Res
     Ok(())
 }
 
+fn ironwood_signatures(pczt: &PcztBytes) -> Result<Vec<Option<[u8; 64]>>, TestError> {
+    Ok(pczt
+        .parse()?
+        .ironwood()
+        .actions()
+        .iter()
+        .map(|action| *action.spend().spend_auth_sig())
+        .collect())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_an_ironwood_pczt_again_keeps_its_signatures() -> Result<(), TestError> {
+    let RemoteSignerFixture {
+        network,
+        seed,
+        wallet,
+        payment,
+        _temp,
+    } = wallet_with_spendable_note().await?;
+    let original = wallet.propose_pczt(payment, None).await?;
+    let redactor = Redactor::new(network);
+
+    let locally_signed = wallet.sign_pczt(&original).await?;
+    let locally_signed_again = wallet.sign_pczt(&locally_signed).await?;
+    assert_eq!(
+        ironwood_signatures(&locally_signed_again)?,
+        ironwood_signatures(&locally_signed)?
+    );
+    Combiner::new().combine(vec![original.clone(), locally_signed, locally_signed_again])?;
+
+    let first_response =
+        remote_sign(network, redactor.export_for_signer(&original)?, &seed).await?;
+    let first_signatures = ironwood_signatures(&first_response)?;
+    assert!(first_signatures.len() >= 2);
+    assert!(first_signatures.iter().all(Option::is_some));
+    let repeated_response = remote_sign(network, first_response.clone(), &seed).await?;
+    assert_eq!(ironwood_signatures(&repeated_response)?, first_signatures);
+
+    let authorized = Combiner::new().combine(vec![original, first_response, repeated_response])?;
+    let authorized_copy = redactor.export_for_signer(&authorized)?;
+    let foreign_seed = SeedMaterial::from_raw_bytes(vec![0x3c; 32])
+        .map_err(|err| TestError::fixture(err.to_string()))?;
+    assert!(
+        matches!(
+            remote_sign(network, authorized_copy.clone(), &foreign_seed).await,
+            Err(PcztError::NoMatchingKeys)
+        ),
+        "the account's and the dummy actions' signatures authorize nothing for another seed"
+    );
+    let authorized_copy_response = remote_sign(network, authorized_copy, &seed).await?;
+    assert_eq!(
+        ironwood_signatures(&authorized_copy_response)?,
+        first_signatures
+    );
+    let authorized = Combiner::new().combine(vec![authorized, authorized_copy_response])?;
+
+    let proven = wallet.prove_pczt(&authorized).await?;
+    let submitter = MockSubmitter::accepting(network).with_tx_id_derivation(nu7_transaction_id);
+    let outcome = wallet.extract_and_submit_pczt(&proven, &submitter).await?;
+    assert_eq!(
+        submitter
+            .handle()
+            .submitted_bytes()
+            .first()
+            .map(|raw| nu7_transaction_id(raw)),
+        Some(outcome.tx_id())
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_retained_pczt_releases_its_inputs() -> Result<(), TestError> {
     let RemoteSignerFixture {

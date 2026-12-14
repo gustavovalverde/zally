@@ -6,15 +6,22 @@
 //! gap limit; matched inputs are signed by deriving the corresponding `secp256k1::SecretKey`
 //! and calling `Signer::sign_transparent`.
 //!
-//! A Sapling spend that already carries a signature keeps it. An unsigned Sapling spend the
-//! account controls but that lacks a proof-generation key receives the owning scope's key so the
-//! upstream signer can check its nullifier. The key is removed again before the PCZT is returned.
+//! A Sapling spend or an Orchard or Ironwood action that already carries a signature keeps it.
+//! An unsigned Sapling spend the account controls but that lacks a proof-generation key
+//! receives the owning scope's key so the upstream signer can check its nullifier. The key is
+//! removed again before the PCZT is returned.
 
+use std::convert::Infallible;
+
+use orchard::ValuePool;
+use orchard::keys::{SpendAuthorizingKey, SpendValidatingKey};
+use orchard::pczt::SignerError;
 use pczt::Pczt;
 use pczt::roles::{
     redactor::Redactor as UpstreamRedactor,
     signer::{Error as UpstreamSignerError, Signer as UpstreamSigner},
     updater::Updater,
+    verifier::{OrchardError as OrchardVerifierError, Verifier},
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sapling::zip32::ExtendedSpendingKey;
@@ -67,11 +74,15 @@ impl Signer {
     /// the gap limit. Returns [`PcztError::NoMatchingKeys`] when the seed cannot authorize
     /// any spend in the PCZT.
     ///
-    /// A Sapling spend that already carries a signature keeps it unchanged, so a partially
-    /// signed PCZT combines with the other signers' responses. Signing does not check an
-    /// existing signature; extraction does. Spends of another key are left for their own
-    /// signer. A dummy spend is never signed here: its own key signs it when the PCZT's
-    /// inputs and outputs are finalized, before export.
+    /// A Sapling spend or an Orchard or Ironwood action that already carries a signature keeps
+    /// it unchanged, so a partially signed PCZT, or one signed again, combines with the other
+    /// signers' responses. Signing does not check an existing signature; extraction does. An
+    /// existing Orchard or Ironwood signature counts as the account's only when the action's
+    /// randomized verification key derives from the account's key, so a PCZT whose only
+    /// signatures are those of other keys or dummy actions returns
+    /// [`PcztError::NoMatchingKeys`]. Spends of another key are left for their own signer. A
+    /// dummy spend is never signed here: its own key signs it when the PCZT's inputs and
+    /// outputs are finalized, before export.
     ///
     /// An unsigned Sapling spend the account controls is signed only after its nullifier checks
     /// out against the account's keys, which needs the spend's witness. A spend without a
@@ -94,8 +105,6 @@ impl Signer {
         validate_network(&pczt, self.network)?;
 
         let parsed = pczt.parse()?;
-        let orchard_count = parsed.orchard().actions().len();
-        let ironwood_count = parsed.ironwood().actions().len();
         let transparent_scripts: Vec<Vec<u8>> = parsed
             .transparent()
             .inputs()
@@ -113,6 +122,10 @@ impl Signer {
         )?;
 
         let (parsed, sapling_spends) = key_account_sapling_spends(parsed, usk.sapling())?;
+        let ask = SpendAuthorizingKey::from(usk.orchard());
+        let account_key = SpendValidatingKey::from(&ask);
+        let orchard_actions = find_pool_actions(&parsed, ValuePool::Orchard, &account_key)?;
+        let ironwood_actions = find_pool_actions(&parsed, ValuePool::Ironwood, &account_key)?;
         let mut upstream =
             UpstreamSigner::new(parsed).map_err(|err| PcztError::UpstreamFailed {
                 reason: format!("pczt signer init failed: {err:?}"),
@@ -120,8 +133,10 @@ impl Signer {
             })?;
 
         let sapling_total = sign_sapling_spends(&mut upstream, &usk, &sapling_spends)?;
-        let orchard_total = sign_orchard_spends(&mut upstream, &usk, orchard_count)?;
-        let ironwood_total = sign_ironwood_spends(&mut upstream, &usk, ironwood_count)?;
+        let orchard_total =
+            sign_pool_actions(&mut upstream, ValuePool::Orchard, &ask, &orchard_actions)?;
+        let ironwood_total =
+            sign_pool_actions(&mut upstream, ValuePool::Ironwood, &ask, &ironwood_actions)?;
         let transparent_total =
             sign_transparent_spends(&mut upstream, usk.transparent(), &transparent_scripts)?;
         if sapling_total == 0 && orchard_total == 0 && ironwood_total == 0 && transparent_total == 0
@@ -218,30 +233,95 @@ fn sign_sapling_spends(
     Ok(account_spends.unsigned.len() + account_spends.signed_count)
 }
 
-fn sign_orchard_spends(
-    signer: &mut UpstreamSigner,
-    usk: &UnifiedSpendingKey,
-    spend_count: usize,
-) -> Result<usize, PcztError> {
-    let sk_bytes = *usk.orchard().to_bytes();
-    let spending_key =
-        Option::from(orchard::keys::SpendingKey::from_bytes(sk_bytes)).ok_or_else(|| {
-            PcztError::UpstreamFailed {
-                reason: "orchard spending key bytes failed CtOption check".into(),
-                is_retryable: false,
+/// Bundle indices of one Orchard-protocol pool's actions.
+#[derive(Default)]
+struct PoolActions {
+    /// Number of the account's actions that carried a signature before signing began, which
+    /// stays unchanged.
+    signed_count: usize,
+    /// Actions without a signature, which the upstream signer checks and signs if the account
+    /// owns them.
+    unsigned: Vec<usize>,
+}
+
+/// Finds the actions of `pool` that await a signature and counts those of the account that
+/// already carry one.
+///
+/// A signed action counts only when its randomized verification key derives from the account's
+/// spend validating key, so another party's or a dummy action's signature never does.
+fn find_pool_actions(
+    pczt: &Pczt,
+    pool: ValuePool,
+    account_key: &SpendValidatingKey,
+) -> Result<PoolActions, PcztError> {
+    let bundle_actions = match pool {
+        ValuePool::Orchard => pczt.orchard().actions(),
+        ValuePool::Ironwood => pczt.ironwood().actions(),
+    };
+    if bundle_actions.is_empty() {
+        return Ok(PoolActions::default());
+    }
+    let mut actions = PoolActions::default();
+    let find = |bundle: &orchard::pczt::Bundle| {
+        for (index, action) in bundle.actions().iter().enumerate() {
+            let spend = action.spend();
+            if spend.spend_auth_sig().is_none() {
+                actions.unsigned.push(index);
+            } else if spend
+                .alpha()
+                .as_ref()
+                .is_some_and(|alpha| account_key.randomize(alpha) == *spend.rk())
+            {
+                actions.signed_count += 1;
             }
-        })?;
-    let ask = orchard::keys::SpendAuthorizingKey::from(&spending_key);
-    let mut authorized = 0_usize;
-    for index in 0..spend_count {
-        match signer.sign_orchard(UnwrapErr(SysRng), index, &ask) {
+        }
+        Ok(())
+    };
+    let verifier = Verifier::new(pczt.clone());
+    let parsed = match pool {
+        ValuePool::Orchard => verifier.with_orchard::<Infallible, _>(find),
+        ValuePool::Ironwood => verifier.with_ironwood::<Infallible, _>(find),
+    };
+    parsed.map_err(|err| match err {
+        OrchardVerifierError::Parse(err) => PcztError::ParseFailed {
+            reason: format!("{} bundle parse failed: {err:?}", pool_name(pool)),
+        },
+        other @ (OrchardVerifierError::UnsupportedConsensusBranchId
+        | OrchardVerifierError::Verify(_)) => PcztError::UpstreamFailed {
+            reason: format!("{} bundle read failed: {other:?}", pool_name(pool)),
+            is_retryable: false,
+        },
+        OrchardVerifierError::Custom(never) => match never {},
+    })?;
+    Ok(actions)
+}
+
+/// Signs each unsigned action of `pool` the account owns and returns how many of the account's
+/// actions the PCZT authorizes.
+///
+/// An unsigned action of another key is left for its own signer. Any other upstream failure,
+/// including an account action whose note does not match its nullifier, is an error.
+fn sign_pool_actions(
+    signer: &mut UpstreamSigner,
+    pool: ValuePool,
+    ask: &SpendAuthorizingKey,
+    actions: &PoolActions,
+) -> Result<usize, PcztError> {
+    let mut authorized = actions.signed_count;
+    for &index in &actions.unsigned {
+        let outcome = match pool {
+            ValuePool::Orchard => signer.sign_orchard(UnwrapErr(SysRng), index, ask),
+            ValuePool::Ironwood => signer.sign_ironwood(UnwrapErr(SysRng), index, ask),
+        };
+        match outcome {
             Ok(()) => authorized += 1,
-            Err(UpstreamSignerError::OrchardSign(
-                orchard::pczt::SignerError::WrongSpendAuthorizingKey,
-            )) => {}
+            Err(
+                UpstreamSignerError::OrchardSign(SignerError::WrongSpendAuthorizingKey)
+                | UpstreamSignerError::IronwoodSign(SignerError::WrongSpendAuthorizingKey),
+            ) => {}
             Err(err) => {
                 return Err(PcztError::UpstreamFailed {
-                    reason: format!("orchard action {index} sign failed: {err:?}"),
+                    reason: format!("{} action {index} sign failed: {err:?}", pool_name(pool)),
                     is_retryable: false,
                 });
             }
@@ -250,36 +330,11 @@ fn sign_orchard_spends(
     Ok(authorized)
 }
 
-fn sign_ironwood_spends(
-    signer: &mut UpstreamSigner,
-    usk: &UnifiedSpendingKey,
-    spend_count: usize,
-) -> Result<usize, PcztError> {
-    let sk_bytes = *usk.orchard().to_bytes();
-    let spending_key =
-        Option::from(orchard::keys::SpendingKey::from_bytes(sk_bytes)).ok_or_else(|| {
-            PcztError::UpstreamFailed {
-                reason: "ironwood spending key bytes failed CtOption check".into(),
-                is_retryable: false,
-            }
-        })?;
-    let ask = orchard::keys::SpendAuthorizingKey::from(&spending_key);
-    let mut authorized = 0_usize;
-    for index in 0..spend_count {
-        match signer.sign_ironwood(UnwrapErr(SysRng), index, &ask) {
-            Ok(()) => authorized += 1,
-            Err(UpstreamSignerError::IronwoodSign(
-                orchard::pczt::SignerError::WrongSpendAuthorizingKey,
-            )) => {}
-            Err(err) => {
-                return Err(PcztError::UpstreamFailed {
-                    reason: format!("ironwood action {index} sign failed: {err:?}"),
-                    is_retryable: false,
-                });
-            }
-        }
+fn pool_name(pool: ValuePool) -> &'static str {
+    match pool {
+        ValuePool::Orchard => "orchard",
+        ValuePool::Ironwood => "ironwood",
     }
-    Ok(authorized)
 }
 
 fn sign_transparent_spends(
