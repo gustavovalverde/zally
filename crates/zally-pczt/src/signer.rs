@@ -11,15 +11,12 @@
 //! receives the owning scope's key so the upstream signer can check its nullifier. The key is
 //! removed again before the PCZT is returned.
 
-use std::convert::Infallible;
-
 use orchard::ValuePool;
-use orchard::keys::{SpendAuthorizingKey, SpendValidatingKey};
-use orchard::pczt::SignerError;
+use orchard::keys::{FullViewingKey, SpendAuthorizingKey, SpendValidatingKey};
 use pczt::Pczt;
 use pczt::roles::{
     redactor::Redactor as UpstreamRedactor,
-    signer::{Error as UpstreamSignerError, Signer as UpstreamSigner},
+    signer::Signer as UpstreamSigner,
     updater::Updater,
     verifier::{OrchardError as OrchardVerifierError, Verifier},
 };
@@ -123,9 +120,9 @@ impl Signer {
 
         let (parsed, sapling_spends) = key_account_sapling_spends(parsed, usk.sapling())?;
         let ask = SpendAuthorizingKey::from(usk.orchard());
-        let account_key = SpendValidatingKey::from(&ask);
-        let orchard_actions = find_pool_actions(&parsed, ValuePool::Orchard, &account_key)?;
-        let ironwood_actions = find_pool_actions(&parsed, ValuePool::Ironwood, &account_key)?;
+        let viewing_key = FullViewingKey::from(usk.orchard());
+        let orchard_actions = find_pool_actions(&parsed, ValuePool::Orchard, &viewing_key)?;
+        let ironwood_actions = find_pool_actions(&parsed, ValuePool::Ironwood, &viewing_key)?;
         let mut upstream =
             UpstreamSigner::new(parsed).map_err(|err| PcztError::UpstreamFailed {
                 reason: format!("pczt signer init failed: {err:?}"),
@@ -233,54 +230,65 @@ fn sign_sapling_spends(
     Ok(account_spends.unsigned.len() + account_spends.signed_count)
 }
 
-/// Bundle indices of one Orchard-protocol pool's actions.
+/// The account's actions in one Orchard-protocol pool, by index in the pool's bundle.
 #[derive(Default)]
-struct PoolActions {
+struct AccountPoolActions {
     /// Number of the account's actions that carried a signature before signing began, which
     /// stays unchanged.
     signed_count: usize,
-    /// Actions without a signature, which the upstream signer checks and signs if the account
-    /// owns them.
+    /// The account's actions awaiting its signature.
     unsigned: Vec<usize>,
 }
 
-/// Finds the actions of `pool` that await a signature and counts those of the account that
-/// already carry one.
+/// How an Orchard-protocol spend relates to the account's keys.
+enum SpendOwnership {
+    /// Nothing in the spend names the account, as for another party's or a dummy spend.
+    Foreign,
+    /// The spend names the account, and every key field it carries agrees with the account.
+    Account,
+    /// The spend names the account in one key field and contradicts it in another.
+    Inconsistent,
+}
+
+/// Finds the account's actions in `pool`.
 ///
-/// A signed action counts only when its randomized verification key derives from the account's
-/// spend validating key, so another party's or a dummy action's signature never does.
+/// An action belongs to the account when its full viewing key, its note's recipient, or its
+/// randomized verification key names the account. A redacted field is no evidence either way,
+/// so another party's action without its viewing key or randomizer stays foreign and is never
+/// handed to the upstream signer. An action that names the account in one field and
+/// contradicts it in another is an error, whether or not it is signed.
 fn find_pool_actions(
     pczt: &Pczt,
     pool: ValuePool,
-    account_key: &SpendValidatingKey,
-) -> Result<PoolActions, PcztError> {
+    viewing_key: &FullViewingKey,
+) -> Result<AccountPoolActions, PcztError> {
     let bundle_actions = match pool {
         ValuePool::Orchard => pczt.orchard().actions(),
         ValuePool::Ironwood => pczt.ironwood().actions(),
     };
     if bundle_actions.is_empty() {
-        return Ok(PoolActions::default());
+        return Ok(AccountPoolActions::default());
     }
-    let mut actions = PoolActions::default();
+    let validating_key = SpendValidatingKey::from(viewing_key.clone());
+    let mut actions = AccountPoolActions::default();
     let find = |bundle: &orchard::pczt::Bundle| {
         for (index, action) in bundle.actions().iter().enumerate() {
             let spend = action.spend();
-            if spend.spend_auth_sig().is_none() {
-                actions.unsigned.push(index);
-            } else if spend
-                .alpha()
-                .as_ref()
-                .is_some_and(|alpha| account_key.randomize(alpha) == *spend.rk())
-            {
-                actions.signed_count += 1;
+            match spend_ownership(spend, viewing_key, &validating_key) {
+                SpendOwnership::Foreign => {}
+                SpendOwnership::Inconsistent => return Err(OrchardVerifierError::Custom(index)),
+                SpendOwnership::Account if spend.spend_auth_sig().is_some() => {
+                    actions.signed_count += 1;
+                }
+                SpendOwnership::Account => actions.unsigned.push(index),
             }
         }
         Ok(())
     };
     let verifier = Verifier::new(pczt.clone());
     let parsed = match pool {
-        ValuePool::Orchard => verifier.with_orchard::<Infallible, _>(find),
-        ValuePool::Ironwood => verifier.with_ironwood::<Infallible, _>(find),
+        ValuePool::Orchard => verifier.with_orchard(find),
+        ValuePool::Ironwood => verifier.with_ironwood(find),
     };
     parsed.map_err(|err| match err {
         OrchardVerifierError::Parse(err) => PcztError::ParseFailed {
@@ -291,43 +299,67 @@ fn find_pool_actions(
             reason: format!("{} bundle read failed: {other:?}", pool_name(pool)),
             is_retryable: false,
         },
-        OrchardVerifierError::Custom(never) => match never {},
+        OrchardVerifierError::Custom(index) => PcztError::UpstreamFailed {
+            reason: format!(
+                "{} action {index} names the account's keys but does not match them",
+                pool_name(pool)
+            ),
+            is_retryable: false,
+        },
     })?;
     Ok(actions)
 }
 
-/// Signs each unsigned action of `pool` the account owns and returns how many of the account's
-/// actions the PCZT authorizes.
+/// Classifies `spend` by the key fields it carries: its full viewing key, its note's recipient,
+/// and the randomized verification key that its randomizer derives from the account's key.
+fn spend_ownership(
+    spend: &orchard::pczt::Spend,
+    viewing_key: &FullViewingKey,
+    validating_key: &SpendValidatingKey,
+) -> SpendOwnership {
+    let key_fields = [
+        spend.fvk().as_ref().map(|fvk| fvk == viewing_key),
+        spend
+            .recipient()
+            .as_ref()
+            .map(|recipient| viewing_key.scope_for_address(recipient).is_some()),
+        spend
+            .alpha()
+            .as_ref()
+            .map(|alpha| validating_key.randomize(alpha) == *spend.rk()),
+    ];
+    let names_account = key_fields.contains(&Some(true));
+    let contradicts_account = key_fields.contains(&Some(false));
+    match (names_account, contradicts_account) {
+        (false, _) => SpendOwnership::Foreign,
+        (true, false) => SpendOwnership::Account,
+        (true, true) => SpendOwnership::Inconsistent,
+    }
+}
+
+/// Signs each unsigned account action of `pool` and returns how many of the account's actions
+/// the PCZT authorizes.
 ///
-/// An unsigned action of another key is left for its own signer. Any other upstream failure,
-/// including an account action whose note does not match its nullifier, is an error.
+/// Every upstream failure, including an account action whose note does not match its
+/// nullifier or that lacks the viewing key or randomizer the upstream signer needs, is an
+/// error: an account action is never skipped.
 fn sign_pool_actions(
     signer: &mut UpstreamSigner,
     pool: ValuePool,
     ask: &SpendAuthorizingKey,
-    actions: &PoolActions,
+    actions: &AccountPoolActions,
 ) -> Result<usize, PcztError> {
-    let mut authorized = actions.signed_count;
     for &index in &actions.unsigned {
-        let outcome = match pool {
+        match pool {
             ValuePool::Orchard => signer.sign_orchard(UnwrapErr(SysRng), index, ask),
             ValuePool::Ironwood => signer.sign_ironwood(UnwrapErr(SysRng), index, ask),
-        };
-        match outcome {
-            Ok(()) => authorized += 1,
-            Err(
-                UpstreamSignerError::OrchardSign(SignerError::WrongSpendAuthorizingKey)
-                | UpstreamSignerError::IronwoodSign(SignerError::WrongSpendAuthorizingKey),
-            ) => {}
-            Err(err) => {
-                return Err(PcztError::UpstreamFailed {
-                    reason: format!("{} action {index} sign failed: {err:?}", pool_name(pool)),
-                    is_retryable: false,
-                });
-            }
         }
+        .map_err(|err| PcztError::UpstreamFailed {
+            reason: format!("{} action {index} sign failed: {err:?}", pool_name(pool)),
+            is_retryable: false,
+        })?;
     }
-    Ok(authorized)
+    Ok(actions.unsigned.len() + actions.signed_count)
 }
 
 fn pool_name(pool: ValuePool) -> &'static str {
