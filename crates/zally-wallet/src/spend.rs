@@ -67,6 +67,7 @@ pub struct PaymentRequest {
 impl PaymentRequest {
     /// Parses `uri` into a Zally payment request on `network`.
     ///
+    /// An empty request fails with [`PaymentRequestRejectionKind::NoPayments`].
     /// Each recipient must be encoded for `network`. Regtest transparent addresses share the
     /// Testnet encoding, so a Regtest request accepts either. A recipient encoded for another
     /// network fails with [`WalletError::PaymentRequestRejected`] and
@@ -105,6 +106,7 @@ impl PaymentRequest {
                 ParsedPayment::from_zip321(payment, payment_index, network)
             })
             .collect::<Result<Vec<_>, WalletError>>()?;
+        require_payments(&payments)?;
         Ok(Self { payments, network })
     }
 
@@ -121,12 +123,7 @@ impl PaymentRequest {
         payments: Vec<ParsedPayment>,
         network: Network,
     ) -> Result<Self, WalletError> {
-        if payments.is_empty() {
-            return Err(WalletError::PaymentRequestRejected {
-                payment_index: None,
-                kind: PaymentRequestRejectionKind::NoPayments,
-            });
-        }
+        require_payments(&payments)?;
         if let Some((payment_index, kind)) =
             payments
                 .iter()
@@ -1596,6 +1593,16 @@ fn is_transparent_only_unified_address(recipient: &PaymentRecipient) -> bool {
         })
 }
 
+fn require_payments(payments: &[ParsedPayment]) -> Result<(), WalletError> {
+    if payments.is_empty() {
+        return Err(WalletError::PaymentRequestRejected {
+            payment_index: None,
+            kind: PaymentRequestRejectionKind::NoPayments,
+        });
+    }
+    Ok(())
+}
+
 /// Checks every payment of `request` and builds the upstream request that pays them.
 fn zip321_transaction_request(
     request: &PaymentRequest,
@@ -1607,12 +1614,7 @@ fn zip321_transaction_request(
             requested: request.network(),
         });
     }
-    if request.payments().is_empty() {
-        return Err(WalletError::PaymentRequestRejected {
-            payment_index: None,
-            kind: PaymentRequestRejectionKind::NoPayments,
-        });
-    }
+    require_payments(request.payments())?;
     let payments = request
         .payments()
         .iter()
@@ -2141,13 +2143,19 @@ mod tests {
 
         #[test]
         fn an_empty_request_is_refused() {
-            assert!(matches!(
+            for request in [
                 PaymentRequest::from_payments(Vec::new(), regtest()),
-                Err(WalletError::PaymentRequestRejected {
-                    payment_index: None,
-                    kind: PaymentRequestRejectionKind::NoPayments,
-                })
-            ));
+                PaymentRequest::from_uri("zcash:", regtest()),
+                PaymentRequest::from_uri("zcash:?", regtest()),
+            ] {
+                assert!(matches!(
+                    request,
+                    Err(WalletError::PaymentRequestRejected {
+                        payment_index: None,
+                        kind: PaymentRequestRejectionKind::NoPayments,
+                    })
+                ));
+            }
             assert_eq!(
                 rejection_of(Vec::new()),
                 Some((None, PaymentRequestRejectionKind::NoPayments))
