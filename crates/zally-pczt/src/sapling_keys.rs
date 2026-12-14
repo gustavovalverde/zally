@@ -50,19 +50,19 @@ pub(crate) fn is_account_spend(spend: &Spend, account_key: &ExtendedSpendingKey)
     let viewing_key = account_key.to_diversifiable_full_viewing_key();
     let external = &viewing_key.fvk().vk;
     let internal = viewing_key.to_internal_fvk().vk;
-    let randomizes_account_key = spend
+    let has_account_randomized_key = spend
         .alpha()
         .as_ref()
         .is_some_and(|alpha| external.ak().randomize(alpha) == *spend.rk());
-    let received_by_account = spend
+    let is_account_recipient = spend
         .recipient()
         .as_ref()
         .is_some_and(|recipient| receiving_scope(recipient, &viewing_key).is_some());
-    let carries_account_key = spend.proof_generation_key().as_ref().is_some_and(|key| {
+    let has_account_proof_key = spend.proof_generation_key().as_ref().is_some_and(|key| {
         let spend_viewing_key = key.to_viewing_key();
         spend_viewing_key == *external || spend_viewing_key == internal
     });
-    randomizes_account_key || received_by_account || carries_account_key
+    has_account_randomized_key || is_account_recipient || has_account_proof_key
 }
 
 fn receiving_scope(

@@ -75,7 +75,7 @@ async fn an_externally_signed_account_input_keeps_its_signature() -> Result<(), 
         signature_by(&response, inputs.account_external, &account.external_key)?,
         external_signature
     );
-    assert!(verifies(
+    assert!(has_valid_signature(
         &response,
         inputs.account_change,
         &account.change_key
@@ -111,7 +111,7 @@ async fn an_externally_signed_account_input_keeps_its_signature() -> Result<(), 
         (inputs.foreign, &parties.foreign.external_key),
         (inputs.account_change, &account.change_key),
     ] {
-        assert!(verifies(&combined, index, key)?);
+        assert!(has_valid_signature(&combined, index, key)?);
     }
     Ok(())
 }
@@ -124,7 +124,7 @@ async fn an_account_signature_that_does_not_verify_is_replaced() -> Result<(), T
     let account = &parties.account;
     let external = sign_externally(&original, inputs.account_external, &account.external_key)?;
     let corrupted = corrupt_signature(&external, inputs.account_external, &account.external_key)?;
-    assert!(!verifies(
+    assert!(!has_valid_signature(
         &corrupted,
         inputs.account_external,
         &account.external_key
@@ -134,12 +134,12 @@ async fn an_account_signature_that_does_not_verify_is_replaced() -> Result<(), T
         .sign_with_seed(corrupted, &account.seed)
         .await?;
 
-    assert!(verifies(
+    assert!(has_valid_signature(
         &response,
         inputs.account_external,
         &account.external_key
     )?);
-    assert!(verifies(
+    assert!(has_valid_signature(
         &response,
         inputs.account_change,
         &account.change_key
@@ -343,7 +343,7 @@ fn corrupt_signature(
 }
 
 /// Whether the input at `index` carries a signature by `key` that verifies against its sighash.
-fn verifies(pczt: &PcztBytes, index: usize, key: &SecretKey) -> Result<bool, TestError> {
+fn has_valid_signature(pczt: &PcztBytes, index: usize, key: &SecretKey) -> Result<bool, TestError> {
     let pubkey = key.public_key();
     let signature = signature_by(pczt, index, key)?;
     let (_, der) = signature
