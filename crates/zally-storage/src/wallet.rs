@@ -766,12 +766,11 @@ pub trait WalletStorage: Send + Sync + 'static {
         account_id: AccountId,
     ) -> Result<UnifiedAddress, StorageError>;
 
-    /// Generates a Unified Address that also carries a transparent (P2PKH) receiver.
+    /// Generates a Unified Address with all receivers available to the account.
     ///
-    /// Subject to the BIP-44 transparent gap limit: the upstream pre-generates 10 addresses
-    /// ahead of the reservation, so on a fresh wallet only one call succeeds before an
-    /// on-chain transaction must credit one of the reserved transparent addresses. Use
-    /// [`Self::derive_next_address`] for the unbounded shielded-only stream.
+    /// For accounts with a P2PKH key, SQLite selects an unexposed index in the configured
+    /// external window that can derive every requested receiver. The window advances
+    /// with observed use. [`Self::derive_next_address`] omits transparent receivers.
     ///
     /// `not_retryable` on gap-limit exhaustion or unknown account; `retryable` on transient I/O.
     async fn derive_next_address_with_transparent(

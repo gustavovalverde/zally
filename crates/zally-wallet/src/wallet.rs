@@ -288,12 +288,14 @@ impl Wallet {
             .map_err(WalletError::from)
     }
 
-    /// Derives a Unified Address that also carries a P2PKH (transparent) receiver.
+    /// Derives a Unified Address with all receivers available to the account.
     ///
-    /// Subject to the upstream BIP-44 transparent gap limit (10 unused addresses by
-    /// default): on a fresh wallet only one call succeeds before an on-chain transaction
-    /// must credit a reserved transparent address. Use [`Wallet::derive_next_address`] for
-    /// the unbounded shielded-only stream.
+    /// For an account with a transparent key, this consumes an unused index in the external
+    /// address window. Zally's SQLite default is 20 indices. Some indices cannot produce
+    /// every requested receiver, so fewer than 20 addresses may be available. Scanning use
+    /// of an address advances the window, even if its output was later spent.
+    ///
+    /// Use [`Wallet::derive_next_address`] for shielded addresses without this limit.
     ///
     /// `not_retryable` on gap-limit exhaustion; `requires_operator` on unknown account;
     /// `retryable` on transient I/O.

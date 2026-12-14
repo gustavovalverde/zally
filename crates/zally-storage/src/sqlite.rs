@@ -1529,12 +1529,6 @@ impl WalletStorage for Sqlite {
     ) -> Result<UnifiedAddress, StorageError> {
         let network = self.options.network;
 
-        // `AllAvailableKeys` resolves the request against the actual UFVK. P2PKH becomes
-        // `Require` for Zally UFVKs with a transparent component, which routes upstream
-        // into the gap-limit pre-generation path. The first call to this method
-        // on a fresh wallet returns a UA with a transparent receiver; subsequent calls
-        // fail with the gap-limit error until an on-chain transaction credits one of the
-        // reserved transparent addresses.
         self.with_db_mut(move |db| {
             let sqlite_uuid = resolve_account_uuid(db, network, account_id)?;
             let outcome = db
