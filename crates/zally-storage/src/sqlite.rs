@@ -7418,8 +7418,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pczt_extraction_requires_sapling_parameters_only_for_sapling_data()
-    -> Result<(), String> {
+    async fn extraction_requires_parameters_even_for_a_proven_sapling_output() -> Result<(), String>
+    {
         let directory = tempfile::TempDir::new().map_err(|err| err.to_string())?;
         let storage = Sqlite::new(
             SqliteOptions::for_network(
@@ -7460,7 +7460,7 @@ mod tests {
         let outcome = storage.extract_and_store_pczt(without_sapling).await;
         assert!(
             matches!(outcome, Err(StorageError::NotOpened)),
-            "a PCZT without Sapling data does not ask for the Sapling parameters: {outcome:?}"
+            "a PCZT without a Sapling bundle needs no Sapling parameters: {outcome:?}"
         );
         Ok(())
     }

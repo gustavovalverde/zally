@@ -1133,9 +1133,10 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// returns its raw bytes plus `tx_id`.
     ///
     /// Wraps `zcash_client_backend::data_api::wallet::extract_and_store_transaction_from_pczt`.
-    /// Loads Sapling verifying keys from the paths configured through
-    /// `SqliteOptions::with_sapling_proving_parameters`, or from the platform-default
-    /// parameter directory when no paths are configured.
+    /// Any Sapling spend or output requires Sapling verifying keys, even when all
+    /// proofs are present. `SQLite` loads the keys from the parameter files selected by
+    /// `SqliteOptions::with_sapling_proving_parameters`, or from the platform's default
+    /// directory. A PCZT without a Sapling bundle needs neither file.
     ///
     /// `not_retryable` on malformed PCZTs or missing authorizations; `requires_operator` on
     /// missing parameters; `retryable` on transient I/O.
