@@ -354,6 +354,11 @@ async fn pczt_at_nu7_round_trips_through_prover_signer_and_extractor() -> Result
     let extracted = storage.extract_and_store_pczt(signed.into_bytes()).await?;
 
     let transaction = Transaction::read(extracted.raw_bytes.as_slice(), BranchId::Nu7)?;
+    assert_eq!(
+        extracted.fee_zat.map(zally_core::Zatoshis::as_u64),
+        Some(transaction_fee_zat(&transaction)?),
+        "extraction reports the fee the transaction pays"
+    );
     let target_height = PCZT_CHAIN_TIP_HEIGHT + 1;
     assert_eq!(transaction.version(), TxVersion::V6);
     assert_eq!(transaction.consensus_branch_id(), BranchId::Nu7);
@@ -364,6 +369,106 @@ async fn pczt_at_nu7_round_trips_through_prover_signer_and_extractor() -> Result
         target_height + default_tx_expiry_delta(BranchId::Nu7)
     );
     Ok(())
+}
+
+/// Fee a transaction that spends no transparent output pays.
+fn transaction_fee_zat(transaction: &Transaction) -> Result<u64, TestError> {
+    super::reorg_fixtures::paid_fee_zat(transaction, |_| None)
+        .map_err(|err| TestError::fixture(err.to_string()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_with_a_target_expiry_reports_its_fee_when_sent_and_retried()
+-> Result<(), TestError> {
+    let network = regtest_with_nu7_at(1);
+    let temp = TempDir::new()?;
+    let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+        .map_err(|err| TestError::fixture(err.to_string()))?;
+    let (wallet, storage, account_id) = spending_wallet(network, &temp, &seed).await?;
+    let recipient = PaymentRecipient::UnifiedAddress {
+        encoded: storage
+            .derive_next_address(account_id)
+            .await?
+            .encode(&network.to_parameters()),
+        network,
+    };
+    let target = BlockHeight::from(PCZT_CHAIN_TIP_HEIGHT + TARGET_EXPIRY_BLOCKS);
+    let submitter = MockSubmitter::accepting(network).with_tx_id_derivation(nu7_transaction_id);
+
+    let sent = wallet
+        .send_payment(target_expiry_payment(
+            account_id, &recipient, target, &submitter,
+        )?)
+        .await?;
+    assert_eq!(sent.signed.tx_expiry_height, target);
+    let [paying_raw] = submitter
+        .handle()
+        .submitted_bytes()
+        .try_into()
+        .map_err(|_| TestError::fixture("the payment submits one transaction"))?;
+    let fee_zat = transaction_fee_zat(&Transaction::read(paying_raw.as_slice(), BranchId::Nu7)?)?;
+    assert!(fee_zat > 0);
+    assert_eq!(sent.signed.fee_zat.as_u64(), fee_zat);
+
+    let retried = wallet
+        .send_payment(target_expiry_payment(
+            account_id, &recipient, target, &submitter,
+        )?)
+        .await?;
+    assert_eq!(retried.tx_id(), sent.tx_id());
+    assert_eq!(
+        submitter.handle().submission_count(),
+        2,
+        "a retry submits the bound transaction again"
+    );
+    assert_eq!(
+        retried.signed.fee_zat.as_u64(),
+        fee_zat,
+        "a retry reports the fee the wallet recorded when it extracted the transaction"
+    );
+    Ok(())
+}
+
+/// Blocks above the wallet's tip where a payment's target expiry lands.
+const TARGET_EXPIRY_BLOCKS: u32 = 20;
+
+/// A wallet that owns one spendable Ironwood note, with its storage handle and account.
+async fn spending_wallet(
+    network: zally_core::Network,
+    temp: &TempDir,
+    seed: &SeedMaterial,
+) -> Result<(Wallet, zally_storage::Sqlite, zally_core::AccountId), TestError> {
+    let IronwoodNoteWallet {
+        storage,
+        account_id,
+        ..
+    } = wallet_with_ironwood_note(network, temp, seed).await?;
+    let tip = BlockHeight::from(PCZT_CHAIN_TIP_HEIGHT);
+    storage.record_chain_tips(tip, tip).await?;
+    let sealing = InMemorySealing::new();
+    sealing.seal_seed(seed).await?;
+    let (wallet, _) = Wallet::builder(network, sealing, storage.clone())
+        .open()
+        .await?;
+    wallet.set_retry_policy(RetryPolicy::none());
+    Ok((wallet, storage, account_id))
+}
+
+fn target_expiry_payment<'a>(
+    account_id: zally_core::AccountId,
+    recipient: &PaymentRecipient,
+    target: BlockHeight,
+    submitter: &'a MockSubmitter,
+) -> Result<zally_wallet::SendPaymentPlan<'a>, TestError> {
+    Ok(zally_wallet::SendPaymentPlan::conventional(
+        account_id,
+        zally_core::IdempotencyKey::try_from("pczt-target-expiry-0001")
+            .map_err(|err| TestError::fixture(err.to_string()))?,
+        recipient.clone(),
+        zatoshis(PAYMENT_ZAT)?,
+        submitter,
+    )
+    .with_target_expiry_height(target))
 }
 
 /// NU7 activation height for the chain on which a PCZT is created just before NU7.
@@ -506,19 +611,7 @@ async fn a_pczt_submission_retried_after_a_lost_acknowledgement_submits_the_same
     let temp = TempDir::new()?;
     let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
         .map_err(|err| TestError::fixture(err.to_string()))?;
-    let IronwoodNoteWallet {
-        storage,
-        account_id,
-        ..
-    } = wallet_with_ironwood_note(network, &temp, &seed).await?;
-    let tip = BlockHeight::from(PCZT_CHAIN_TIP_HEIGHT);
-    storage.record_chain_tips(tip, tip).await?;
-    let sealing = InMemorySealing::new();
-    sealing.seal_seed(&seed).await?;
-    let (wallet, _) = Wallet::builder(network, sealing, storage.clone())
-        .open()
-        .await?;
-    wallet.set_retry_policy(RetryPolicy::none());
+    let (wallet, storage, account_id) = spending_wallet(network, &temp, &seed).await?;
     let payment = ProposalPlan::conventional(
         account_id,
         PaymentRecipient::UnifiedAddress {
@@ -555,6 +648,14 @@ async fn a_pczt_submission_retried_after_a_lost_acknowledgement_submits_the_same
         "the retry submits the transaction the PCZT already extracted"
     );
     assert_eq!(wallet.extract_pczt(&signed).await?, retried.tx_id());
+    let paying_raw = received
+        .first()
+        .ok_or_else(|| TestError::fixture("the retry submitted the transaction"))?;
+    assert_eq!(
+        retried.signed.fee_zat.as_u64(),
+        transaction_fee_zat(&Transaction::read(paying_raw.as_slice(), BranchId::Nu7)?)?,
+        "the outcome reports the fee the transaction pays"
+    );
     Ok(())
 }
 

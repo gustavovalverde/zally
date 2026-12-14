@@ -30,6 +30,7 @@ use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_transparent::address::Script;
+use zcash_transparent::bundle::OutPoint;
 
 /// Funding transaction for the transparent UTXO the wallet shields.
 pub(crate) const TRANSPARENT_FUNDING_TX_ID: [u8; 32] = [0x77; 32];
@@ -149,6 +150,8 @@ pub(crate) struct FundedChain {
     pub shielding: Transaction,
     pub shielding_tx_id: TxId,
     pub shielding_key: IdempotencyKey,
+    /// What `Wallet::shield_transparent_funds` returned when it shielded the UTXO.
+    pub shielding_outcome: SendOutcome,
     pub funding_height: u32,
     pub tip_height: u32,
 }
@@ -247,6 +250,7 @@ pub(crate) async fn funded_chain_on(
         shielding,
         shielding_tx_id,
         shielding_key,
+        shielding_outcome: outcome,
         funding_height,
         tip_height,
     };
@@ -613,6 +617,52 @@ pub(crate) fn sapling_trees_after(
             ironwood_commitment_tree_size: 0,
         },
     })
+}
+
+/// Fee `transaction` pays, from its inputs and outputs.
+///
+/// The fee is what its transparent inputs spend, less its transparent outputs, plus the value
+/// balance of each shielded bundle. `prevout_zat` gives the amount of the output each
+/// transparent input spends.
+pub(crate) fn paid_fee_zat(
+    transaction: &Transaction,
+    prevout_zat: impl Fn(&OutPoint) -> Option<u64>,
+) -> Result<u64, FixtureError> {
+    let mut balance_zat = 0_i128;
+    if let Some(bundle) = transaction.transparent_bundle() {
+        for input in &bundle.vin {
+            let spent_zat = prevout_zat(input.prevout()).ok_or(FixtureError::Fixture(
+                "a transparent input spends an unknown output",
+            ))?;
+            balance_zat += i128::from(spent_zat);
+        }
+        for output in &bundle.vout {
+            balance_zat -= i128::from(output.value().into_u64());
+        }
+    }
+    if let Some(bundle) = transaction.sapling_bundle() {
+        balance_zat += i128::from(i64::from(*bundle.value_balance()));
+    }
+    if let Some(bundle) = transaction.orchard_bundle() {
+        balance_zat += i128::from(i64::from(*bundle.value_balance()));
+    }
+    if let Some(bundle) = transaction.ironwood_bundle() {
+        balance_zat += i128::from(i64::from(*bundle.value_balance()));
+    }
+    u64::try_from(balance_zat).map_err(|_| FixtureError::Fixture("outputs exceed inputs"))
+}
+
+/// Value of the output of `funding` that `outpoint` names, if `outpoint` names one.
+pub(crate) fn spent_output_zat(funding: &Transaction, outpoint: &OutPoint) -> Option<u64> {
+    if outpoint.hash() != funding.txid().as_ref() {
+        return None;
+    }
+    let index = usize::try_from(outpoint.n()).ok()?;
+    funding
+        .transparent_bundle()?
+        .vout
+        .get(index)
+        .map(|output| output.value().into_u64())
 }
 
 /// Transaction id of a serialized NU7 transaction, or all zeros when it does not parse.

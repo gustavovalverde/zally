@@ -23,8 +23,8 @@ use zcash_transparent::keys::NonHardenedChildIndex;
 
 use super::reorg_fixtures::{
     EventLog, FixtureError, FundedChain, PRE_FUNDING_TIP_HEIGHT, SPEND_TIP_HEIGHT,
-    TEX_RECIPIENT_HASH, compact_transaction, funded_chain_with_gap_limit, pay_tex,
-    sapling_trees_after, sync_to_tip,
+    TEX_RECIPIENT_HASH, compact_transaction, funded_chain_with_gap_limit, paid_fee_zat, pay_tex,
+    sapling_trees_after, spent_output_zat, sync_to_tip,
 };
 
 const PAYMENT_KEY: &str = "tex-payout-0001";
@@ -422,17 +422,24 @@ impl PaidThenRebuilt {
         );
         let retry_submitter =
             MockSubmitter::accepting(funded.base.network).with_tx_id_derivation(nu7_transaction_id);
+        let retried = pay_tex(
+            &funded.base,
+            PAYMENT_KEY,
+            TEX_RECIPIENT_HASH,
+            &retry_submitter,
+        )
+        .await?;
         assert_eq!(
-            pay_tex(
-                &funded.base,
-                PAYMENT_KEY,
-                TEX_RECIPIENT_HASH,
-                &retry_submitter
-            )
-            .await?
-            .tx_id(),
+            retried.tx_id(),
             self.paying_tx_id,
             "a retry answers with the mined payment"
+        );
+        assert_eq!(
+            retried.signed.fee_zat.as_u64(),
+            paid_fee_zat(&self.paying_step, |outpoint| {
+                spent_output_zat(&self.funding_step, outpoint)
+            })?,
+            "the rebuilt wallet reports the fee of the mined paying step"
         );
         assert!(
             retry_submitter.handle().submitted_bytes().is_empty(),

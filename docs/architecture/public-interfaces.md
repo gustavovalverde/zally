@@ -295,6 +295,8 @@ Pinning the verdict's lookup to an epoch made this breaking change to `ChainSour
 
 Paying a payment request in one transaction added `propose_payments` and `prepare_payments` to `WalletStorage` without breaking implementations outside Zally. Both have default bodies that fail with `StorageError::OperationUnsupported`, whose posture is `requires_operator`, so a backend that does not implement them refuses payment requests and never pays them another way.
 
+Reporting the paid fee (SPEND-4) added `PreparedTransaction::fee_zat`, set with `PreparedTransaction::with_fee_zat`, and `SendStepRow::fee_zat` without breaking implementations outside Zally. Both structs are `#[non_exhaustive]`. `PreparedTransaction::new` keeps its signature and leaves the fee unset, so the wallet reports a zero fee for a backend that does not set it.
+
 Binding the idempotency key before submission made these breaking changes:
 
 - Added `record_pending_submission`, which binds a key to the transaction that pays and records every transaction of the send as its steps, with their pending-broadcast inputs, in one storage transaction, and `release_pending_submission`, which undoes it for transactions that can never be mined.
@@ -378,7 +380,10 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **SPEND-1**: `Wallet::send_payment(SendPaymentPlan) -> SendOutcome`. Transparent and shielded recipients both supported.
 - **SPEND-2**: Refuse memo on transparent recipient (ZIP-302) at API call, including a Unified Address whose only receiver is transparent; typed error variant.
 - **SPEND-3**: TEX address support per ZIP-320: model TEX recipients distinctly and reject memos as transparent recipients.
-- **SPEND-4**: Conventional fee per ZIP-317.
+- **SPEND-4**: Conventional fee per ZIP-317. `SendOutcome::signed.fee_zat` reports the fee of the paying transaction. For a TEX payment, the funding transaction pays a separate fee. The preview includes both fees.
+  - `send_payment`, `send_payment_request`, and `shield_transparent_funds` take the fee from the corresponding proposal step. `extract_and_submit_pczt` and sends with a target expiry use the PCZT's inputs and outputs.
+  - A retry under a bound key (CORE-5) reads the stored fee before submission, whether the transaction is pending or mined.
+  - Zero indicates an unknown fee. The backend may omit it, the bound transaction may be missing from the wallet database, or a transparent input may spend an output of unknown amount.
 - **SPEND-5**: `nExpiryHeight` set per ZIP-203: the target height plus the default delta of the consensus branch active at the target height (40 blocks from Blossom until NU7, 120 from NU7 activation), or the ZIP 318 rolling expiry for a canonical pool crossing. `Proposal::expiry_height` reports the same height a send at the same tip builds. `ProposalSummary::min_target_height` stays the proposal's target height and `ProposalSummary::expiry_height` carries the built expiry.
 - **SPEND-6**: ZIP-321 payment URI parsing through `PaymentRequest::from_uri`.
   - `PaymentRequest::from_uri` and `PaymentRequest::from_payments` enforce CORE-6 on every recipient. A recipient must be encoded for the request's network and, from `from_payments`, also tagged with it and decode as the address kind its `PaymentRecipient` variant names. Decoding follows `ZcashAddress::convert_if_network`, so a Regtest request accepts the transparent encoding Regtest shares with Testnet. A failed check returns `WalletError::PaymentRequestRejected` with the payment's index and `RecipientNetworkMismatch` or `RecipientMalformed`.
@@ -396,7 +401,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
   - A TEX recipient is refused with `PaymentRequestRejectionKind::TexRecipient`: ZIP 320 pays it from a second transaction, and a request is paid by one. Pay a TEX address with `Wallet::send_payment`.
   - Input selection, input locks, the ZIP 218 check (SPEND-12), the build, and the release of locked inputs after a failed build follow SPEND-7 and SPEND-10. They run through `WalletStorage::propose_payments` and `WalletStorage::prepare_payments`, which refuse a proposal of more than one transaction with `ProposalRejectionKind::Other`.
   - The idempotency key works as in CORE-5. The wallet does not compare a retried request with the one the key was first used for, so a changed request under a bound key returns the first transaction and pays nothing new.
-  - `SendOutcome::signed.fee_zat` stays zero, as for SPEND-1; read the fee from the preview.
+  - `SendOutcome::signed.fee_zat` is the fee the transaction pays (SPEND-4). It can differ from the preview's fee when the wallet's notes change between the two calls.
   - `PaymentRequest::from_uri` keeps every payment of a URI. The v1 runtime canonicalizer still accepts a single payment.
 
   See [ADR-0009](../adrs/0009-one-transaction-payment-requests.md).

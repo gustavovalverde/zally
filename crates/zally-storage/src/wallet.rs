@@ -229,10 +229,13 @@ pub struct PreparedTransaction {
     /// not been mined. Callers use this to bound the time they wait for confirmation
     /// before classifying the broadcast as expired.
     pub tx_expiry_height: BlockHeight,
+    /// Fee the transaction pays, as the backend stored it with the transaction, or `None`
+    /// when the backend does not report it. Set with [`Self::with_fee_zat`].
+    pub fee_zat: Option<Zatoshis>,
 }
 
 impl PreparedTransaction {
-    /// Constructs a prepared transaction record.
+    /// Constructs a prepared transaction record that reports no fee.
     #[must_use]
     pub const fn new(
         tx_id: TxId,
@@ -245,7 +248,15 @@ impl PreparedTransaction {
             raw_bytes,
             transparent_inputs,
             tx_expiry_height,
+            fee_zat: None,
         }
+    }
+
+    /// Returns the record with the fee the transaction pays.
+    #[must_use]
+    pub const fn with_fee_zat(mut self, fee_zat: Zatoshis) -> Self {
+        self.fee_zat = Some(fee_zat);
+        self
     }
 }
 

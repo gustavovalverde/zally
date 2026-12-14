@@ -5,7 +5,7 @@
 | Status | Accepted on 2026-12-14 |
 | Product | Zally |
 | Domain | Payment requests, input locks, and retries |
-| Related | [Public interfaces](../architecture/public-interfaces.md) (CORE-5, SPEND-12, SPEND-13), [rejections](../reference/error-vocabulary.md#paymentrequestrejectionkind), [dispense reservations](0003-dispense-reservations.md) |
+| Related | [Public interfaces](../architecture/public-interfaces.md) (CORE-5, SPEND-4, SPEND-12, SPEND-13), [rejections](../reference/error-vocabulary.md#paymentrequestrejectionkind), [dispense reservations](0003-dispense-reservations.md) |
 
 ## Context
 
@@ -45,5 +45,9 @@ The recipients share a transaction and its fee. An operator must decide whether 
 the outputs is acceptable. A failed submission leaves the transaction bound for replay.
 
 Preview and send select notes separately. A change to spendable notes can change the fee.
-Read `PaymentRequestProposal::fee_zat` for the preview. In this version
-`SendOutcome::signed.fee_zat` remains zero.
+`PaymentRequestProposal::fee_zat` is the preview. `SendOutcome::signed.fee_zat` reports
+the transaction's fee when available, including on replay. Zero means the fee is unknown.
+
+## Revision history
+
+- 2026-12-14. Document how callers can compare the preview with the fee paid.

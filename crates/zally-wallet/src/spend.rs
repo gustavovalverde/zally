@@ -476,16 +476,23 @@ impl PaymentRequestProposal {
 ///
 /// Produced by `Wallet::sign_pczt` and by the internal sign step inside
 /// `Wallet::send_payment`. The transaction is fully signed but has not yet
-/// been handed to a [`zally_chain::Submitter`]. `fee_zat` reflects the fee
-/// the proposal allocated; `tx_id` is the ZIP-244 identifier of the signed
-/// transaction. Phase 2d of Proposal-0003 fills the full PCZT path; this
-/// type lands in 2e ahead of that to lock the vocabulary.
+/// been handed to a [`zally_chain::Submitter`]. `fee_zat` is the fee the
+/// transaction pays; `tx_id` is the ZIP-244 identifier of the signed
+/// transaction.
 #[derive(Clone, Debug)]
 pub struct SignedPczt {
     /// Transaction identifier of the signed transaction.
     pub tx_id: TxId,
-    /// Fee allocated by the proposal builder, in zatoshis. Zero until the
-    /// 2d PCZT path threads the proposal-fee value through here.
+    /// Fee the transaction pays, in zatoshis, as the wallet recorded it when it built or
+    /// extracted the transaction. A retry that returns the transaction an idempotency key
+    /// already names reports the same fee, whether the transaction is pending or mined.
+    ///
+    /// For a multi-step (ZIP 320) TEX payment this is the fee of the paying transaction, the
+    /// last step. The step that funds it pays its own fee, which is not included.
+    ///
+    /// Zero when the wallet holds no record of the fee: the storage backend does not report
+    /// it, or the transaction a key names is missing from the wallet database or spends a
+    /// transparent output whose value the wallet does not know.
     pub fee_zat: zally_core::Zatoshis,
     /// Block height at which Zcash consensus will reject this transaction
     /// if it has not been mined.
@@ -568,7 +575,8 @@ impl Wallet {
     /// loaded from the platform-default Sapling params location, then submits the raw
     /// transaction bytes through the supplied `Submitter`. Multi-step proposals (ZIP 320)
     /// submit each step in order; the returned transaction is the last one, which pays the
-    /// recipient.
+    /// recipient, and `outcome.signed.fee_zat` is that transaction's fee
+    /// ([`SignedPczt::fee_zat`]).
     ///
     /// `plan.idempotency` makes the send idempotent. The key is bound to the paying
     /// transaction before anything is submitted. A key that already names a transaction
@@ -645,7 +653,7 @@ impl Wallet {
                 .map_err(WalletError::from)?
         };
         let visible_tip = self.inner.storage.find_visible_tip().await?;
-        let (result_tx_id, tx_expiry_height) = self
+        let signed = self
             .submit_and_record_pending(
                 SubmissionContext {
                     operation: "send_payment.submit",
@@ -659,15 +667,11 @@ impl Wallet {
             .await?;
 
         Ok(SendOutcome {
-            signed: SignedPczt {
-                tx_id: result_tx_id,
-                fee_zat: zally_core::Zatoshis::zero(),
-                tx_expiry_height,
-            },
             broadcast: BroadcastOutcome {
-                tx_id: result_tx_id,
+                tx_id: signed.tx_id,
                 broadcast_at_height: visible_tip.unwrap_or_else(|| BlockHeight::from(0)),
             },
+            signed,
         })
     }
 
@@ -719,8 +723,9 @@ impl Wallet {
     /// retry with a changed request still returns the first transaction and pays nothing
     /// new. Use a new key for a new request.
     ///
-    /// The fee is not reported on the outcome: `outcome.signed.fee_zat` is zero, as for
-    /// [`Wallet::send_payment`]. Read the fee from [`Wallet::propose_payment_request`].
+    /// `outcome.signed.fee_zat` is the fee the transaction pays ([`SignedPczt::fee_zat`]). It
+    /// can differ from the fee [`Wallet::propose_payment_request`] previewed when the
+    /// wallet's notes changed in between.
     ///
     /// `not_retryable` on [`WalletError::PaymentRequestRejected`] or insufficient balance;
     /// `not_retryable` on a wallet without local spend authority;
@@ -765,7 +770,7 @@ impl Wallet {
             .prepare_payments(plan.account_id, transaction_request, &seed)
             .await?;
         let visible_tip = self.inner.storage.find_visible_tip().await?;
-        let (tx_id, tx_expiry_height) = self
+        let signed = self
             .submit_and_record_pending(
                 SubmissionContext {
                     operation: "send_payment_request.submit",
@@ -779,15 +784,11 @@ impl Wallet {
             .await?;
 
         Ok(SendOutcome {
-            signed: SignedPczt {
-                tx_id,
-                fee_zat: Zatoshis::zero(),
-                tx_expiry_height,
-            },
             broadcast: BroadcastOutcome {
-                tx_id,
+                tx_id: signed.tx_id,
                 broadcast_at_height: visible_tip.unwrap_or_else(|| BlockHeight::from(0)),
             },
+            signed,
         })
     }
 
@@ -936,7 +937,7 @@ impl Wallet {
             .await
             .map_err(WalletError::from)?;
         let visible_tip = self.inner.storage.find_visible_tip().await?;
-        let (result_tx_id, tx_expiry_height) = self
+        let signed = self
             .submit_and_record_pending(
                 SubmissionContext {
                     operation: "shield_transparent_funds.submit",
@@ -950,15 +951,11 @@ impl Wallet {
             .await?;
 
         Ok(SendOutcome {
-            signed: SignedPczt {
-                tx_id: result_tx_id,
-                fee_zat: zally_core::Zatoshis::zero(),
-                tx_expiry_height,
-            },
             broadcast: BroadcastOutcome {
-                tx_id: result_tx_id,
+                tx_id: signed.tx_id,
                 broadcast_at_height: visible_tip.unwrap_or_else(|| BlockHeight::from(0)),
             },
+            signed,
         })
     }
 
@@ -979,20 +976,24 @@ impl Wallet {
     /// reached the node and keeps everything; the pending-broadcast verdict frees the key if
     /// that transaction is never mined.
     ///
-    /// Returns the paying transaction's `(tx_id, tx_expiry_height)` pair so callers can
-    /// pass expiry through to consumers that need to bound their wait for confirmation.
+    /// Returns the paying transaction's identifier, fee, and expiry height; the fee comes
+    /// from `prepared`, so reporting it reads nothing after the submission.
     async fn submit_and_record_pending(
         &self,
         submission: SubmissionContext<'_>,
         prepared: Vec<zally_storage::PreparedTransaction>,
-    ) -> Result<(TxId, BlockHeight), WalletError> {
+    ) -> Result<SignedPczt, WalletError> {
         let Some(paying) = prepared.last() else {
             return Err(WalletError::ProposalRejected {
                 kind: ProposalRejectionKind::Other,
                 reason: "transaction construction returned no transactions".into(),
             });
         };
-        let paying_result = (paying.tx_id, paying.tx_expiry_height);
+        let paying_signed = SignedPczt {
+            tx_id: paying.tx_id,
+            fee_zat: paying.fee_zat.unwrap_or_else(Zatoshis::zero),
+            tx_expiry_height: paying.tx_expiry_height,
+        };
         let broadcast_at_ms = current_unix_ms();
         let records = prepared
             .iter()
@@ -1006,7 +1007,7 @@ impl Wallet {
             .collect();
         self.inner
             .storage
-            .record_pending_submission(submission.idempotency.clone(), paying_result.0, records)
+            .record_pending_submission(submission.idempotency.clone(), paying_signed.tx_id, records)
             .await?;
 
         for (step_index, transaction) in prepared.iter().enumerate() {
@@ -1050,7 +1051,7 @@ impl Wallet {
             }
             return Err(error);
         }
-        Ok(paying_result)
+        Ok(paying_signed)
     }
 
     /// Returns the transaction `key` already names, or `None` when it names none.
@@ -1064,7 +1065,8 @@ impl Wallet {
     /// key stays bound. A step the next block can no longer include fails the retry with
     /// [`WalletError::PendingBroadcastUnsettled`] until the pending-broadcast verdict settles
     /// the send. A transaction the wallet holds no bytes for is returned as it is: the wallet
-    /// has seen it mined, or the key was recorded outside a send.
+    /// has seen it mined, or the key was recorded outside a send. The reported fee is the one
+    /// the send steps carry, read before anything is submitted.
     ///
     /// Runs before the source-health refusal, so a key that already names a transaction keeps
     /// answering with it while new spends are refused.
@@ -1083,6 +1085,9 @@ impl Wallet {
             .and_then(|step| step.raw_bytes.as_deref())
             .and_then(|raw_bytes| zally_chain::parse_transaction_expiry_height(raw_bytes).ok())
             .unwrap_or_else(|| BlockHeight::from(0));
+        let fee_zat = paying
+            .and_then(|step| step.fee_zat)
+            .unwrap_or_else(Zatoshis::zero);
         let visible_tip = self.inner.storage.find_visible_tip().await?;
         let is_paying_pending =
             paying.is_some_and(|step| step.mined_height.is_none() && step.raw_bytes.is_some());
@@ -1112,7 +1117,7 @@ impl Wallet {
         Ok(Some(SendOutcome {
             signed: SignedPczt {
                 tx_id,
-                fee_zat: zally_core::Zatoshis::zero(),
+                fee_zat,
                 tx_expiry_height,
             },
             broadcast: BroadcastOutcome {

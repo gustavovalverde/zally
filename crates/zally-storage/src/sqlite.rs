@@ -10,7 +10,7 @@
 //! [`Sqlite`] is a cheap [`Clone`] handle holding only the
 //! channel sender; the actor lives until every clone is dropped.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -64,7 +64,7 @@ use zcash_keys::keys::transparent::gap_limits::GapLimits;
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey};
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters as _};
 use zcash_protocol::memo::Memo;
-use zcash_protocol::value::Zatoshis as UpstreamZatoshis;
+use zcash_protocol::value::{BalanceError, Zatoshis as UpstreamZatoshis};
 use zcash_protocol::{PoolType, ShieldedPool};
 use zcash_transparent::address::Script;
 use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
@@ -2313,6 +2313,7 @@ impl WalletStorage for Sqlite {
             posture: FailurePosture::NotRetryable,
         })?;
         let lock_owner = pending_pczt_lock_owner(&parsed)?;
+        let spent_outputs = pczt_spent_outputs(&parsed);
         let prover = self.options.resolve_sapling_prover()?;
         let (spend_vk, output_vk) = prover.verifying_keys();
 
@@ -2357,12 +2358,18 @@ impl WalletStorage for Sqlite {
                 // envelope, so the operator pending-broadcast read model has no inputs to
                 // record. Upstream transaction storage still persists the spends and clears
                 // the proposal locks.
-                let prepared = crate::wallet::PreparedTransaction::new(
+                let mut prepared = crate::wallet::PreparedTransaction::new(
                     zally_core::TxId::from_bytes(*tx_id.as_ref()),
                     raw_bytes,
                     Vec::new(),
                     tx_expiry_height,
                 );
+                // The fee upstream stored with the transaction, from the same input values.
+                if let Ok(Some(fee)) = stored.fee_paid(|outpoint| {
+                    Ok::<_, BalanceError>(spent_outputs.get(outpoint).copied())
+                }) {
+                    prepared = prepared.with_fee_zat(Zatoshis::from(fee));
+                }
                 record_finalized_pczt_bytes(ledger.as_ref(), prepared.tx_id, &pczt_bytes)?;
                 if let Some(lock_owner) = lock_owner {
                     delete_pending_pczt_inputs(ledger.as_ref(), lock_owner)?;
@@ -2522,18 +2529,20 @@ impl WalletStorage for Sqlite {
             step_ids
                 .into_iter()
                 .map(|step_id| {
-                    let (raw_bytes, mined_height) = conn
+                    let (raw_bytes, mined_height, fee) = conn
                         .query_row(
                             "SELECT IFNULL( \
                                  (SELECT raw FROM transactions WHERE txid = ?1), \
                                  (SELECT raw_tx_bytes FROM ext_zally_reverted_broadcasts \
                                   WHERE tx_id_bytes = ?1)), \
-                             (SELECT mined_height FROM transactions WHERE txid = ?1)",
+                             (SELECT mined_height FROM transactions WHERE txid = ?1), \
+                             (SELECT fee FROM transactions WHERE txid = ?1)",
                             [step_id.as_bytes().as_slice()],
                             |row| {
                                 Ok((
                                     row.get::<_, Option<Vec<u8>>>(0)?,
                                     row.get::<_, Option<u32>>(1)?,
+                                    row.get::<_, Option<i64>>(2)?,
                                 ))
                             },
                         )
@@ -2542,6 +2551,21 @@ impl WalletStorage for Sqlite {
                         tx_id: step_id,
                         raw_bytes,
                         mined_height: mined_height.map(BlockHeight::from),
+                        // Informational only: an unreadable fee must not fail the replay or
+                        // the pending-broadcast verdict that read these rows.
+                        fee_zat: fee.and_then(|fee| {
+                            decode_row_zatoshis(fee, "transactions.fee")
+                                .inspect_err(|error| {
+                                    tracing::warn!(
+                                        target: "zally::storage",
+                                        event = "send_step_fee_unreadable",
+                                        tx_id = %step_id,
+                                        %error,
+                                        "the stored fee is out of range; reporting it as unknown"
+                                    );
+                                })
+                                .ok()
+                        }),
                     })
                 })
                 .collect()
@@ -3822,6 +3846,23 @@ fn pending_pczt_lock_owner(pczt: &pczt::Pczt) -> Result<Option<LockOwner>, Stora
             Ok(LockOwner::new(owner_bytes))
         })
         .transpose()
+}
+
+/// The outputs a PCZT's transparent inputs spend, with their amounts, which the PCZT carries
+/// and the extracted transaction does not. An out-of-range amount is omitted, so the fee
+/// stays unknown.
+fn pczt_spent_outputs(pczt: &pczt::Pczt) -> BTreeMap<UpstreamOutPoint, UpstreamZatoshis> {
+    pczt.transparent()
+        .inputs()
+        .iter()
+        .filter_map(|input| {
+            let spent_zat = UpstreamZatoshis::from_u64(*input.value()).ok()?;
+            Some((
+                UpstreamOutPoint::new(*input.prevout_txid(), *input.prevout_index()),
+                spent_zat,
+            ))
+        })
+        .collect()
 }
 
 /// Upsert SQL for [`crate::WalletStorage::record_pending_broadcast_inputs`].
@@ -5816,7 +5857,8 @@ fn prepared_transactions_with_inputs<'a, FeeRuleT, NoteRefT>(
                 posture: FailurePosture::NotRetryable,
             })?;
         let tx_expiry_height = BlockHeight::from(u32::from(stored.expiry_height()));
-        let transparent_inputs = steps.get(step_index).map_or_default(|step| {
+        let step = steps.get(step_index);
+        let transparent_inputs = step.map_or_default(|step| {
             step.transparent_inputs()
                 .iter()
                 .map(|utxo| {
@@ -5830,12 +5872,17 @@ fn prepared_transactions_with_inputs<'a, FeeRuleT, NoteRefT>(
                 })
                 .collect::<Vec<_>>()
         });
-        prepared.push(crate::wallet::PreparedTransaction::new(
+        let transaction = crate::wallet::PreparedTransaction::new(
             zally_core::TxId::from_bytes(*tx_id.as_ref()),
             raw_bytes,
             transparent_inputs,
             tx_expiry_height,
-        ));
+        );
+        // `create_proposed_transactions` stores each step's transaction with this fee.
+        prepared.push(match step {
+            Some(step) => transaction.with_fee_zat(Zatoshis::from(step.balance().fee_required())),
+            None => transaction,
+        });
     }
     Ok(prepared)
 }

@@ -102,6 +102,11 @@ async fn a_payment_request_pays_every_recipient_in_one_transaction() -> Result<(
         "the preview reports the fee the transaction pays"
     );
     assert_eq!(
+        outcome.signed.fee_zat.as_u64(),
+        paid.fee_zat,
+        "the outcome reports the fee the transaction pays"
+    );
+    assert_eq!(
         base.storage
             .find_idempotent_submission(&payment_key()?)
             .await?,
@@ -150,6 +155,20 @@ async fn a_retry_after_a_failed_submit_pays_nothing_new() -> Result<(), FixtureE
         vec![bound, bound],
         "every submission carried the one bound transaction"
     );
+    let raw = submitter
+        .handle()
+        .submitted_bytes()
+        .pop()
+        .ok_or(FixtureError::Fixture("the retry submitted the transaction"))?;
+    let fee_zat = PaidOutputs::read(&raw, &recipients.sapling_ivk)?.fee_zat;
+    assert!(fee_zat > 0);
+    for outcome in [&retried, &changed] {
+        assert_eq!(
+            outcome.signed.fee_zat.as_u64(),
+            fee_zat,
+            "a retry reports the fee of the bound transaction"
+        );
+    }
     Ok(())
 }
 
