@@ -387,12 +387,12 @@ fn mine_history(
     Ok(outstanding_tx_id)
 }
 
-/// A non-coinbase transaction spending `inputs` into one output of `value_zat` to `script`.
+/// A non-coinbase transaction spending `inputs` into one output of `amount_zat` to `script`.
 fn transparent_transaction(
     tx_id: TxId,
     inputs: Vec<CompactTransparentInput>,
     script: Vec<u8>,
-    value_zat: u64,
+    amount_zat: u64,
 ) -> Result<CompactTransaction, FixtureError> {
     Ok(CompactTransaction {
         index: 1,
@@ -404,7 +404,7 @@ fn transparent_transaction(
         ironwood_actions: Vec::new(),
         transparent_inputs: inputs,
         transparent_outputs: vec![CompactTransparentOutput {
-            value_zat: zatoshis(value_zat)?,
+            value_zat: zatoshis(amount_zat)?,
             script_pub_key_bytes: script,
         }],
     })

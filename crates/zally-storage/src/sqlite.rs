@@ -5083,8 +5083,13 @@ struct InMemoryBlockSource {
 }
 
 impl InMemoryBlockSource {
-    /// The addresses the blocks' transparent outputs pay, decoded as the compact scanner
-    /// decodes them.
+    fn has_transparent_outputs(&self) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.vtx)
+            .any(|tx| !tx.vout.is_empty())
+    }
+
     fn list_transparent_recipients(&self) -> HashSet<TransparentAddress> {
         self.blocks
             .iter()
@@ -6773,7 +6778,11 @@ impl PreparedScan {
         ledger: &rusqlite::Connection,
     ) -> Result<crate::wallet::ScanResult, StorageError> {
         let summary = db.transactionally(|wdb| {
-            let mut known_receivers = list_transparent_receiver_addresses(wdb)?;
+            let mut known_receivers = self
+                .source
+                .has_transparent_outputs()
+                .then(|| list_transparent_receiver_addresses(wdb))
+                .transpose()?;
             let mut batch_recipients = None;
             loop {
                 let summary = zcash_client_backend::data_api::chain::scan_cached_blocks(
@@ -6785,17 +6794,19 @@ impl PreparedScan {
                     self.limit,
                 )
                 .map_err(|err| map_scan_error(&err))?;
-                let receivers = list_transparent_receiver_addresses(wdb)?;
-                let mut added_receivers = receivers.difference(&known_receivers).peekable();
-                let has_newly_known_recipient = added_receivers.peek().is_some() && {
-                    let recipients = batch_recipients
-                        .get_or_insert_with(|| self.source.list_transparent_recipients());
-                    added_receivers.any(|receiver| recipients.contains(receiver))
-                };
-                if !has_newly_known_recipient {
+                let Some(known) = known_receivers.as_mut() else {
                     return Ok::<_, StorageError>(summary);
+                };
+                let receivers = list_transparent_receiver_addresses(wdb)?;
+                let has_another_recipient = receivers.difference(known).any(|receiver| {
+                    batch_recipients
+                        .get_or_insert_with(|| self.source.list_transparent_recipients())
+                        .contains(receiver)
+                });
+                if !has_another_recipient {
+                    return Ok(summary);
                 }
-                known_receivers.extend(receivers);
+                known.extend(receivers);
             }
         })?;
         restore_pending_pczt_locks(db, ledger)?;
@@ -6807,21 +6818,13 @@ impl PreparedScan {
     }
 }
 
-/// Every transparent address the scanner attributes to the wallet.
-fn list_transparent_receiver_addresses<W>(
-    wallet: &W,
-) -> Result<HashSet<TransparentAddress>, StorageError>
-where
-    W: WalletRead,
-    W::Error: std::fmt::Display,
-{
+fn list_transparent_receiver_addresses(
+    wallet: &impl WalletRead<Error = SqliteClientError>,
+) -> Result<HashSet<TransparentAddress>, StorageError> {
     wallet
         .get_transparent_receiver_accounts()
         .map(|receivers| receivers.into_keys().collect())
-        .map_err(|err| StorageError::SqliteFailed {
-            reason: format!("get_transparent_receiver_accounts failed: {err}"),
-            posture: FailurePosture::NotRetryable,
-        })
+        .map_err(|err| map_sqlite_error(&err))
 }
 
 fn update_upstream_chain_tip(db: &mut Db, tip_height: BlockHeight) -> Result<(), StorageError> {

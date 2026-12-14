@@ -1,13 +1,7 @@
-//! One `WalletStorage::scan_blocks` call records every transparent output of its batch that
-//! pays the wallet, including outputs at receivers the wallet learns of only because earlier
-//! outputs of the same batch used the addresses before them.
+//! Transparent discovery in a repeated scan preserves shielded funds and transaction history.
 //!
-//! Each case shields a recorded transparent UTXO into Sapling, then serves one batch holding a
-//! run of consecutive external addresses that each receive and then spend, reaching past the
-//! window the wallet knew when the batch began, and one output left unspent at the address after
-//! the run. The shielding is mined either first in that batch or in the batch before it. Each
-//! case checks the balance, the history, the receivers, and that the Sapling note stays
-//! spendable, and that scanning the same batch again changes none of them.
+//! The shielding is mined either in the batch that advances the address window or just before it.
+//! Scanning the batch again must leave every transfer counted once and the Sapling note spendable.
 
 use std::collections::HashMap;
 
@@ -30,8 +24,7 @@ use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_transparent::address::{Script, TransparentAddress};
 use zcash_transparent::keys::{IncomingViewingKey as _, NonHardenedChildIndex};
 
-#[path = "fixtures/sapling_proving_parameters.rs"]
-mod sapling_proving_parameters;
+use crate::sapling_proving_parameters;
 
 const GAP: u32 = 3;
 const FUNDED_TIP_HEIGHT: u32 = 110;
@@ -268,7 +261,7 @@ fn transparent_transaction(
     tx_id: TxId,
     inputs: Vec<CompactTransparentInput>,
     script: Vec<u8>,
-    value_zat: u64,
+    amount_zat: u64,
 ) -> Result<CompactTransaction, TestError> {
     Ok(CompactTransaction {
         index: 1,
@@ -280,7 +273,7 @@ fn transparent_transaction(
         ironwood_actions: Vec::new(),
         transparent_inputs: inputs,
         transparent_outputs: vec![CompactTransparentOutput {
-            value_zat: zatoshis(value_zat)?,
+            value_zat: zatoshis(amount_zat)?,
             script_pub_key_bytes: script,
         }],
     })
@@ -379,11 +372,11 @@ fn sapling_frontier_bytes(transaction: &Transaction) -> Result<Vec<u8>, TestErro
 
 /// Value the shielding moved into Sapling.
 fn shielded_zat(transaction: &Transaction) -> Result<u64, TestError> {
-    let value_balance = transaction
+    let balance_delta_zat = transaction
         .sapling_bundle()
         .map(|bundle| i64::from(*bundle.value_balance()))
         .ok_or(TestError::Fixture("shielding has no Sapling bundle"))?;
-    u64::try_from(-value_balance).map_err(|_| TestError::Fixture("shielding value balance"))
+    u64::try_from(-balance_delta_zat).map_err(|_| TestError::Fixture("shielding value balance"))
 }
 
 fn zatoshis(zat: u64) -> Result<Zatoshis, TestError> {
