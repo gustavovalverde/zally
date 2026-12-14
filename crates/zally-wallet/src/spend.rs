@@ -16,7 +16,7 @@ use zally_core::{
 };
 use zally_storage::ProposalRejectionKind;
 
-use crate::error::{PaymentRequestRejectionKind, WalletError};
+use crate::error::{PaymentRequestRejectionKind, ShieldedSweepRejectionKind, WalletError};
 use crate::wallet::{Wallet, current_unix_ms};
 
 /// Submit-time context bundled per spend call.
@@ -130,6 +130,7 @@ impl PaymentRequest {
                 .enumerate()
                 .find_map(|(payment_index, payment)| {
                     checked_recipient(&payment.recipient, network)
+                        .map_err(PaymentRequestRejectionKind::from)
                         .err()
                         .map(|kind| (payment_index, kind))
                 })
@@ -283,19 +284,17 @@ fn zip321_failure_reason(err: &zip321::Zip321Error) -> String {
 fn address_on_network(
     address: zcash_address::ZcashAddress,
     network: Network,
-) -> Result<zcash_keys::address::Address, PaymentRequestRejectionKind> {
+) -> Result<zcash_keys::address::Address, RecipientRejection> {
     let network_type =
         zcash_protocol::consensus::Parameters::network_type(&network.to_parameters());
     address
         .convert_if_network::<zcash_keys::address::Address>(network_type)
         .map_err(|err| match err {
             zcash_address::ConversionError::IncorrectNetwork { .. } => {
-                PaymentRequestRejectionKind::RecipientNetworkMismatch
+                RecipientRejection::NetworkMismatch
             }
             zcash_address::ConversionError::Unsupported(_)
-            | zcash_address::ConversionError::User(_) => {
-                PaymentRequestRejectionKind::RecipientMalformed
-            }
+            | zcash_address::ConversionError::User(_) => RecipientRejection::Malformed,
         })
 }
 
@@ -318,14 +317,13 @@ fn recipient_on_network(
 fn checked_recipient(
     recipient: &PaymentRecipient,
     network: Network,
-) -> Result<(zcash_address::ZcashAddress, zcash_keys::address::Address), PaymentRequestRejectionKind>
-{
+) -> Result<(zcash_address::ZcashAddress, zcash_keys::address::Address), RecipientRejection> {
     use zcash_keys::address::Address;
     if recipient.network() != network {
-        return Err(PaymentRequestRejectionKind::RecipientNetworkMismatch);
+        return Err(RecipientRejection::NetworkMismatch);
     }
     let address = zcash_address::ZcashAddress::try_from_encoded(recipient.encoded())
-        .map_err(|_| PaymentRequestRejectionKind::RecipientMalformed)?;
+        .map_err(|_| RecipientRejection::Malformed)?;
     let decoded = address_on_network(address.clone(), network)?;
     let is_declared_kind = matches!(
         (recipient, &decoded),
@@ -340,7 +338,7 @@ fn checked_recipient(
     if is_declared_kind {
         Ok((address, decoded))
     } else {
-        Err(PaymentRequestRejectionKind::RecipientMalformed)
+        Err(RecipientRejection::Malformed)
     }
 }
 
@@ -466,6 +464,56 @@ impl PaymentRequestProposal {
     }
 
     /// ZIP-317 fee of the transaction that pays the request.
+    #[must_use]
+    pub const fn fee_zat(&self) -> Zatoshis {
+        self.fee_zat
+    }
+}
+
+/// The amount and fee of a shielded sweep.
+///
+/// [`Wallet::propose_shielded_sweep`] returns the sweep the wallet can build now, and
+/// [`Wallet::send_shielded_sweep`] builds a sweep only when it matches an approved quote
+/// exactly. The recipient receives `total_zat` and the transaction pays `fee_zat`. A
+/// quote locks nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShieldedSweepQuote {
+    sweep: ShieldedSweepPlan,
+    total_zat: Zatoshis,
+    fee_zat: Zatoshis,
+}
+
+impl ShieldedSweepQuote {
+    /// Restores the exact plan, amount, and fee that the host approved earlier.
+    /// Use the quote from [`Wallet::propose_shielded_sweep`] for a fresh approval.
+    #[must_use]
+    pub const fn new(sweep: ShieldedSweepPlan, total_zat: Zatoshis, fee_zat: Zatoshis) -> Self {
+        Self {
+            sweep,
+            total_zat,
+            fee_zat,
+        }
+    }
+
+    /// The account, pool, recipient, and memo covered by this quote.
+    #[must_use]
+    pub const fn sweep(&self) -> &ShieldedSweepPlan {
+        &self.sweep
+    }
+
+    /// Network of the quoted payment.
+    #[must_use]
+    pub fn network(&self) -> Network {
+        self.sweep.recipient.network()
+    }
+
+    /// Value the recipient receives, excluding the fee.
+    #[must_use]
+    pub const fn total_zat(&self) -> Zatoshis {
+        self.total_zat
+    }
+
+    /// ZIP-317 fee of the sweep transaction.
     #[must_use]
     pub const fn fee_zat(&self) -> Zatoshis {
         self.fee_zat
@@ -776,6 +824,126 @@ impl Wallet {
                     operation: "send_payment_request.submit",
                     submitter: plan.submitter,
                     account_id: plan.account_id,
+                    visible_tip,
+                    idempotency: &plan.idempotency,
+                },
+                vec![prepared],
+            )
+            .await?;
+
+        Ok(SendOutcome {
+            broadcast: BroadcastOutcome {
+                tx_id: signed.tx_id,
+                broadcast_at_height: visible_tip.unwrap_or_else(|| BlockHeight::from(0)),
+            },
+            signed,
+        })
+    }
+
+    /// Quotes a single payment of every spendable note in one shielded pool, less its ZIP-317 fee.
+    ///
+    /// The quote keeps the plan with the amounts. Review its recipient, memo, pool, amount,
+    /// and fee before sending. Protect the whole quote if you persist it for retries.
+    ///
+    /// ```no_run
+    /// # use zally_chain::{ShieldedPool, Submitter};
+    /// # use zally_core::{AccountId, IdempotencyKey, PaymentRecipient};
+    /// # use zally_wallet::{SendShieldedSweepPlan, ShieldedSweepPlan, ShieldedSweepQuote, Wallet, WalletError};
+    /// # async fn sweep(wallet: &Wallet, account: AccountId, recipient: PaymentRecipient,
+    /// #     key: IdempotencyKey, submitter: &dyn Submitter,
+    /// #     approved: impl FnOnce(&ShieldedSweepQuote) -> bool) -> Result<(), WalletError> {
+    /// let plan = ShieldedSweepPlan::new(account, ShieldedPool::Ironwood, recipient);
+    /// let quote = wallet.propose_shielded_sweep(&plan).await?;
+    /// if approved(&quote) {
+    ///     let send = SendShieldedSweepPlan::new(quote, key, submitter);
+    ///     wallet.send_shielded_sweep(send).await?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// A preview requires no spending seed and takes no locks. Unconfirmed and locked notes
+    /// stay in the pool. Transparent funds and notes of other pools are never selected.
+    ///
+    /// Returns `not_retryable` for invalid recipients or memos, a TEX address, a balance
+    /// that cannot cover a payment after fees, an active dispense hold, or a size or ZIP 218
+    /// limit. Transient storage failures are `retryable`.
+    pub async fn propose_shielded_sweep(
+        &self,
+        plan: &ShieldedSweepPlan,
+    ) -> Result<ShieldedSweepQuote, WalletError> {
+        let request = storage_sweep_request(plan, self.network())?;
+        let summary = self.inner.storage.propose_shielded_sweep(request).await?;
+        Ok(ShieldedSweepQuote::new(
+            plan.clone(),
+            summary.total_zat,
+            summary.fee_zat,
+        ))
+    }
+
+    /// Sends the approved quote in one transaction. Requires local spending authority.
+    ///
+    /// The wallet selects spendable notes again under input locks. If the recipient amount
+    /// or fee has changed, it releases those locks and returns
+    /// [`ProposalRejectionKind::QuoteChanged`] with the current amounts. Get a fresh
+    /// approval before trying again.
+    ///
+    /// As for [`Wallet::send_payment`], a bound idempotency key returns its original
+    /// transaction regardless of the new quote. An unmined transaction is resubmitted.
+    /// Use a distinct key for each intended payment.
+    ///
+    /// Missing spending authority, a changed quote, and the input refusals in
+    /// [`Wallet::propose_shielded_sweep`] are `not_retryable`. A submitter on another
+    /// network or missing proving parameters `requires_operator`. Transient submission
+    /// failures and [`WalletError::BroadcastUnconfirmed`] are `retryable`.
+    pub async fn send_shielded_sweep(
+        &self,
+        plan: SendShieldedSweepPlan<'_>,
+    ) -> Result<SendOutcome, WalletError> {
+        let sealing = self.seed_sealing("send_shielded_sweep")?;
+        let sweep = plan.approved_quote.sweep();
+        let request = storage_sweep_request(sweep, self.network())?;
+        if plan.submitter.network() != self.network() {
+            return Err(WalletError::NetworkMismatch {
+                storage: self.network(),
+                requested: plan.submitter.network(),
+            });
+        }
+
+        let _key_guard = self
+            .inner
+            .idempotency_key_locks
+            .lock(&plan.idempotency)
+            .await;
+        if let Some(bound) = self
+            .resubmit_bound_send(
+                &plan.idempotency,
+                plan.submitter,
+                "send_shielded_sweep.resubmit",
+            )
+            .await?
+        {
+            return Ok(bound);
+        }
+        self.ensure_source_following()?;
+
+        let seed = sealing.unseal_seed().await.map_err(WalletError::from)?;
+        let prepared = self
+            .inner
+            .storage
+            .prepare_shielded_sweep(
+                request,
+                plan.approved_quote.total_zat(),
+                plan.approved_quote.fee_zat(),
+                &seed,
+            )
+            .await?;
+        let visible_tip = self.inner.storage.find_visible_tip().await?;
+        let signed = self
+            .submit_and_record_pending(
+                SubmissionContext {
+                    operation: "send_shielded_sweep.submit",
+                    submitter: plan.submitter,
+                    account_id: sweep.account_id,
                     visible_tip,
                     idempotency: &plan.idempotency,
                 },
@@ -1517,6 +1685,98 @@ impl std::fmt::Debug for SendPaymentRequestPlan<'_> {
     }
 }
 
+/// The source account, pool, recipient, and optional memo for a shielded sweep.
+///
+/// [`Wallet::propose_shielded_sweep`] copies the plan into the quote. Debug output omits
+/// the recipient address and memo.
+#[derive(Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ShieldedSweepPlan {
+    /// Account whose notes are swept.
+    pub account_id: AccountId,
+    /// The only pool whose notes are spent. Notes of other pools and transparent funds stay
+    /// where they are.
+    pub source_pool: ShieldedPool,
+    /// Recipient of the swept value, less the fee.
+    pub recipient: PaymentRecipient,
+    /// Optional memo (rejected for recipients that can only be paid transparently).
+    pub memo: Option<Memo>,
+}
+
+impl ShieldedSweepPlan {
+    /// Constructs a plan that sweeps `source_pool` of `account_id` to `recipient`, with no
+    /// memo.
+    #[must_use]
+    pub const fn new(
+        account_id: AccountId,
+        source_pool: ShieldedPool,
+        recipient: PaymentRecipient,
+    ) -> Self {
+        Self {
+            account_id,
+            source_pool,
+            recipient,
+            memo: None,
+        }
+    }
+
+    /// Returns the plan with `memo` for the recipient.
+    #[must_use]
+    pub fn with_memo(mut self, memo: Memo) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+}
+
+impl std::fmt::Debug for ShieldedSweepPlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ShieldedSweepPlan")
+            .field("account_id", &self.account_id)
+            .field("source_pool", &self.source_pool)
+            .field("network", &self.recipient.network())
+            .field("has_memo", &self.memo.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Inputs to [`Wallet::send_shielded_sweep`].
+#[non_exhaustive]
+pub struct SendShieldedSweepPlan<'submitter> {
+    /// The plan, amount, and fee the caller approved.
+    pub approved_quote: ShieldedSweepQuote,
+    /// Caller-supplied idempotency key.
+    pub idempotency: IdempotencyKey,
+    /// Submitter that delivers the signed transaction.
+    pub submitter: &'submitter dyn Submitter,
+}
+
+impl<'submitter> SendShieldedSweepPlan<'submitter> {
+    /// Pays the quoted recipient only if the amount and fee still match.
+    #[must_use]
+    pub const fn new(
+        approved_quote: ShieldedSweepQuote,
+        idempotency: IdempotencyKey,
+        submitter: &'submitter dyn Submitter,
+    ) -> Self {
+        Self {
+            approved_quote,
+            idempotency,
+            submitter,
+        }
+    }
+}
+
+impl std::fmt::Debug for SendShieldedSweepPlan<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SendShieldedSweepPlan")
+            .field("approved_quote", &self.approved_quote)
+            .field("idempotency", &self.idempotency)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'submitter> SendPaymentPlan<'submitter> {
     /// Constructs a ZIP-317 conventional-fee send plan with no memo.
     #[must_use]
@@ -1664,27 +1924,37 @@ fn zip321_transaction_request(
     })
 }
 
+/// Checks a sweep's recipient and memo and builds the storage request that sweeps its pool.
+fn storage_sweep_request(
+    plan: &ShieldedSweepPlan,
+    wallet_network: Network,
+) -> Result<zally_storage::ShieldedSweepRequest, WalletError> {
+    let rejected = |rejection: RecipientRejection| WalletError::ShieldedSweepRejected {
+        kind: rejection.into(),
+    };
+    let recipient =
+        single_transaction_recipient(&plan.recipient, wallet_network).map_err(rejected)?;
+    let memo = checked_memo(plan.memo.as_ref(), &recipient).map_err(rejected)?;
+    Ok(zally_storage::ShieldedSweepRequest::new(
+        wallet_network,
+        plan.account_id,
+        protocol_shielded_pool(plan.source_pool)?,
+        recipient,
+        memo,
+    ))
+}
+
 /// Decodes one payment's recipient on `network` and checks it can be paid in the request's
 /// single transaction.
 fn checked_zip321_payment(
     payment: &ParsedPayment,
     network: Network,
 ) -> Result<zip321::Payment, PaymentRequestRejectionKind> {
-    use zcash_keys::address::Address;
-    let (address, decoded) = checked_recipient(&payment.recipient, network)?;
-    if matches!(decoded, Address::Tex(_)) {
-        return Err(PaymentRequestRejectionKind::TexRecipient);
-    }
+    let address = single_transaction_recipient(&payment.recipient, network)?;
     if payment.amount.as_u64() == 0 {
         return Err(PaymentRequestRejectionKind::ZeroAmount);
     }
-    let memo = match &payment.memo {
-        None | Some(Memo::Empty) => None,
-        Some(_) if !address.can_receive_memo() => {
-            return Err(PaymentRequestRejectionKind::MemoOnTransparentRecipient);
-        }
-        Some(memo) => Some(MemoBytes::from(memo)),
-    };
+    let memo = checked_memo(payment.memo.as_ref(), &address)?;
     let amount_zat = zcash_protocol::value::Zatoshis::from_u64(payment.amount.as_u64())
         .map_err(|_| PaymentRequestRejectionKind::TotalOverflow)?;
     zip321::Payment::new(address, Some(amount_zat), memo, None, None, vec![]).map_err(|err| {
@@ -1698,6 +1968,61 @@ fn checked_zip321_payment(
             zip321::PaymentError::SproutAddress => PaymentRequestRejectionKind::RecipientMalformed,
         }
     })
+}
+
+/// Why a recipient or its memo cannot be paid, found before any IO.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecipientRejection {
+    NetworkMismatch,
+    Malformed,
+    Tex,
+    MemoOnTransparent,
+}
+
+impl From<RecipientRejection> for PaymentRequestRejectionKind {
+    fn from(rejection: RecipientRejection) -> Self {
+        match rejection {
+            RecipientRejection::NetworkMismatch => Self::RecipientNetworkMismatch,
+            RecipientRejection::Malformed => Self::RecipientMalformed,
+            RecipientRejection::Tex => Self::TexRecipient,
+            RecipientRejection::MemoOnTransparent => Self::MemoOnTransparentRecipient,
+        }
+    }
+}
+
+impl From<RecipientRejection> for ShieldedSweepRejectionKind {
+    fn from(rejection: RecipientRejection) -> Self {
+        match rejection {
+            RecipientRejection::NetworkMismatch => Self::RecipientNetworkMismatch,
+            RecipientRejection::Malformed => Self::RecipientMalformed,
+            RecipientRejection::Tex => Self::TexRecipient,
+            RecipientRejection::MemoOnTransparent => Self::MemoOnTransparentRecipient,
+        }
+    }
+}
+
+fn single_transaction_recipient(
+    recipient: &PaymentRecipient,
+    network: Network,
+) -> Result<zcash_address::ZcashAddress, RecipientRejection> {
+    let (address, decoded) = checked_recipient(recipient, network)?;
+    if matches!(decoded, zcash_keys::address::Address::Tex(_)) {
+        return Err(RecipientRejection::Tex);
+    }
+    Ok(address)
+}
+
+/// Converts `memo` for `address`, dropping an empty memo and refusing any other memo for a
+/// recipient that can only be paid transparently.
+fn checked_memo(
+    memo: Option<&Memo>,
+    address: &zcash_address::ZcashAddress,
+) -> Result<Option<MemoBytes>, RecipientRejection> {
+    match memo {
+        None | Some(Memo::Empty) => Ok(None),
+        Some(_) if !address.can_receive_memo() => Err(RecipientRejection::MemoOnTransparent),
+        Some(memo) => Ok(Some(MemoBytes::from(memo))),
+    }
 }
 
 fn validate_non_zero(amount_zat: Zatoshis) -> Result<(), WalletError> {
@@ -2522,6 +2847,130 @@ mod tests {
             assert!(!rendered.contains(recipient.encoded()));
             assert!(!rendered.contains("invoice 7"));
             Ok(())
+        }
+
+        mod shielded_sweep {
+            use super::*;
+
+            fn sweep_to(recipient: PaymentRecipient) -> ShieldedSweepPlan {
+                ShieldedSweepPlan::new(
+                    AccountId::from_uuid(uuid::Uuid::nil()),
+                    ShieldedPool::Sapling,
+                    recipient,
+                )
+            }
+
+            fn rejection_of(plan: &ShieldedSweepPlan) -> Option<ShieldedSweepRejectionKind> {
+                if let Err(WalletError::ShieldedSweepRejected { kind }) =
+                    storage_sweep_request(plan, regtest())
+                {
+                    Some(kind)
+                } else {
+                    None
+                }
+            }
+
+            #[test]
+            fn a_sweep_keeps_a_memo_for_a_shielded_recipient() -> Result<(), WalletError> {
+                let request = storage_sweep_request(
+                    &sweep_to(sapling()?).with_memo(text_memo()?),
+                    regtest(),
+                )?;
+                assert_eq!(request.source_pool, zcash_protocol::ShieldedPool::Sapling);
+                assert!(request.memo.is_some());
+
+                let request = storage_sweep_request(
+                    &sweep_to(transparent()).with_memo(Memo::Empty),
+                    regtest(),
+                )?;
+                assert!(
+                    request.memo.is_none(),
+                    "an empty memo for a transparent recipient is dropped"
+                );
+                Ok(())
+            }
+
+            #[test]
+            fn a_sweep_recipient_on_another_network_is_refused() -> Result<(), WalletError> {
+                let tagged_for_testnet = PaymentRecipient::SaplingAddress {
+                    encoded: sapling()?.encoded().to_owned(),
+                    network: Network::Testnet,
+                };
+                let encoded_for_mainnet = PaymentRecipient::SaplingAddress {
+                    encoded: ROUND_TRIP_SAPLING_ADDRESS.to_owned(),
+                    network: regtest(),
+                };
+                for recipient in [tagged_for_testnet, encoded_for_mainnet] {
+                    assert_eq!(
+                        rejection_of(&sweep_to(recipient)),
+                        Some(ShieldedSweepRejectionKind::RecipientNetworkMismatch)
+                    );
+                }
+                Ok(())
+            }
+
+            #[test]
+            fn a_malformed_sweep_recipient_is_refused() -> Result<(), WalletError> {
+                let sapling_as_transparent = PaymentRecipient::TransparentAddress {
+                    encoded: sapling()?.encoded().to_owned(),
+                    network: regtest(),
+                };
+                let undecodable = PaymentRecipient::UnifiedAddress {
+                    encoded: "uregtest1example".to_owned(),
+                    network: regtest(),
+                };
+                for recipient in [sapling_as_transparent, undecodable] {
+                    assert_eq!(
+                        rejection_of(&sweep_to(recipient)),
+                        Some(ShieldedSweepRejectionKind::RecipientMalformed)
+                    );
+                }
+                Ok(())
+            }
+
+            #[test]
+            fn a_tex_sweep_recipient_is_refused() {
+                assert_eq!(
+                    rejection_of(&sweep_to(tex())),
+                    Some(ShieldedSweepRejectionKind::TexRecipient)
+                );
+            }
+
+            #[test]
+            fn a_memo_for_a_transparent_sweep_recipient_is_refused() -> Result<(), WalletError> {
+                assert_eq!(
+                    rejection_of(&sweep_to(transparent()).with_memo(text_memo()?)),
+                    Some(ShieldedSweepRejectionKind::MemoOnTransparentRecipient)
+                );
+                Ok(())
+            }
+
+            #[test]
+            fn a_sweep_plan_debug_names_no_recipient_or_memo() -> Result<(), WalletError> {
+                let recipient = sapling()?;
+                let submitter = zally_testkit::MockSubmitter::accepting(regtest());
+                let idempotency =
+                    IdempotencyKey::try_from("treasury-sweep-0001").map_err(|err| {
+                        WalletError::PaymentRequestParseFailed {
+                            reason: err.to_string(),
+                        }
+                    })?;
+                let plan = SendShieldedSweepPlan::new(
+                    ShieldedSweepQuote::new(
+                        sweep_to(recipient.clone()).with_memo(text_memo()?),
+                        zat(990_000),
+                        zat(10_000),
+                    ),
+                    idempotency,
+                    &submitter,
+                );
+                let rendered = format!("{plan:?}");
+                assert!(rendered.contains("has_memo: true"));
+                assert!(rendered.contains("990000"));
+                assert!(!rendered.contains(recipient.encoded()));
+                assert!(!rendered.contains("invoice 7"));
+                Ok(())
+            }
         }
     }
 

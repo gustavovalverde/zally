@@ -11,16 +11,15 @@ use zally_keys::SeedMaterial;
 use zally_storage::{ProposalRejectionKind, WalletStorage as _};
 use zally_testkit::MockSubmitter;
 use zally_wallet::{
-    ParsedPayment, PaymentRequest, PaymentRequestRejectionKind, RetryPolicy,
-    SendPaymentRequestPlan, WalletError,
+    ParsedPayment, PaymentRequest, PaymentRequestRejectionKind, SendPaymentRequestPlan, WalletError,
 };
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_transparent::address::{Script, TransparentAddress};
 
 use super::reorg_fixtures::{
-    ChainWallet, FixtureError, PRE_FUNDING_TIP_HEIGHT, SPEND_TIP_HEIGHT, chain_wallet,
-    funded_chain_worth, parsed_transaction_id, sync_to_tip, transaction_id_submitter,
+    ChainWallet, FixtureError, chain_wallet, parsed_transaction_id, transaction_id_submitter,
+    wallet_with_spendable_note,
 };
 
 const PAYMENT_KEY: &str = "payout-batch-0001";
@@ -409,23 +408,6 @@ impl Recipients {
             ),
         })
     }
-}
-
-/// A wallet with one mined Sapling note, funded by a transparent UTXO worth `funding_zat`,
-/// submitting without retrying so every submit error reaches the caller.
-async fn wallet_with_spendable_note(funding_zat: u64) -> Result<ChainWallet, FixtureError> {
-    let funded = funded_chain_worth(
-        PRE_FUNDING_TIP_HEIGHT,
-        zally_core::TransparentGapLimit::DEFAULT,
-        funding_zat,
-    )
-    .await?;
-    let base = funded.base;
-    base.chain_handle
-        .advance_tip(zally_core::BlockHeight::from(SPEND_TIP_HEIGHT));
-    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
-    base.wallet.set_retry_policy(RetryPolicy::none());
-    Ok(base)
 }
 
 /// A transparent and a Sapling payment of `amount_zat` each.

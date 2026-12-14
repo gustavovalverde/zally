@@ -2115,6 +2115,84 @@ impl WalletStorage for Sqlite {
         .await
     }
 
+    async fn propose_shielded_sweep(
+        &self,
+        request: crate::wallet::ShieldedSweepRequest,
+    ) -> Result<crate::wallet::ProposalSummary, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, request.network)?;
+        let params = network.to_parameters();
+        self.with_db_mut_and_ledger(move |db, ledger| {
+            let account_uuid = resolve_account_uuid(db, network, request.account_id)?;
+            refuse_sweep_with_active_holds(ledger, request.account_id)?;
+            let proposal =
+                propose_shielded_sweep_proposal(db, &params, account_uuid, request, None)?;
+            refuse_more_than_one_transaction(&proposal)?;
+            check_block_limits(&params, &proposal)?;
+            summarize_proposal(db, &params, &proposal)
+        })
+        .await
+    }
+
+    async fn prepare_shielded_sweep(
+        &self,
+        request: crate::wallet::ShieldedSweepRequest,
+        approved_total_zat: Zatoshis,
+        approved_fee_zat: Zatoshis,
+        seed: &SeedMaterial,
+    ) -> Result<crate::wallet::PreparedTransaction, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, request.network)?;
+        let params = network.to_parameters();
+        let prover = self.options.resolve_sapling_prover()?;
+        let seed_bytes = SecretVec::new(seed.expose_secret().to_vec());
+
+        self.with_db_mut_and_ledger(move |db, ledger| {
+            let account_uuid = resolve_account_uuid(db, network, request.account_id)?;
+            refuse_sweep_with_active_holds(ledger, request.account_id)?;
+            let usk = derive_unified_spending_key(&params, &seed_bytes)?;
+            let spending_keys = SpendingKeys::from_unified_spending_key(usk);
+            let lock_request = proposal_lock_request();
+            let proposal = propose_shielded_sweep_proposal(
+                db,
+                &params,
+                account_uuid,
+                request,
+                Some(lock_request),
+            )?;
+            let built_transaction = (|| {
+                refuse_more_than_one_transaction(&proposal)?;
+                let summary = summarize_proposal(db, &params, &proposal)?;
+                if summary.total_zat != approved_total_zat || summary.fee_zat != approved_fee_zat {
+                    return Err(StorageError::ProposalRejected {
+                        kind: ProposalRejectionKind::QuoteChanged {
+                            total_zat: summary.total_zat,
+                            fee_zat: summary.fee_zat,
+                        },
+                        reason: format!(
+                            "the sweep now pays {} with a fee of {}, not the approved {} with a \
+                             fee of {}",
+                            summary.total_zat,
+                            summary.fee_zat,
+                            approved_total_zat,
+                            approved_fee_zat
+                        ),
+                    });
+                }
+                check_block_limits(&params, &proposal)?;
+                create_one_transaction(db, &params, &prover, &spending_keys, &proposal)
+            })();
+
+            release_proposal_inputs_after_failure(
+                db,
+                &proposal,
+                lock_request.owner(),
+                built_transaction,
+            )
+        })
+        .await
+    }
+
     async fn shield_transparent_funds(
         &self,
         request: crate::wallet::ShieldTransparentRequest,
@@ -5389,6 +5467,73 @@ where
     .map_err(|err| classify_proposal_build_error(&err))
 }
 
+/// Proposes paying every spendable note of `request.source_pool` to `request.recipient`,
+/// less the ZIP-317 fee, under Zally's confirmations policy.
+///
+/// Upstream computes the fee from the notes it selects, so the amount is never estimated
+/// here. Locked notes and notes not yet spendable stay in the pool.
+fn propose_shielded_sweep_proposal(
+    db: &mut Db,
+    params: &NetworkParameters,
+    account_uuid: AccountUuid,
+    request: crate::wallet::ShieldedSweepRequest,
+    lock_request: Option<LockRequest>,
+) -> Result<
+    zcash_client_backend::proposal::Proposal<StandardFeeRule, zcash_client_sqlite::ReceivedNoteId>,
+    StorageError,
+> {
+    zcash_client_backend::data_api::wallet::propose_send_max_transfer::<_, _, _, SqliteClientError>(
+        db,
+        params,
+        account_uuid,
+        &[request.source_pool],
+        &StandardFeeRule::Zip317,
+        request.recipient,
+        request.memo,
+        MaxSpendMode::MaxSpendable,
+        ConfirmationsPolicy::default(),
+        &LockedInputPolicy::Exclude,
+        lock_request,
+    )
+    .map_err(|err| classify_proposal_build_error(&err))
+}
+
+/// Refuses a sweep while `account_id` has an active dispense hold, whose value the sweep
+/// would spend.
+fn refuse_sweep_with_active_holds(
+    ledger: &rusqlite::Connection,
+    account_id: AccountId,
+) -> Result<(), StorageError> {
+    let reserved_zat = sum_active_reservations(ledger, account_id.as_uuid().as_bytes())?;
+    if reserved_zat == 0 {
+        return Ok(());
+    }
+    let reserved_zat =
+        Zatoshis::try_from(reserved_zat).map_err(|_| StorageError::RowValueOutOfRange {
+            column: "ext_zally_holds.amount_zat (sum)",
+            raw: reserved_zat.to_string(),
+        })?;
+    Err(StorageError::ProposalRejected {
+        kind: ProposalRejectionKind::HoldsOutstanding { reserved_zat },
+        reason: format!("active dispense holds reserve {reserved_zat} of the account"),
+    })
+}
+
+/// Refuses a proposal whose transaction exceeds the block size or, once NU7 is active, a
+/// ZIP 218 limit.
+///
+/// `propose_send_max_transfer` checks neither, so a sweep preview checks both here to fail
+/// as its send would.
+fn check_block_limits<FeeRuleT, NoteRef>(
+    params: &NetworkParameters,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
+) -> Result<(), StorageError> {
+    proposal
+        .check_transaction_size()
+        .map_err(|err| classify_proposal_build_error(&err))?;
+    check_zip218_limits(params, proposal)
+}
+
 /// Refuses a proposal that pays a payment request with more than one transaction.
 ///
 /// A ZIP 320 TEX payment makes librustzcash split the request: the first transaction pays
@@ -5687,6 +5832,12 @@ where
             Self::RecipientAddressExpiry { .. } => ProposalRejectionKind::RecipientAddressExpired,
             _ => ProposalRejectionKind::Other,
         }
+    }
+}
+
+impl ProposalFailure for zcash_client_backend::proposal::ProposalError {
+    fn rejection_kind(&self) -> ProposalRejectionKind {
+        proposal_rejection_kind(self)
     }
 }
 
@@ -7053,6 +7204,23 @@ mod tests {
         assert_eq!(
             rejection_kind(&too_large),
             Some(ProposalRejectionKind::TransactionTooLarge)
+        );
+        let oversized_sweep = classify_proposal_build_error(&ProposalError::TransactionTooLarge {
+            estimated_size: 2_000_001,
+            limit: 2_000_000,
+            sapling_input_count: 6_000,
+            orchard_input_count: 0,
+            ironwood_input_count: 0,
+        });
+        assert!(
+            matches!(
+                oversized_sweep,
+                StorageError::ProposalRejected {
+                    kind: ProposalRejectionKind::TransactionTooLarge,
+                    ..
+                }
+            ),
+            "the size check a sweep runs itself classifies as the build's does"
         );
 
         let needs_ironwood =

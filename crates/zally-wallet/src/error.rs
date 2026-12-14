@@ -516,6 +516,19 @@ pub enum WalletError {
         /// What is wrong with the request.
         kind: PaymentRequestRejectionKind,
     },
+
+    /// A shielded sweep's recipient or memo cannot be paid by one shielded transaction.
+    ///
+    /// Returned by [`crate::Wallet::propose_shielded_sweep`] and
+    /// [`crate::Wallet::send_shielded_sweep`] before the wallet reads its notes, unseals its
+    /// seed, or records anything.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: the caller must change the sweep plan.
+    #[error("shielded sweep rejected ({kind:?})")]
+    ShieldedSweepRejected {
+        /// What is wrong with the plan.
+        kind: ShieldedSweepRejectionKind,
+    },
 }
 
 impl WalletError {
@@ -558,6 +571,7 @@ impl WalletError {
             | Self::InsufficientBalance { .. }
             | Self::PaymentRequestParseFailed { .. }
             | Self::PaymentRequestRejected { .. }
+            | Self::ShieldedSweepRejected { .. }
             | Self::SubmissionRejected { .. }
             | Self::TransactionUnmineable { .. }
             | Self::PaymentDisclosureSourceMissing { .. }
@@ -603,6 +617,26 @@ pub enum PaymentRequestRejectionKind {
     MemoOnTransparentRecipient,
     /// A recipient is a ZIP 320 TEX address. Paying one takes two transactions, and a payment
     /// request is paid by one; pay it with [`crate::Wallet::send_payment`] instead.
+    TexRecipient,
+}
+
+/// Why a shielded sweep's recipient or memo cannot be paid by one shielded transaction.
+///
+/// Carried by [`WalletError::ShieldedSweepRejected`]. Every kind is
+/// [`FailurePosture::NotRetryable`]: the same plan fails the same way.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ShieldedSweepRejectionKind {
+    /// The recipient is tagged with, or encoded for, another network than the wallet's.
+    RecipientNetworkMismatch,
+    /// The recipient's encoded address does not decode, or decodes as another kind of
+    /// address than its [`zally_core::PaymentRecipient`] variant names.
+    RecipientMalformed,
+    /// The plan carries a memo for a recipient that can only be paid transparently
+    /// (ZIP-302), including a Unified Address whose only receiver is transparent.
+    MemoOnTransparentRecipient,
+    /// The recipient is a ZIP 320 TEX address, which can only be paid from a transparent
+    /// input, so a sweep of shielded notes would take a second transaction.
     TexRecipient,
 }
 
@@ -761,6 +795,9 @@ mod tests {
                 payment_index: Some(0),
                 kind: PaymentRequestRejectionKind::TexRecipient,
             },
+            WalletError::ShieldedSweepRejected {
+                kind: ShieldedSweepRejectionKind::TexRecipient,
+            },
         ];
         for e in variants {
             let _ = e.posture();
@@ -850,6 +887,29 @@ mod tests {
             kind: PaymentRequestRejectionKind::NoPayments,
         };
         assert_eq!(err.posture(), FailurePosture::NotRetryable);
+    }
+
+    #[test]
+    fn a_refused_sweep_is_not_retryable() {
+        let rejected = WalletError::ShieldedSweepRejected {
+            kind: ShieldedSweepRejectionKind::RecipientMalformed,
+        };
+        let held = WalletError::from(StorageError::ProposalRejected {
+            kind: ProposalRejectionKind::HoldsOutstanding {
+                reserved_zat: Zatoshis::try_from(10_000_u64).unwrap_or(Zatoshis::zero()),
+            },
+            reason: "held".into(),
+        });
+        let changed = WalletError::from(StorageError::ProposalRejected {
+            kind: ProposalRejectionKind::QuoteChanged {
+                total_zat: Zatoshis::zero(),
+                fee_zat: Zatoshis::zero(),
+            },
+            reason: "changed".into(),
+        });
+        for err in [rejected, held, changed] {
+            assert_eq!(err.posture(), FailurePosture::NotRetryable, "{err:?}");
+        }
     }
 
     #[test]

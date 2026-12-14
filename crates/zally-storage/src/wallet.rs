@@ -31,6 +31,7 @@ pub struct ChainTips {
     pub settled: BlockHeight,
 }
 use zally_keys::{SeedMaterial, Ufvk};
+use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_client_backend::zip321::TransactionRequest;
 use zcash_keys::address::UnifiedAddress;
@@ -149,6 +150,44 @@ impl ProposalPaymentRequest {
     pub const fn with_source_pool(mut self, source_pool: ShieldedPool) -> Self {
         self.source_pool = Some(source_pool);
         self
+    }
+}
+
+/// Request body for [`WalletStorage::propose_shielded_sweep`] and
+/// [`WalletStorage::prepare_shielded_sweep`]: every spendable note of one shielded pool, paid
+/// to one recipient.
+#[non_exhaustive]
+pub struct ShieldedSweepRequest {
+    /// Network on which the recipient was checked.
+    pub network: Network,
+    /// Spending account.
+    pub account_id: AccountId,
+    /// The only pool whose notes are spent.
+    pub source_pool: ShieldedPool,
+    /// Recipient, already checked by the wallet layer for network, kind, and that it is not
+    /// a ZIP 320 TEX address.
+    pub recipient: ZcashAddress,
+    /// Memo for the recipient, already checked by the wallet layer against the recipient.
+    pub memo: Option<MemoBytes>,
+}
+
+impl ShieldedSweepRequest {
+    /// Constructs a sweep request.
+    #[must_use]
+    pub const fn new(
+        network: Network,
+        account_id: AccountId,
+        source_pool: ShieldedPool,
+        recipient: ZcashAddress,
+        memo: Option<MemoBytes>,
+    ) -> Self {
+        Self {
+            network,
+            account_id,
+            source_pool,
+            recipient,
+            memo,
+        }
     }
 }
 
@@ -991,6 +1030,62 @@ pub trait WalletStorage: Send + Sync + 'static {
     ) -> Result<PreparedTransaction, StorageError> {
         Err(StorageError::OperationUnsupported {
             operation: "prepare_payments",
+        })
+    }
+
+    /// Builds the ZIP-317 proposal that pays every spendable note of `request.source_pool`
+    /// to `request.recipient` in one transaction, less its fee, and summarizes it.
+    ///
+    /// Wraps `zcash_client_backend::data_api::wallet::propose_send_max_transfer` with the
+    /// default confirmations policy, `MaxSpendMode::MaxSpendable`, and
+    /// `LockedInputPolicy::Exclude`: notes that are not yet spendable, and notes a proposal or
+    /// PCZT has locked, stay in the pool. Notes of other pools and transparent funds are never
+    /// selected. The summary's `total_zat` is what the recipient receives and `fee_zat` the
+    /// transaction's fee; together they are the value the sweep spends.
+    ///
+    /// Refuses the sweep while the account has an active dispense hold
+    /// ([`ProposalRejectionKind::HoldsOutstanding`](crate::ProposalRejectionKind::HoldsOutstanding)),
+    /// when nothing remains for the recipient after the fee (insufficient funds), when the
+    /// proposal needs more than one transaction, and when its transaction exceeds the block
+    /// size or a ZIP 218 limit. Nothing is locked or recorded.
+    ///
+    /// The default implementation returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `not_retryable` on the refusals above; `retryable` on transient I/O.
+    async fn propose_shielded_sweep(
+        &self,
+        _request: ShieldedSweepRequest,
+    ) -> Result<ProposalSummary, StorageError> {
+        Err(StorageError::OperationUnsupported {
+            operation: "propose_shielded_sweep",
+        })
+    }
+
+    /// Builds, signs, and stores the sweep of [`Self::propose_shielded_sweep`] only if it pays
+    /// exactly `approved_total_zat` to the recipient and `approved_fee_zat` in fee, and
+    /// returns it ready to broadcast.
+    ///
+    /// The hold check and input selection run in the same storage step that locks the
+    /// selected notes, so no hold created in between goes unseen. A sweep that differs from
+    /// the approval fails with
+    /// [`ProposalRejectionKind::QuoteChanged`](crate::ProposalRejectionKind::QuoteChanged),
+    /// carrying the current amount and fee. Every refusal after the notes are locked,
+    /// including that one, releases them before returning, so nothing is stored.
+    ///
+    /// The default implementation returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `not_retryable` on the refusals of [`Self::propose_shielded_sweep`] and on a changed
+    /// quote; `requires_operator` on missing Sapling parameters; `retryable` on transient I/O
+    /// and on inputs a concurrent proposal locked.
+    async fn prepare_shielded_sweep(
+        &self,
+        _request: ShieldedSweepRequest,
+        _approved_total_zat: Zatoshis,
+        _approved_fee_zat: Zatoshis,
+        _seed: &SeedMaterial,
+    ) -> Result<PreparedTransaction, StorageError> {
+        Err(StorageError::OperationUnsupported {
+            operation: "prepare_shielded_sweep",
         })
     }
 

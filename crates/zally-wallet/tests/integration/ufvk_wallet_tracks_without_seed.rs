@@ -153,13 +153,14 @@ async fn assert_can_preview_without_signing(
     network: Network,
     encoded: String,
 ) -> Result<(), FixtureError> {
+    use zally_chain::ShieldedPool;
+    use zally_wallet::{SendShieldedSweepPlan, ShieldedSweepPlan};
+
+    let recipient = PaymentRecipient::UnifiedAddress { encoded, network };
     let submitter = transaction_id_submitter(network);
     let request_key = key("ufvk-request-0001")?;
     let request = PaymentRequest::from_payments(
-        vec![ParsedPayment::new(
-            PaymentRecipient::UnifiedAddress { encoded, network },
-            zatoshis(50_000)?,
-        )],
+        vec![ParsedPayment::new(recipient.clone(), zatoshis(50_000)?)],
         network,
     )?;
     let preview = replica
@@ -180,6 +181,22 @@ async fn assert_can_preview_without_signing(
     assert!(
         is_missing_spending_key(&batch, "send_payment_request"),
         "{batch:?}"
+    );
+
+    let sweep = ShieldedSweepPlan::new(replica.account_id, ShieldedPool::Sapling, recipient);
+    let quote = replica.wallet.propose_shielded_sweep(&sweep).await?;
+    assert_eq!(quote.network(), network);
+    let sent = replica
+        .wallet
+        .send_shielded_sweep(SendShieldedSweepPlan::new(
+            quote,
+            request_key.clone(),
+            &submitter,
+        ))
+        .await;
+    assert!(
+        is_missing_spending_key(&sent, "send_shielded_sweep"),
+        "{sent:?}"
     );
 
     assert_eq!(submitter.handle().submission_count(), 0);

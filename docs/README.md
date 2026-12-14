@@ -16,6 +16,7 @@ This documentation set defines Zally's product scope, library boundaries, and na
 - [ADR-0010: Account transaction history](adrs/0010-account-transaction-history.md)
 - [ADR-0011: Retrieve shielded receive memos only on request](adrs/0011-shielded-receive-memo-retrieval.md)
 - [ADR-0012: Mempool snapshots and events](adrs/0012-mempool-read-boundary.md)
+- [ADR-0014: Sweep a shielded pool only for an approved quote](adrs/0014-shielded-sweeps-pay-an-approved-quote.md)
 
 ## Reference
 

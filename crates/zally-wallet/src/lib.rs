@@ -34,7 +34,7 @@ pub use account_balance::AccountBalance;
 pub use capabilities::{Capability, SealingCapability, StorageCapability, WalletCapabilities};
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitBreakerState};
 pub use disclosure::{ExportPaymentDisclosurePlan, PaymentDisclosure};
-pub use error::{PaymentRequestRejectionKind, WalletError};
+pub use error::{PaymentRequestRejectionKind, ShieldedSweepRejectionKind, WalletError};
 pub use event::{WalletEvent, WalletEventStream};
 pub use exposed_address::ExposedAddress;
 pub use hold::{Hold, LockedNotesSummary};
@@ -51,8 +51,8 @@ pub use shielded_receive_memo::ShieldedReceiveMemo;
 pub use source_halt::SourceHalt;
 pub use spend::{
     BroadcastOutcome, ParsedPayment, PaymentRequest, PaymentRequestProposal, Proposal,
-    ProposalPlan, SendOutcome, SendPaymentPlan, SendPaymentRequestPlan, ShieldTransparentPlan,
-    SignedPczt,
+    ProposalPlan, SendOutcome, SendPaymentPlan, SendPaymentRequestPlan, SendShieldedSweepPlan,
+    ShieldTransparentPlan, ShieldedSweepPlan, ShieldedSweepQuote, SignedPczt,
 };
 pub use status::{SyncStatus, WalletStatus};
 pub use sync::{

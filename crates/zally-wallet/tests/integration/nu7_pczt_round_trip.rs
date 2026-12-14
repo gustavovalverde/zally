@@ -460,6 +460,62 @@ async fn spending_wallet(
     Ok((wallet, storage, account_id))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_a_pczt_holds_stays_out_of_an_ironwood_sweep() -> Result<(), TestError> {
+    use zally_chain::ShieldedPool;
+    use zally_core::IdempotencyKey;
+    use zally_wallet::{SendShieldedSweepPlan, ShieldedSweepPlan};
+
+    let network = regtest_with_nu7_at(1);
+    let temp = TempDir::new()?;
+    let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+        .map_err(|err| TestError::fixture(err.to_string()))?;
+    let (wallet, storage, account_id) = spending_wallet(network, &temp, &seed).await?;
+    let recipient = PaymentRecipient::UnifiedAddress {
+        encoded: storage
+            .derive_next_address(account_id)
+            .await?
+            .encode(&network.to_parameters()),
+        network,
+    };
+    let sweep = ShieldedSweepPlan::new(account_id, ShieldedPool::Ironwood, recipient.clone());
+    let quote = wallet.propose_shielded_sweep(&sweep).await?;
+    let pczt = wallet
+        .propose_pczt(
+            ProposalPlan::conventional(account_id, recipient, zatoshis(PAYMENT_ZAT)?, None),
+            None,
+        )
+        .await?;
+    let submitter = MockSubmitter::accepting(network);
+    let key = IdempotencyKey::try_from("ironwood-sweep-0001")
+        .map_err(|_| TestError::fixture("idempotency key"))?;
+
+    let previewed = wallet.propose_shielded_sweep(&sweep).await;
+    let refused = wallet
+        .send_shielded_sweep(SendShieldedSweepPlan::new(
+            quote.clone(),
+            key.clone(),
+            &submitter,
+        ))
+        .await;
+    for outcome in [previewed.map(|_| ()), refused.map(|_| ())] {
+        assert!(
+            matches!(&outcome, Err(WalletError::InsufficientBalance { .. })),
+            "the PCZT's note is not swept: {outcome:?}"
+        );
+    }
+    assert_eq!(submitter.handle().submission_count(), 0);
+    assert_eq!(storage.find_idempotent_submission(&key).await?, None);
+
+    wallet.abandon_pczt(&pczt).await?;
+    assert_eq!(
+        wallet.propose_shielded_sweep(&sweep).await?,
+        quote,
+        "abandoning the PCZT returns its note to the sweep"
+    );
+    Ok(())
+}
+
 fn target_expiry_payment<'a>(
     account_id: zally_core::AccountId,
     recipient: &PaymentRecipient,

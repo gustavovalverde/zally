@@ -36,6 +36,7 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `InsufficientBalance` | `not_retryable` | The wallet lacks spendable funds for a reservation or a send, including a proposal librustzcash rejected for insufficient funds. |
 | `PaymentRequestParseFailed` | `not_retryable` | ZIP-321 URI parsing failed. The reason does not repeat the URI text. |
 | `PaymentRequestRejected` | `not_retryable` | A payment request cannot be paid as given in one transaction, so `Wallet::propose_payment_request`, `Wallet::send_payment_request`, `PaymentRequest::from_payments`, or `PaymentRequest::from_uri` refused it before any IO. The two constructors refuse only an empty request and recipients on another network or of another kind. `payment_index` names the offending payment, or is `None` when the whole request is at fault; `kind` is the `PaymentRequestRejectionKind`. |
+| `ShieldedSweepRejected` | `not_retryable` | `Wallet::propose_shielded_sweep` or `Wallet::send_shielded_sweep` refused the sweep's recipient or memo before any IO; `kind` is the `ShieldedSweepRejectionKind`. |
 | `ProposalRejected` | Follows `ProposalRejectionKind` | The proposal or its transaction could not be built; `kind` says why. |
 | `SubmissionRejected` | `not_retryable` | The node rejected the submitted transaction. The send's idempotency key stays bound to it, so a retry with the same key returns it, until the pending-broadcast verdict records it as unmineable (CORE-5). |
 | `TransactionUnmineable` | `not_retryable` | A PCZT can never be mined, so it was refused before signing, proving, or extraction and its inputs were released; `reason` is the `UnmineableReason`. Recreate it; signing it again cannot repair it. The verdict assumes the wallet is the PCZT's sole broadcaster. |
@@ -187,6 +188,8 @@ Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`.
 | `OrchardRecipientNeedsIronwood` | `not_retryable` | After NU6.3, an Orchard-receiver payment can only be delivered through the Ironwood pool, which a transaction of the requested version cannot carry. |
 | `SelectionContractViolated` | `requires_operator` | librustzcash reported a broken internal contract while selecting inputs or building a step, such as a selected note it was asked to exclude or an Orchard-pool payment after Ironwood activation. |
 | `ShieldedLimitExceeded` | `not_retryable` | Once NU7 is active, a transaction of the proposal would carry more shielded components than ZIP 218 allows in one block, so no block could include it. `limit` names the bound (`ShieldedBlockLimit`: Orchard actions, Ironwood actions, Sapling spends and outputs, or all shielded pools together) and `component_count` the padded count. Send a smaller amount, or consolidate notes first. |
+| `HoldsOutstanding` | `not_retryable` | A shielded sweep was refused because active dispense holds reserve `reserved_zat` of the account, and the sweep would spend that value. Release or finalize the holds, then sweep. |
+| `QuoteChanged` | `not_retryable` | A shielded sweep would no longer pay the approved amount and fee, because the wallet's notes changed after the quote. `total_zat` and `fee_zat` carry what the sweep pays now. The input locks are released and nothing is recorded. Have the new amount approved, then send it. |
 | `Other` | `not_retryable` | Any other rejection; the reason carries the detail. |
 
 ## PaymentRequestRejectionKind
@@ -202,6 +205,17 @@ Carried by `WalletError::PaymentRequestRejected`. Every kind is `not_retryable`:
 | `RecipientMalformed` | A recipient's encoded address does not decode, or decodes as another kind of address than its `PaymentRecipient` variant names. |
 | `MemoOnTransparentRecipient` | A payment carries a non-empty memo for a recipient that can only be paid transparently (ZIP-302), including a Unified Address whose only receiver is transparent. |
 | `TexRecipient` | A recipient is a ZIP 320 TEX address, which is paid from a second transaction. A request is paid by one transaction, so pay the TEX address with `Wallet::send_payment`. |
+
+## ShieldedSweepRejectionKind
+
+Carried by `WalletError::ShieldedSweepRejected`. Every kind is `not_retryable`: the same sweep fails the same way, so the caller must change it.
+
+| Kind | Meaning |
+|------|---------|
+| `RecipientNetworkMismatch` | The recipient is tagged with, or encoded for, another network than the wallet's. |
+| `RecipientMalformed` | The recipient's encoded address does not decode, or decodes as another kind of address than its `PaymentRecipient` variant names. |
+| `MemoOnTransparentRecipient` | The sweep carries a non-empty memo for a recipient that can only be paid transparently (ZIP-302), including a Unified Address whose only receiver is transparent. |
+| `TexRecipient` | The recipient is a ZIP 320 TEX address, which is paid from a second transaction. A sweep is paid by one transaction. |
 
 ## PcztError
 
