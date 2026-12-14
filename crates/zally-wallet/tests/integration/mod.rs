@@ -46,6 +46,7 @@ mod send_payment_request_pays_in_one_transaction;
 mod send_payment_short_circuits_on_known_idempotency_key;
 mod send_shielded_sweep_pays_the_approved_quote;
 mod shield_judges_maturity_at_the_source_tip;
+mod shielded_receives_name_the_paid_address;
 mod sync_catches_up_to_tip;
 mod sync_drains_bulk_ranges;
 mod sync_driver_checks_source_reorg_window;

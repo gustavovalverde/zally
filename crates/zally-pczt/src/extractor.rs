@@ -4,6 +4,7 @@ use pczt::roles::tx_extractor::TransactionExtractor;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use zally_core::{Network, TxId};
 use zcash_proofs::prover::LocalTxProver;
+use zcash_protocol::PoolType;
 
 use crate::bytes::PcztBytes;
 use crate::error::PcztError;
@@ -22,8 +23,10 @@ pub struct ExtractedTransaction {
 /// Extracts a finalized PCZT into submittable transaction bytes.
 ///
 /// Loads the Sapling verifying keys from the platform-default `ZcashParams` directory
-/// via [`LocalTxProver::with_default_location`]; an Orchard verifying key is generated
-/// on the fly by the upstream extractor if needed.
+/// via [`LocalTxProver::with_default_location`] only when the PCZT carries Sapling spends
+/// or outputs, so extracting a transparent, Orchard, or Ironwood PCZT needs no parameter
+/// files. Orchard and Ironwood verifying keys are generated on the fly by the upstream
+/// extractor if needed.
 #[derive(Debug, Default)]
 pub struct Extractor;
 
@@ -38,7 +41,8 @@ impl Extractor {
     ///
     /// # Errors
     ///
-    /// Returns [`PcztError::ProverUnavailable`] when Sapling verifying keys cannot be loaded,
+    /// Returns [`PcztError::ProverUnavailable`] when the PCZT carries Sapling spends or outputs
+    /// and the Sapling verifying keys cannot be loaded,
     /// [`PcztError::ParseFailed`] when the bytes are malformed, [`PcztError::NotFinalized`]
     /// when the PCZT lacks required authorizations, and [`PcztError::SerializeFailed`] when
     /// the extracted transaction fails to encode.
@@ -50,11 +54,19 @@ impl Extractor {
         let network = pczt.network();
         let parsed = pczt.parse()?;
 
-        let prover = LocalTxProver::with_default_location().ok_or(PcztError::ProverUnavailable)?;
-        let (spend_vk, output_vk) = prover.verifying_keys();
+        let sapling_verifying_keys = if parsed.has_data_in_pool(PoolType::SAPLING) {
+            let prover =
+                LocalTxProver::with_default_location().ok_or(PcztError::ProverUnavailable)?;
+            Some(prover.verifying_keys())
+        } else {
+            None
+        };
 
-        let tx = TransactionExtractor::new(parsed)
-            .with_sapling(&spend_vk, &output_vk)
+        let mut extractor = TransactionExtractor::new(parsed);
+        if let Some((spend_vk, output_vk)) = &sapling_verifying_keys {
+            extractor = extractor.with_sapling(spend_vk, output_vk);
+        }
+        let tx = extractor
             .extract(UnwrapErr(SysRng))
             .map_err(|err| PcztError::NotFinalized {
                 reason: format!("upstream extraction failed: {err:?}"),

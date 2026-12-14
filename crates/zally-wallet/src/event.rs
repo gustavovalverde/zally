@@ -81,6 +81,10 @@ pub enum WalletEvent {
     /// both true; a transparent or shielded sweep of the wallet's own funds sets
     /// `spent_our_inputs` true without `is_change`; a third-party transfer leaves both
     /// false.
+    ///
+    /// The event does not name the receiving address. A host attributing a deposit reads
+    /// the matching [`crate::ShieldedReceiveRecord::diversifier_index`] from
+    /// [`crate::Wallet::list_shielded_receives`], keyed by `(tx_id, output_index, pool)`.
     ShieldedReceiveObserved {
         /// Account that owns the received note.
         account_id: AccountId,

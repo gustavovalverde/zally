@@ -1,15 +1,17 @@
 //! Exchange deposit cookbook example.
 //!
-//! Bootstraps a wallet, derives one fresh Unified Address per customer, and subscribes to
-//! the wallet event stream so deposits and confirmations land as `WalletEvent` notifications.
+//! Derives one address per customer and matches shielded receipts by diversifier
+//! index after sync. Production hosts persist their issuance records and apply
+//! their own confirmation and reorg policy before crediting a deposit.
 //!
 //! ```sh
 //! cargo run --example exchange-deposit
 //! ```
 //!
-//! The example uses the testkit `MockChainSource` and `MockSubmitter`. Operators swap in
-//! their preferred `ChainSource` and `Submitter` implementations in production.
+//! The mock chain starts without customer payments. The
+//! `shielded_receives_name_the_paid_address` integration test exercises funded receipts.
 
+use std::collections::HashMap;
 use std::io;
 
 use tempfile::TempDir;
@@ -38,26 +40,25 @@ async fn main() -> Result<(), ExampleError> {
         network,
         temp.path().join("wallet.db"),
     ));
-    let chain = zally_testkit::MockChainSource::new(network);
+    let chain = MockChainSource::new(network);
     let (wallet, account_id, _mnemonic) = Wallet::builder(network, sealing, storage)
         .create(&chain, BlockHeight::from(1))
         .await?;
 
     let params = network.to_parameters();
-    let customer_addresses = vec!["customer-001", "customer-002", "customer-003"];
-    for customer_id in customer_addresses {
+    let customers = ["customer-001", "customer-002", "customer-003"];
+    let mut customer_by_address = HashMap::new();
+    for customer_id in customers {
         let ua = wallet.derive_next_address(account_id).await?;
+        customer_by_address.insert(ua.encode(&params), customer_id);
         info!(
             target: "zally::example",
             event = "deposit_address_issued",
-            customer_id,
-            unified_address = %ua.encode(&params),
             "issued fresh deposit address"
         );
     }
 
     let _events = wallet.observe();
-    let chain = MockChainSource::new(network);
     chain.handle().advance_tip(BlockHeight::from(120));
     let outcome = wallet.sync(&chain).await?;
     info!(
@@ -67,6 +68,34 @@ async fn main() -> Result<(), ExampleError> {
         block_count = outcome.block_count,
         "sync complete"
     );
+
+    // A viewing-key holder can derive other addresses. Only our issuance records
+    // establish which customer, if any, owns an observed index.
+    let customer_by_index: HashMap<_, _> = wallet
+        .list_exposed_addresses(account_id)
+        .await?
+        .into_iter()
+        .filter_map(|address| {
+            let encoded = address.unified_address.encode(&params);
+            customer_by_address
+                .get(&encoded)
+                .map(|customer| (address.diversifier_index, *customer))
+        })
+        .collect();
+    for receive in wallet.list_shielded_receives(account_id).await? {
+        if receive.is_change || receive.spent_our_inputs {
+            continue;
+        }
+        let customer = receive
+            .diversifier_index
+            .and_then(|index| customer_by_index.get(&index));
+        info!(
+            target: "zally::example",
+            event = "deposit_observed",
+            has_assigned_customer = customer.is_some(),
+            "checked deposit against assigned addresses"
+        );
+    }
 
     let metrics = wallet.metrics_snapshot().await?;
     info!(

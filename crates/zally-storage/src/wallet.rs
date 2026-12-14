@@ -36,6 +36,7 @@ use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_client_backend::zip321::TransactionRequest;
 use zcash_keys::address::UnifiedAddress;
 use zcash_protocol::ShieldedPool;
+use zip32::DiversifierIndex;
 
 use crate::account_balance_row::AccountBalanceRow;
 use crate::error::StorageError;
@@ -366,6 +367,13 @@ pub struct ReceivedShieldedNoteRow {
     /// note owned by the receiving account, across the Sapling, Orchard, Ironwood,
     /// and transparent pools. False for third-party transfers.
     pub spent_our_inputs: bool,
+    /// Diversifier index of the account's external address the note was sent to, as
+    /// recorded by the wallet database when it decrypted the note.
+    ///
+    /// `None` when the database recorded no external receiving address: internal-scope
+    /// (change and shielding) notes, and notes stored without that link. The index equals
+    /// [`ExposedAddressRow::diversifier_index`] of the paid address.
+    pub diversifier_index: Option<DiversifierIndex>,
 }
 
 /// One transparent receiver the wallet should refresh through a chain source.
@@ -748,9 +756,9 @@ pub trait WalletStorage: Send + Sync + 'static {
     }
 
     /// Generates, persists, and marks as exposed the next-available Unified Address for
-    /// `account_id` with Sapling + Orchard receivers (no transparent). Repeated calls walk
-    /// forward through diversifier indices per ZIP-316. Free of the transparent gap-limit;
-    /// suitable as the default receive-address allocator.
+    /// `account_id` with shielded receivers only. The address can omit Sapling if the
+    /// diversifier is invalid for that pool. Check the receivers before advertising support
+    /// for a particular pool. The transparent gap limit does not apply.
     ///
     /// `not_retryable` on unknown account. `retryable` on transient I/O.
     async fn derive_next_address(
@@ -1125,9 +1133,10 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// returns its raw bytes plus `tx_id`.
     ///
     /// Wraps `zcash_client_backend::data_api::wallet::extract_and_store_transaction_from_pczt`.
-    /// Loads Sapling verifying keys from the paths configured through
-    /// `SqliteOptions::with_sapling_proving_parameters`, or from the platform-default
-    /// parameter directory when no paths are configured.
+    /// Any Sapling spend or output requires Sapling verifying keys, even when all
+    /// proofs are present. `SQLite` loads the keys from the parameter files selected by
+    /// `SqliteOptions::with_sapling_proving_parameters`, or from the platform's default
+    /// directory. A PCZT without a Sapling bundle needs neither file.
     ///
     /// `not_retryable` on malformed PCZTs or missing authorizations; `requires_operator` on
     /// missing parameters; `retryable` on transient I/O.
@@ -1528,7 +1537,8 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// Powers operator-side replays that rebuild a downstream observation table from
     /// chain truth without coupling to the wallet's event stream. Each row carries the
     /// same provenance fields (`is_change`, `spent_our_inputs`) as the event-stream
-    /// path, so the consumer can classify historical receives identically to live ones.
+    /// path, so the consumer can classify historical receives identically to live ones,
+    /// and the diversifier index of the external address it paid, if recorded.
     ///
     /// `not_retryable` on unknown account or schema errors; `retryable` on transient I/O.
     async fn list_shielded_receives_for_account(

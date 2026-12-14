@@ -271,9 +271,9 @@ impl Wallet {
     }
 
     /// Derives, persists, and marks-as-exposed the next available Unified Address for
-    /// `account_id` with Sapling + Orchard receivers (no transparent). Each call walks
-    /// forward through diversifier indices per ZIP-316. Free of the BIP-44 transparent
-    /// gap-limit; suitable as the default receive-address allocator.
+    /// `account_id` with shielded receivers only. The address can omit Sapling if the
+    /// diversifier is invalid for that pool. Check the receivers before advertising support
+    /// for a particular pool. The transparent gap limit does not apply.
     ///
     /// `requires_operator` on unknown account. `retryable` on transient I/O.
     pub async fn derive_next_address(
@@ -489,6 +489,10 @@ impl Wallet {
     /// a diversifier index and never burns a BIP-44 transparent gap-limit slot, so it is
     /// safe to call on every diagnostics poll.
     ///
+    /// The list also holds any address the wallet first learned of by receiving a shielded
+    /// note at it, such as one a payer derived from a shared viewing key; its
+    /// `exposed_at_height` is that receipt's mined height.
+    ///
     /// `requires_operator` on unknown account; `retryable` on transient storage I/O.
     pub async fn list_exposed_addresses(
         &self,
@@ -541,6 +545,11 @@ impl Wallet {
     /// Powers operator-side replays that rebuild downstream observation tables from chain
     /// truth without coupling to the wallet's event stream. Idempotent on the upstream
     /// side: callers should deduplicate by `(tx_id, output_index, pool)`.
+    ///
+    /// Match `diversifier_index` to an address from [`Wallet::list_exposed_addresses`]
+    /// and verify it against the host's issuance records. A receipt can expose an
+    /// address the host never issued. A missing index gives no attribution.
+    /// This read never derives an address, unseals the seed, or changes sync state.
     ///
     /// `requires_operator` on unknown account; `retryable` on transient storage I/O.
     pub async fn list_shielded_receives(
@@ -1320,6 +1329,7 @@ fn translate_received_note(
         block_timestamp_ms: row.block_timestamp_ms,
         is_change: row.is_change,
         spent_our_inputs: row.spent_our_inputs,
+        diversifier_index: row.diversifier_index,
     }
 }
 

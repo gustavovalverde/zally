@@ -158,8 +158,11 @@ impl Wallet {
     /// before its transaction is stored, and the inputs held for it are released.
     /// The verdict is safe only while this wallet is the PCZT's sole broadcaster.
     ///
-    /// `not_retryable` on malformed, incomplete, or unmineable PCZTs; `requires_operator` when
-    /// Sapling verifying parameters are unavailable; `retryable` on transient storage I/O.
+    /// With `SQLite`, only a PCZT containing Sapling spends or outputs needs the Sapling
+    /// parameter files for verification.
+    ///
+    /// `not_retryable` on malformed, incomplete, or unmineable PCZTs. Missing required
+    /// parameters are `requires_operator`. Transient storage I/O is `retryable`.
     pub async fn extract_pczt(&self, pczt: &PcztBytes) -> Result<TxId, WalletError> {
         validate_pczt_network(pczt.network(), self.network())?;
         self.reject_unmineable_pczt(pczt).await?;
@@ -188,9 +191,10 @@ impl Wallet {
     /// [`crate::WalletOptions::queued_broadcast_confirmation_ms`] fails the call with
     /// [`WalletError::BroadcastUnconfirmed`].
     ///
-    /// `not_retryable` on malformed or unmineable PCZTs, missing prover params, or submitter
-    /// rejection; `retryable` on transient submitter or storage I/O and on
-    /// [`WalletError::BroadcastUnconfirmed`].
+    /// `not_retryable` on malformed or unmineable PCZTs or submitter rejection. Missing
+    /// parameters for Sapling verification are `requires_operator`, as for
+    /// [`Wallet::extract_pczt`]. Transient submitter or storage I/O and
+    /// [`WalletError::BroadcastUnconfirmed`] are `retryable`.
     pub async fn extract_and_submit_pczt(
         &self,
         pczt: &PcztBytes,

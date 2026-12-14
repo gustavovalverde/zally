@@ -1447,12 +1447,7 @@ impl WalletStorage for Sqlite {
     ) -> Result<UnifiedAddress, StorageError> {
         let network = self.options.network;
 
-        // `SHIELDED` returns a Unified Address with Orchard + Sapling receivers and skips
-        // transparent entirely; this keeps the call free of the transparent gap-limit
-        // (default 10 unused addresses) so operators can derive an unbounded stream of
-        // receive addresses. Callers that need a transparent receiver call
-        // [`Self::derive_next_address_with_transparent`] instead and accept the gap-limit
-        // constraint that comes with it.
+        // Omitting transparent receivers keeps issuance independent of the BIP-44 gap limit.
         self.with_db_mut(move |db| {
             let sqlite_uuid = resolve_account_uuid(db, network, account_id)?;
             let outcome = db
@@ -2388,8 +2383,11 @@ impl WalletStorage for Sqlite {
         })?;
         let lock_owner = pending_pczt_lock_owner(&parsed)?;
         let spent_outputs = pczt_spent_outputs(&parsed);
-        let prover = self.options.resolve_sapling_prover()?;
-        let (spend_vk, output_vk) = prover.verifying_keys();
+        let sapling_verifying_keys = if parsed.has_data_in_pool(PoolType::SAPLING) {
+            Some(self.options.resolve_sapling_prover()?.verifying_keys())
+        } else {
+            None
+        };
 
         self.dispatch(move |state, _options| match state {
             WalletDbState::NotOpened => Err(StorageError::NotOpened),
@@ -2406,7 +2404,9 @@ impl WalletStorage for Sqlite {
                         &clock,
                         &mut rng,
                         parsed,
-                        Some((&spend_vk, &output_vk)),
+                        sapling_verifying_keys
+                            .as_ref()
+                            .map(|(spend_vk, output_vk)| (spend_vk, output_vk)),
                         None,
                     )
                     .map_err(|err| StorageError::SqliteFailed {
@@ -4187,8 +4187,14 @@ const IMMATURE_COINBASE_AGGREGATE_SQL: &str = "\
 /// Per-pool receive query bounded by a mined-height window.
 ///
 /// Joins the change flag from the per-pool received-note table, the block-header timestamp
-/// from the `blocks` table, and a transaction-level flag indicating whether the producing
-/// transaction spent any input the receiving account owned.
+/// from the `blocks` table, a transaction-level flag indicating whether the producing
+/// transaction spent any input the receiving account owned, and the diversifier index of the
+/// receiving address.
+///
+/// `zcash_client_sqlite` links a note decrypted by an external-scope key to the `addresses`
+/// row of the diversifier index it was sent to, and leaves `address_id` null for
+/// internal-scope (change) notes. The join is scoped to the note's account and the external
+/// key scope (`0`), so it never names an internal, ephemeral, or imported address.
 const RECEIVED_SHIELDED_NOTES_IN_RANGE_SQL: &str = "\
     SELECT a.uuid, t.txid, srn.output_index, srn.value, t.mined_height, 'sapling' AS pool, \
            b.time * 1000 AS block_timestamp_ms, \
@@ -4197,11 +4203,13 @@ const RECEIVED_SHIELDED_NOTES_IN_RANGE_SQL: &str = "\
                   OR EXISTS (SELECT 1 FROM orchard_received_note_spends o WHERE o.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM ironwood_received_note_spends i WHERE i.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM transparent_received_output_spends p WHERE p.transaction_id = t.id_tx) \
-                THEN 1 ELSE 0 END AS spent_our_inputs \
+                THEN 1 ELSE 0 END AS spent_our_inputs, \
+           ra.diversifier_index_be AS receiving_diversifier_index_be \
     FROM sapling_received_notes srn \
     JOIN transactions t ON srn.transaction_id = t.id_tx \
     JOIN accounts a ON srn.account_id = a.id \
     LEFT JOIN blocks b ON b.height = t.mined_height \
+    LEFT JOIN addresses ra ON ra.id = srn.address_id AND ra.account_id = srn.account_id AND ra.key_scope = 0 \
     WHERE t.mined_height BETWEEN ?1 AND ?2 \
     UNION ALL \
     SELECT a.uuid, t.txid, orn.action_index, orn.value, t.mined_height, 'orchard' AS pool, \
@@ -4211,11 +4219,13 @@ const RECEIVED_SHIELDED_NOTES_IN_RANGE_SQL: &str = "\
                   OR EXISTS (SELECT 1 FROM orchard_received_note_spends o WHERE o.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM ironwood_received_note_spends i WHERE i.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM transparent_received_output_spends p WHERE p.transaction_id = t.id_tx) \
-                THEN 1 ELSE 0 END AS spent_our_inputs \
+                THEN 1 ELSE 0 END AS spent_our_inputs, \
+           ra.diversifier_index_be AS receiving_diversifier_index_be \
     FROM orchard_received_notes orn \
     JOIN transactions t ON orn.transaction_id = t.id_tx \
     JOIN accounts a ON orn.account_id = a.id \
     LEFT JOIN blocks b ON b.height = t.mined_height \
+    LEFT JOIN addresses ra ON ra.id = orn.address_id AND ra.account_id = orn.account_id AND ra.key_scope = 0 \
     WHERE t.mined_height BETWEEN ?1 AND ?2 \
     UNION ALL \
     SELECT a.uuid, t.txid, irn.action_index, irn.value, t.mined_height, 'ironwood' AS pool, \
@@ -4225,18 +4235,21 @@ const RECEIVED_SHIELDED_NOTES_IN_RANGE_SQL: &str = "\
                   OR EXISTS (SELECT 1 FROM orchard_received_note_spends o WHERE o.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM ironwood_received_note_spends i WHERE i.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM transparent_received_output_spends p WHERE p.transaction_id = t.id_tx) \
-                THEN 1 ELSE 0 END AS spent_our_inputs \
+                THEN 1 ELSE 0 END AS spent_our_inputs, \
+           ra.diversifier_index_be AS receiving_diversifier_index_be \
     FROM ironwood_received_notes irn \
     JOIN transactions t ON irn.transaction_id = t.id_tx \
     JOIN accounts a ON irn.account_id = a.id \
     LEFT JOIN blocks b ON b.height = t.mined_height \
+    LEFT JOIN addresses ra ON ra.id = irn.address_id AND ra.account_id = irn.account_id AND ra.key_scope = 0 \
     WHERE t.mined_height BETWEEN ?1 AND ?2 \
     ORDER BY mined_height ASC, txid ASC, output_index ASC, pool ASC";
 
 /// Per-account full-history receive query.
 ///
 /// Returns every Sapling, Orchard, and Ironwood receive ever observed for one account with the same
-/// provenance fields and block-header timestamp the in-range query carries. Powers
+/// provenance fields, block-header timestamp, and receiving diversifier index the in-range
+/// query carries. Powers
 /// historical replays that classify every receive at boot, independent of the wallet's
 /// event stream.
 const RECEIVED_SHIELDED_NOTES_FOR_ACCOUNT_SQL: &str = "\
@@ -4247,11 +4260,13 @@ const RECEIVED_SHIELDED_NOTES_FOR_ACCOUNT_SQL: &str = "\
                   OR EXISTS (SELECT 1 FROM orchard_received_note_spends o WHERE o.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM ironwood_received_note_spends i WHERE i.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM transparent_received_output_spends p WHERE p.transaction_id = t.id_tx) \
-                THEN 1 ELSE 0 END AS spent_our_inputs \
+                THEN 1 ELSE 0 END AS spent_our_inputs, \
+           ra.diversifier_index_be AS receiving_diversifier_index_be \
     FROM sapling_received_notes srn \
     JOIN transactions t ON srn.transaction_id = t.id_tx \
     JOIN accounts a ON srn.account_id = a.id \
     LEFT JOIN blocks b ON b.height = t.mined_height \
+    LEFT JOIN addresses ra ON ra.id = srn.address_id AND ra.account_id = srn.account_id AND ra.key_scope = 0 \
     WHERE a.uuid = ?1 AND t.mined_height IS NOT NULL \
     UNION ALL \
     SELECT a.uuid, t.txid, orn.action_index, orn.value, t.mined_height, 'orchard' AS pool, \
@@ -4261,11 +4276,13 @@ const RECEIVED_SHIELDED_NOTES_FOR_ACCOUNT_SQL: &str = "\
                   OR EXISTS (SELECT 1 FROM orchard_received_note_spends o WHERE o.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM ironwood_received_note_spends i WHERE i.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM transparent_received_output_spends p WHERE p.transaction_id = t.id_tx) \
-                THEN 1 ELSE 0 END AS spent_our_inputs \
+                THEN 1 ELSE 0 END AS spent_our_inputs, \
+           ra.diversifier_index_be AS receiving_diversifier_index_be \
     FROM orchard_received_notes orn \
     JOIN transactions t ON orn.transaction_id = t.id_tx \
     JOIN accounts a ON orn.account_id = a.id \
     LEFT JOIN blocks b ON b.height = t.mined_height \
+    LEFT JOIN addresses ra ON ra.id = orn.address_id AND ra.account_id = orn.account_id AND ra.key_scope = 0 \
     WHERE a.uuid = ?1 AND t.mined_height IS NOT NULL \
     UNION ALL \
     SELECT a.uuid, t.txid, irn.action_index, irn.value, t.mined_height, 'ironwood' AS pool, \
@@ -4275,11 +4292,13 @@ const RECEIVED_SHIELDED_NOTES_FOR_ACCOUNT_SQL: &str = "\
                   OR EXISTS (SELECT 1 FROM orchard_received_note_spends o WHERE o.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM ironwood_received_note_spends i WHERE i.transaction_id = t.id_tx) \
                   OR EXISTS (SELECT 1 FROM transparent_received_output_spends p WHERE p.transaction_id = t.id_tx) \
-                THEN 1 ELSE 0 END AS spent_our_inputs \
+                THEN 1 ELSE 0 END AS spent_our_inputs, \
+           ra.diversifier_index_be AS receiving_diversifier_index_be \
     FROM ironwood_received_notes irn \
     JOIN transactions t ON irn.transaction_id = t.id_tx \
     JOIN accounts a ON irn.account_id = a.id \
     LEFT JOIN blocks b ON b.height = t.mined_height \
+    LEFT JOIN addresses ra ON ra.id = irn.address_id AND ra.account_id = irn.account_id AND ra.key_scope = 0 \
     WHERE a.uuid = ?1 AND t.mined_height IS NOT NULL \
     ORDER BY mined_height ASC, txid ASC, output_index ASC, pool ASC";
 
@@ -4532,6 +4551,7 @@ type ReceivedShieldedNoteRowRaw = (
     Option<i64>,
     i64,
     i64,
+    Option<Vec<u8>>,
 );
 
 fn decode_received_shielded_note_row(
@@ -4547,6 +4567,7 @@ fn decode_received_shielded_note_row(
         row.get(6)?,
         row.get(7)?,
         row.get(8)?,
+        row.get(9)?,
     ))
 }
 
@@ -4599,6 +4620,7 @@ fn collect_received_shielded_note_rows(
             block_timestamp_ms,
             is_change,
             spent_our_inputs,
+            receiving_diversifier_index_be,
         ) = raw.map_err(|err| StorageError::SqliteFailed {
             reason: format!("received_shielded_notes row decode failed: {err}"),
             posture: FailurePosture::NotRetryable,
@@ -4648,6 +4670,9 @@ fn collect_received_shielded_note_rows(
         let block_timestamp_ms = block_timestamp_ms
             .and_then(|raw| u64::try_from(raw).ok())
             .unwrap_or(0);
+        let diversifier_index = receiving_diversifier_index_be
+            .map(decode_diversifier_index_be)
+            .transpose()?;
         rows.push(crate::wallet::ReceivedShieldedNoteRow {
             account_id,
             protocol,
@@ -4658,6 +4683,7 @@ fn collect_received_shielded_note_rows(
             block_timestamp_ms,
             is_change: is_change != 0,
             spent_our_inputs: spent_our_inputs != 0,
+            diversifier_index,
         });
     }
     Ok(rows)
@@ -7322,6 +7348,123 @@ mod tests {
         Ok(())
     }
 
+    struct ZeroFeeRule;
+
+    impl zcash_primitives::transaction::fees::FeeRule for ZeroFeeRule {
+        type Error = std::convert::Infallible;
+
+        fn fee_required<P: zcash_protocol::consensus::Parameters>(
+            &self,
+            _params: &P,
+            _target_height: zcash_protocol::consensus::BlockHeight,
+            _transparent_input_sizes: impl IntoIterator<
+                Item = zcash_primitives::transaction::fees::transparent::InputSize,
+            >,
+            _transparent_output_sizes: impl IntoIterator<Item = usize>,
+            _sapling_input_count: usize,
+            _sapling_output_count: usize,
+            _orchard_action_count: usize,
+            _ironwood_action_count: usize,
+        ) -> Result<UpstreamZatoshis, Self::Error> {
+            Ok(UpstreamZatoshis::ZERO)
+        }
+    }
+
+    /// A PCZT whose only content is one Sapling output that already carries its proof.
+    fn proven_sapling_output_pczt() -> Result<pczt::Pczt, String> {
+        use zcash_primitives::transaction::builder::{
+            BuildConfig, Builder, BundlePadding, PcztResult,
+        };
+
+        let parameters = activation_test_network().to_parameters();
+        let zip_212_height = parameters
+            .activation_height(NetworkUpgrade::Canopy)
+            .ok_or("Canopy is not scheduled")?
+            + zcash_protocol::consensus::ZIP212_GRACE_PERIOD;
+        let mut builder = Builder::new(
+            parameters,
+            zip_212_height,
+            BuildConfig::Standard {
+                sapling_anchor: Some(sapling::Anchor::empty_tree()),
+                orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        let (_, recipient) = sapling::zip32::ExtendedSpendingKey::master(&[0; 32])
+            .ok_or("Sapling master key derivation failed")?
+            .default_address();
+        builder
+            .add_sapling_output::<std::convert::Infallible>(
+                None,
+                recipient,
+                UpstreamZatoshis::ZERO,
+                zcash_protocol::memo::MemoBytes::empty(),
+            )
+            .map_err(|err| format!("{err:?}"))?;
+        let PcztResult { pczt_parts, .. } = builder
+            .build_for_pczt(storage_os_rng(), &ZeroFeeRule)
+            .map_err(|err| format!("{err:?}"))?;
+        let created = pczt::roles::creator::Creator::build_from_parts(pczt_parts)
+            .ok_or("PCZT creation failed")?;
+        let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
+        let sapling_prover =
+            zcash_proofs::prover::LocalTxProver::from_bytes(&spend_bytes, &output_bytes);
+        pczt::roles::prover::Prover::new(created)
+            .create_sapling_proofs(storage_os_rng(), &sapling_prover, &sapling_prover)
+            .map(pczt::roles::prover::Prover::finish)
+            .map_err(|err| format!("{err:?}"))
+    }
+
+    #[tokio::test]
+    async fn extraction_requires_parameters_even_for_a_proven_sapling_output() -> Result<(), String>
+    {
+        let directory = tempfile::TempDir::new().map_err(|err| err.to_string())?;
+        let storage = Sqlite::new(
+            SqliteOptions::for_network(
+                activation_test_network(),
+                directory.path().join("wallet.db"),
+            )
+            .with_sapling_proving_parameters(
+                directory.path().join(zcash_proofs::SAPLING_SPEND_NAME),
+                directory.path().join(zcash_proofs::SAPLING_OUTPUT_NAME),
+            ),
+        );
+
+        let proven_sapling = proven_sapling_output_pczt()?;
+        assert!(proven_sapling.has_data_in_pool(PoolType::SAPLING));
+        assert!(
+            !pczt::roles::prover::Prover::new(proven_sapling.clone()).requires_sapling_proofs()
+        );
+        let proven_sapling = proven_sapling
+            .serialize()
+            .map_err(|err| format!("{err:?}"))?;
+        let outcome = storage.extract_and_store_pczt(proven_sapling).await;
+        assert!(
+            matches!(outcome, Err(StorageError::ProverUnavailable)),
+            "a proven Sapling PCZT still needs the Sapling parameters: {outcome:?}"
+        );
+
+        let without_sapling = pczt::roles::creator::Creator::new(
+            u32::from(zcash_protocol::consensus::BranchId::Nu6_2),
+            100,
+            1,
+            Some([0; 32]),
+            Some([0; 32]),
+        )
+        .and_then(pczt::roles::creator::Creator::build)
+        .map_err(|err| format!("{err:?}"))?
+        .serialize()
+        .map_err(|err| format!("{err:?}"))?;
+        let outcome = storage.extract_and_store_pczt(without_sapling).await;
+        assert!(
+            matches!(outcome, Err(StorageError::NotOpened)),
+            "a PCZT without a Sapling bundle needs no Sapling parameters: {outcome:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn active_pool_frontiers_are_required_at_each_activation_boundary() {
         let parameters = activation_test_network().to_parameters();
@@ -7422,6 +7565,49 @@ mod tests {
             RECEIVED_SHIELDED_NOTES_IN_RANGE_SQL.contains("ironwood_received_note_spends"),
             "mined-range receive provenance must include Ironwood spends"
         );
+    }
+
+    #[test]
+    fn receive_queries_join_only_the_external_address_of_the_receiving_account() {
+        for query in [
+            RECEIVED_SHIELDED_NOTES_IN_RANGE_SQL,
+            RECEIVED_SHIELDED_NOTES_FOR_ACCOUNT_SQL,
+        ] {
+            for alias in ["srn", "orn", "irn"] {
+                let scoped_join = format!(
+                    "LEFT JOIN addresses ra ON ra.id = {alias}.address_id \
+                     AND ra.account_id = {alias}.account_id AND ra.key_scope = 0"
+                );
+                assert!(
+                    query.contains(&scoped_join),
+                    "{alias} receives must join only the account's external address"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stored_diversifier_index_decodes_from_big_endian() -> Result<(), StorageError> {
+        let mut stored_be = vec![0_u8; 11];
+        stored_be[8..].copy_from_slice(&[0x01, 0x02, 0x03]);
+        assert_eq!(
+            decode_diversifier_index_be(stored_be)?,
+            zip32::DiversifierIndex::from(0x0001_0203_u32)
+        );
+        let mut highest_byte_be = vec![0_u8; 11];
+        highest_byte_be[0] = 0x01;
+        assert_eq!(
+            u128::from(decode_diversifier_index_be(highest_byte_be)?),
+            1_u128 << 80
+        );
+        assert!(matches!(
+            decode_diversifier_index_be(vec![0; 10]),
+            Err(StorageError::SqliteFailed {
+                posture: FailurePosture::NotRetryable,
+                ..
+            })
+        ));
+        Ok(())
     }
 
     #[test]
