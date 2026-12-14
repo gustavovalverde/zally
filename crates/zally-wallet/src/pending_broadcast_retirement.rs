@@ -345,7 +345,7 @@ impl Wallet {
         }
     }
 
-    fn source_lookup_timeout(&self) -> Duration {
+    pub(crate) fn source_lookup_timeout(&self) -> Duration {
         Duration::from_millis(self.inner.options.source_lookup_timeout_ms)
     }
 

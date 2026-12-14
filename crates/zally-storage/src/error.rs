@@ -1,8 +1,8 @@
 //! Errors returned by [`WalletStorage`](crate::WalletStorage) operations.
 
-use zally_core::{BlockHeight, FailurePosture, TxId, Zatoshis};
+use zally_core::{BlockHeight, FailurePosture, Network, TxId, Zatoshis};
 
-use crate::ProposalRejectionKind;
+use crate::{AccountKind, ProposalRejectionKind};
 
 /// Error returned by [`WalletStorage`](crate::WalletStorage) operations.
 ///
@@ -308,6 +308,110 @@ pub enum StorageError {
         /// Scan frontier observed at write time, `None` for a fully-reset wallet.
         observed: Option<BlockHeight>,
     },
+
+    /// This storage backend does not implement `operation`.
+    ///
+    /// Returned by a [`crate::WalletStorage`] method added after the backend was written,
+    /// whose default cannot answer from the backend's other methods.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; use a backend that implements the
+    /// operation.
+    #[error("wallet storage backend does not support {operation}")]
+    OperationUnsupported {
+        /// Name of the unsupported [`crate::WalletStorage`] method.
+        operation: &'static str,
+    },
+
+    /// A continued transaction-history listing is pinned to a block the wallet no longer
+    /// holds at `anchor_height`, or the wallet is no longer fully scanned through it: a
+    /// reorg or a rebuild replaced history the earlier pages read.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]; list again from the first page.
+    #[error(
+        "transaction history anchored at height {anchor_height} was reorganized; \
+         list again from the first page"
+    )]
+    TransactionHistoryAnchorReorganized {
+        /// Height of the block the listing was pinned to.
+        anchor_height: BlockHeight,
+    },
+
+    /// The history position belongs to a different network.
+    ///
+    /// [`FailurePosture::NotRetryable`]. Use the position from this wallet's previous page.
+    #[error("transaction history position belongs to a different network")]
+    TransactionHistoryNetworkMismatch,
+
+    /// No shielded note the account received matches the requested pool, output index, and
+    /// mined height of `tx_id`.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]. A note named with another pool's index, another
+    /// height, or another account never matches; list the account's receives again for the
+    /// note as the wallet now records it.
+    #[error("no shielded receive matches transaction {tx_id} in that pool, output, and height")]
+    ShieldedReceiveNotFound {
+        /// Transaction the caller named.
+        tx_id: TxId,
+    },
+
+    /// The block the wallet holds at `mined_height` is not the block the caller confirmed holds
+    /// `tx_id`, or the wallet holds no block there.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]. A reorg replaced or rewound the block, in the
+    /// chain source or in the wallet, possibly while the caller read the transaction. Nothing
+    /// was written. Sync, list the account's receives again, and retry with the receive as the
+    /// wallet now records it.
+    #[error("the block at height {mined_height} holding transaction {tx_id} changed")]
+    ShieldedReceiveBlockDiverged {
+        /// Transaction of the receive.
+        tx_id: TxId,
+        /// Height the receive was recorded at.
+        mined_height: BlockHeight,
+    },
+
+    /// The transaction bytes supplied for a shielded receive are not exactly `tx_id`, or the
+    /// transaction they encode does not carry the receive's note.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]. The wallet's record of the receive
+    /// contradicts the transaction, so the chain data it scanned or the bytes it was given are
+    /// wrong. The receive's memo stays unretrieved.
+    #[error("transaction {tx_id} does not back the shielded receive: {reason}")]
+    ShieldedReceiveTransactionMismatch {
+        /// Transaction of the receive.
+        tx_id: TxId,
+        /// What did not match.
+        reason: String,
+    },
+
+    /// The note belongs to a different network.
+    ///
+    /// [`FailurePosture::NotRetryable`]. Use the network of the wallet that listed the note.
+    #[error("shielded receive belongs to another network")]
+    ShieldedReceiveNetworkMismatch,
+
+    /// The wallet's account holds its keys differently from what the call needs, such as a
+    /// seed opening an account imported from a UFVK.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; open the database with the authority
+    /// it was created with, or give the other authority its own database.
+    #[error("the wallet's account is {stored:?}, not {requested:?}")]
+    AccountKindMismatch {
+        /// How the stored account holds its keys.
+        stored: AccountKind,
+        /// How the caller expected it to.
+        requested: AccountKind,
+    },
+
+    /// A key or artifact is for a network other than the one this storage was opened for.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; configuration mismatch.
+    #[error("network mismatch: storage={storage:?}, requested={requested:?}")]
+    NetworkMismatch {
+        /// Network this storage was opened for.
+        storage: Network,
+        /// Network of the supplied key or artifact.
+        requested: Network,
+    },
 }
 
 impl StorageError {
@@ -316,6 +420,8 @@ impl StorageError {
     pub const fn posture(&self) -> FailurePosture {
         match self {
             Self::NotOpened
+            | Self::ShieldedReceiveNetworkMismatch
+            | Self::TransactionHistoryNetworkMismatch
             | Self::AccountNotFound
             | Self::AccountAlreadyExists
             | Self::InvalidChainTips { .. }
@@ -330,16 +436,23 @@ impl StorageError {
             | Self::TransparentOutputValueOutOfRange { .. }
             | Self::InsufficientFunds { .. }
             | Self::HoldNotFound
-            | Self::HoldRequestConflict => FailurePosture::NotRetryable,
+            | Self::HoldRequestConflict
+            | Self::ShieldedReceiveNotFound { .. } => FailurePosture::NotRetryable,
             Self::MigrationFailed { .. }
+            | Self::OperationUnsupported { .. }
+            | Self::AccountKindMismatch { .. }
+            | Self::NetworkMismatch { .. }
             | Self::DatabaseLocked { .. }
             | Self::ProverUnavailable
             | Self::ShieldedPoolUnsupported { .. }
-            | Self::RowValueOutOfRange { .. } => FailurePosture::RequiresOperator,
+            | Self::RowValueOutOfRange { .. }
+            | Self::ShieldedReceiveTransactionMismatch { .. } => FailurePosture::RequiresOperator,
             Self::ChainReorgDetected { .. } | Self::BlockingTaskFailed { .. } => {
                 FailurePosture::Retryable
             }
-            Self::ScanFrontierReceded { .. } => FailurePosture::Restartable,
+            Self::ScanFrontierReceded { .. }
+            | Self::ShieldedReceiveBlockDiverged { .. }
+            | Self::TransactionHistoryAnchorReorganized { .. } => FailurePosture::Restartable,
             Self::SqliteFailed { posture, .. } | Self::ProposalBuildFailed { posture, .. } => {
                 *posture
             }
@@ -362,6 +475,9 @@ mod tests {
     fn storage_error_posture_covers_every_variant() {
         let variants = [
             StorageError::NotOpened,
+            StorageError::OperationUnsupported {
+                operation: "get_account_ufvk",
+            },
             StorageError::MigrationFailed { reason: "x".into() },
             StorageError::SqliteFailed {
                 reason: "x".into(),
@@ -369,6 +485,14 @@ mod tests {
             },
             StorageError::AccountNotFound,
             StorageError::AccountAlreadyExists,
+            StorageError::AccountKindMismatch {
+                stored: AccountKind::SeedDerived,
+                requested: AccountKind::UfvkImported,
+            },
+            StorageError::NetworkMismatch {
+                storage: Network::Mainnet,
+                requested: Network::Testnet,
+            },
             StorageError::ScanArtifactInvalid {
                 field: "compact_transaction.fee_zat",
                 reason: "x".into(),
@@ -418,11 +542,36 @@ mod tests {
                 min_scanned_height: BlockHeight::from(10),
                 observed: Some(BlockHeight::from(5)),
             },
+            StorageError::TransactionHistoryAnchorReorganized {
+                anchor_height: BlockHeight::from(10),
+            },
+            StorageError::TransactionHistoryNetworkMismatch,
         ];
         for e in variants {
             let _ = e.posture();
             let _ = e.is_retryable();
         }
+    }
+
+    #[test]
+    fn shielded_memo_errors_distinguish_new_requests_from_reorgs() {
+        let tx_id = TxId::from_bytes([0; 32]);
+        for error in [
+            StorageError::ShieldedReceiveNetworkMismatch,
+            StorageError::ShieldedReceiveNotFound { tx_id },
+        ] {
+            assert_eq!(error.posture(), FailurePosture::NotRetryable);
+        }
+        let diverged = StorageError::ShieldedReceiveBlockDiverged {
+            tx_id,
+            mined_height: BlockHeight::from(5),
+        };
+        assert_eq!(diverged.posture(), FailurePosture::Restartable);
+        let mismatch = StorageError::ShieldedReceiveTransactionMismatch {
+            tx_id,
+            reason: "wrong transaction".into(),
+        };
+        assert_eq!(mismatch.posture(), FailurePosture::RequiresOperator);
     }
 
     #[test]

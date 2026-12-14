@@ -2,9 +2,9 @@
 
 use zally_chain::{ChainSourceError, FailurePosture, SubmitterError, UnmineableReason};
 use zally_core::{BlockHeight, Network, TxId, Zatoshis};
-use zally_keys::{KeyDerivationError, SealingError};
+use zally_keys::{KeyDerivationError, SealingError, ViewingKeyError};
 use zally_pczt::{PaymentDisclosureExportError, PcztError};
-use zally_storage::{ProposalRejectionKind, StorageError};
+use zally_storage::{AccountKind, ProposalRejectionKind, StorageError};
 
 /// Error returned by [`crate::Wallet`] operations.
 #[derive(Debug, thiserror::Error)]
@@ -35,11 +35,10 @@ pub enum WalletError {
     #[error("an account already exists at this wallet location")]
     AccountAlreadyExists,
 
-    /// The unsealed seed does not match any account in storage.
+    /// No account in storage matches the supplied account identifier or seed.
     ///
-    /// Posture: [`FailurePosture::RequiresOperator`]: a seed and storage mismatch needs
-    /// investigation before any call can succeed.
-    #[error("no account in storage matches the unsealed seed")]
+    /// [`FailurePosture::RequiresOperator`]. Check that the identifier or seed belongs to this wallet.
+    #[error("no matching account in wallet storage")]
     AccountNotFound,
 
     /// The storage's network does not match the wallet's requested network.
@@ -386,6 +385,94 @@ pub enum WalletError {
         /// Underlying join-error description.
         reason: String,
     },
+
+    /// A viewing key could not be encoded or derived. Posture follows the inner
+    /// [`ViewingKeyError`].
+    #[error("viewing key error: {0}")]
+    ViewingKey(#[from] ViewingKeyError),
+
+    /// A transaction-history cursor is pinned to a block a reorg or a rebuild has since
+    /// replaced, so the pages already read may no longer match the chain the wallet follows.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]: list again from
+    /// [`crate::TransactionHistoryRequest::first_page`].
+    #[error(
+        "transaction history cursor anchored at height {} was reorganized; list again from \
+         the first page",
+        anchor_height.as_u32()
+    )]
+    TransactionHistoryCursorStale {
+        /// Height of the block the listing was pinned to.
+        anchor_height: BlockHeight,
+    },
+
+    /// A transaction-history cursor was issued for another account or network.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: pass the cursor with the account whose
+    /// page returned it.
+    #[error("transaction history cursor belongs to another account or network")]
+    TransactionHistoryCursorScopeMismatch,
+
+    /// The bytes passed to [`crate::TransactionHistoryCursor::from_bytes`] are not a cursor
+    /// this release encodes.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`].
+    #[error("transaction history cursor bytes are malformed")]
+    TransactionHistoryCursorInvalid,
+
+    /// The account holds no received note matching the shielded receive: no note in its pool
+    /// at its output index of `tx_id`, mined at its height.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: pass a receive the account's
+    /// [`crate::Wallet::list_shielded_receives`] returns.
+    #[error("account received no matching note in transaction {tx_id}")]
+    ShieldedReceiveNotFound {
+        /// Transaction the receive names.
+        tx_id: TxId,
+    },
+
+    /// The chain source does not hold the receive's transaction in the block the wallet
+    /// recorded for it, or the wallet's block at `mined_height` changed while the source was
+    /// read. The wallet stored nothing.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]: sync, list the receives again, and retry
+    /// with the receive as now recorded.
+    #[error(
+        "transaction {tx_id} is not in the block the wallet holds at height {}",
+        mined_height.as_u32()
+    )]
+    ShieldedReceiveBlockDiverged {
+        /// Transaction the receive names.
+        tx_id: TxId,
+        /// Height the receive was recorded at.
+        mined_height: BlockHeight,
+    },
+
+    /// The wallet's account holds its keys differently from how the wallet was opened, such
+    /// as a seeded builder on storage whose account was imported from a UFVK.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]: open the database with the authority it
+    /// was created with, or give the other authority its own database.
+    #[error("the wallet's account is {stored:?}, not {requested:?}")]
+    AccountKindMismatch {
+        /// How the stored account holds its keys.
+        stored: AccountKind,
+        /// How the wallet was opened.
+        requested: AccountKind,
+    },
+
+    /// The wallet tracks an imported UFVK and holds no spending key, so it cannot run
+    /// `operation`, which signs or otherwise needs that key. Refused before any input is
+    /// selected, locked, released, recorded, or submitted.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: the same call fails the same way. Propose a
+    /// PCZT with `Wallet::propose_pczt`, complete it with the external signer that holds
+    /// the key, then call `Wallet::extract_and_submit_pczt`.
+    #[error("{operation} needs the spending key, which this UFVK wallet does not hold")]
+    SpendingKeyUnavailable {
+        /// Name of the refused `Wallet` method.
+        operation: &'static str,
+    },
 }
 
 impl WalletError {
@@ -396,6 +483,7 @@ impl WalletError {
             Self::Sealing(e) => bool_to_posture(e.is_retryable()),
             Self::Storage(e) => e.posture(),
             Self::KeyDerivation(e) => bool_to_posture(e.is_retryable()),
+            Self::ViewingKey(e) => e.posture(),
             Self::Pczt(e) => bool_to_posture(e.is_retryable()),
             Self::PaymentDisclosureExport(e) => e.posture(),
             Self::ChainSource(e) => e.posture(),
@@ -405,17 +493,21 @@ impl WalletError {
             | Self::SourceReorgWindowUnverified { .. }
             | Self::PendingBroadcastUnsettled { .. }
             | Self::BroadcastUnconfirmed { .. } => FailurePosture::Retryable,
+            Self::TransactionHistoryCursorStale { .. }
+            | Self::ShieldedReceiveBlockDiverged { .. } => FailurePosture::Restartable,
             Self::UnverifiedScanChunk { source, .. }
             | Self::TransparentUtxoRefreshIncomplete { source, .. } => source.posture(),
             Self::ProposalRejected { kind, .. } => kind.posture(),
             Self::NetworkMismatch { .. }
             | Self::NoSealedSeed
             | Self::AccountNotFound
+            | Self::AccountKindMismatch { .. }
             | Self::SubmittedTransactionIdMismatch { .. }
             | Self::TargetExpiryMismatch { .. }
             | Self::SourceReorgWindowTooShallow { .. }
             | Self::SyncDriverFailed { .. } => FailurePosture::RequiresOperator,
             Self::AccountAlreadyExists
+            | Self::SpendingKeyUnavailable { .. }
             | Self::MemoOnTransparentRecipient
             | Self::ShieldedInputsOnTexRecipient
             | Self::InsufficientBalance { .. }
@@ -424,7 +516,10 @@ impl WalletError {
             | Self::TransactionUnmineable { .. }
             | Self::PaymentDisclosureSourceMissing { .. }
             | Self::TargetExpiryStale { .. }
-            | Self::TreeRootsDiverged { .. } => FailurePosture::NotRetryable,
+            | Self::TreeRootsDiverged { .. }
+            | Self::ShieldedReceiveNotFound { .. }
+            | Self::TransactionHistoryCursorScopeMismatch
+            | Self::TransactionHistoryCursorInvalid => FailurePosture::NotRetryable,
         }
     }
 
@@ -460,6 +555,12 @@ impl From<StorageError> for WalletError {
         match err {
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::AccountAlreadyExists => Self::AccountAlreadyExists,
+            StorageError::AccountKindMismatch { stored, requested } => {
+                Self::AccountKindMismatch { stored, requested }
+            }
+            StorageError::NetworkMismatch { storage, requested } => {
+                Self::NetworkMismatch { storage, requested }
+            }
             StorageError::InsufficientFunds {
                 required_zat,
                 available_zat,
@@ -478,6 +579,22 @@ impl From<StorageError> for WalletError {
             StorageError::ProposalRejected { kind, reason } => {
                 Self::ProposalRejected { kind, reason }
             }
+            StorageError::TransactionHistoryNetworkMismatch => {
+                Self::TransactionHistoryCursorScopeMismatch
+            }
+            StorageError::TransactionHistoryAnchorReorganized { anchor_height } => {
+                Self::TransactionHistoryCursorStale { anchor_height }
+            }
+            StorageError::ShieldedReceiveNotFound { tx_id } => {
+                Self::ShieldedReceiveNotFound { tx_id }
+            }
+            StorageError::ShieldedReceiveBlockDiverged {
+                tx_id,
+                mined_height,
+            } => Self::ShieldedReceiveBlockDiverged {
+                tx_id,
+                mined_height,
+            },
             other => Self::Storage(other),
         }
     }
@@ -493,6 +610,7 @@ mod tests {
             WalletError::Sealing(SealingError::NoSealedSeed),
             WalletError::Storage(StorageError::NotOpened),
             WalletError::KeyDerivation(KeyDerivationError::DerivationFailed { reason: "x".into() }),
+            WalletError::ViewingKey(ViewingKeyError::NotRepresentable),
             WalletError::NoSealedSeed,
             WalletError::AccountAlreadyExists,
             WalletError::AccountNotFound,
@@ -568,6 +686,70 @@ mod tests {
             let _ = e.posture();
             let _ = e.is_retryable();
         }
+    }
+
+    #[test]
+    fn a_reorganized_history_cursor_restarts_from_the_first_page() {
+        let stale = WalletError::from(StorageError::TransactionHistoryAnchorReorganized {
+            anchor_height: BlockHeight::from(7),
+        });
+        assert!(matches!(
+            stale,
+            WalletError::TransactionHistoryCursorStale { anchor_height }
+                if anchor_height == BlockHeight::from(7)
+        ));
+        assert_eq!(stale.posture(), FailurePosture::Restartable);
+        for refused in [
+            WalletError::TransactionHistoryCursorScopeMismatch,
+            WalletError::TransactionHistoryCursorInvalid,
+        ] {
+            assert_eq!(refused.posture(), FailurePosture::NotRetryable);
+        }
+    }
+
+    #[test]
+    fn shielded_receive_storage_errors_keep_their_meaning_and_posture() {
+        let tx_id = TxId::from_bytes([3; 32]);
+        let mined_height = BlockHeight::from(15);
+        let not_found = WalletError::from(StorageError::ShieldedReceiveNotFound { tx_id });
+        assert!(matches!(
+            not_found,
+            WalletError::ShieldedReceiveNotFound { tx_id: found } if found == tx_id
+        ));
+        assert_eq!(not_found.posture(), FailurePosture::NotRetryable);
+        let diverged = WalletError::from(StorageError::ShieldedReceiveBlockDiverged {
+            tx_id,
+            mined_height,
+        });
+        assert!(matches!(
+            diverged,
+            WalletError::ShieldedReceiveBlockDiverged { mined_height: height, .. }
+                if height == mined_height
+        ));
+        assert_eq!(diverged.posture(), FailurePosture::Restartable);
+        let mismatch = WalletError::from(StorageError::ShieldedReceiveTransactionMismatch {
+            tx_id,
+            reason: "x".into(),
+        });
+        assert!(matches!(
+            mismatch,
+            WalletError::Storage(StorageError::ShieldedReceiveTransactionMismatch { .. })
+        ));
+        assert_eq!(mismatch.posture(), FailurePosture::RequiresOperator);
+    }
+
+    #[test]
+    fn ufvk_wallet_refusals_are_not_retryable() {
+        let mismatch = WalletError::AccountKindMismatch {
+            stored: AccountKind::SeedDerived,
+            requested: AccountKind::UfvkImported,
+        };
+        assert_eq!(mismatch.posture(), FailurePosture::RequiresOperator);
+        let missing_key = WalletError::SpendingKeyUnavailable {
+            operation: "send_payment",
+        };
+        assert_eq!(missing_key.posture(), FailurePosture::NotRetryable);
+        assert!(!missing_key.is_retryable());
     }
 
     #[test]

@@ -10,12 +10,11 @@
 //! a mined payment missing cannot free its key.
 
 use zally_core::{
-    BlockHeight, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
-    CompactTransaction, CompactTransparentInput, CompactTransparentOutput, IdempotencyKey,
-    TransparentGapLimit, TxId, Zatoshis,
+    BlockHeight, CompactTransaction, CompactTransparentOutput, IdempotencyKey, TransparentGapLimit,
+    TxId, Zatoshis,
 };
 use zally_storage::WalletStorage as _;
-use zally_testkit::{MockCommitmentTrees, MockSubmitter, MockTransactionStatusMode};
+use zally_testkit::{MockSubmitter, MockTransactionStatusMode};
 use zally_wallet::{RetryPolicy, WalletError, WalletEvent};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
@@ -24,7 +23,8 @@ use zcash_transparent::keys::NonHardenedChildIndex;
 
 use super::reorg_fixtures::{
     EventLog, FixtureError, FundedChain, PRE_FUNDING_TIP_HEIGHT, SPEND_TIP_HEIGHT,
-    TEX_RECIPIENT_HASH, funded_chain_with_gap_limit, pay_tex, sync_to_tip,
+    TEX_RECIPIENT_HASH, compact_transaction, funded_chain_with_gap_limit, pay_tex,
+    sapling_trees_after, sync_to_tip,
 };
 
 const PAYMENT_KEY: &str = "tex-payout-0001";
@@ -468,106 +468,5 @@ fn ephemeral_script(funded: &FundedChain, index: u32) -> Result<Vec<u8>, Fixture
 fn nu7_transaction_id(raw_tx: &[u8]) -> TxId {
     Transaction::read(raw_tx, BranchId::Nu7).map_or(TxId::from_bytes([0; 32]), |transaction| {
         TxId::from_bytes(*transaction.txid().as_ref())
-    })
-}
-
-/// Compact form of a transaction that carries Sapling and transparent components only.
-fn compact_transaction(
-    transaction: &Transaction,
-    index: u64,
-) -> Result<CompactTransaction, FixtureError> {
-    if transaction.orchard_bundle().is_some() || transaction.ironwood_bundle().is_some() {
-        return Err(FixtureError::Fixture(
-            "the fixture serves Sapling and transparent components only",
-        ));
-    }
-    let (sapling_spends, sapling_outputs) = match transaction.sapling_bundle() {
-        Some(bundle) => (
-            bundle
-                .shielded_spends()
-                .iter()
-                .map(|spend| CompactSaplingSpend {
-                    nullifier_bytes: spend.nullifier().0,
-                })
-                .collect(),
-            bundle
-                .shielded_outputs()
-                .iter()
-                .map(|output| {
-                    let ciphertext_bytes: [u8; 52] = output.enc_ciphertext()[..52]
-                        .try_into()
-                        .map_err(|_| FixtureError::Fixture("Sapling ciphertext is too short"))?;
-                    Ok(CompactSaplingOutput {
-                        commitment_bytes: output.cmu().to_bytes(),
-                        ephemeral_key_bytes: output.ephemeral_key().0,
-                        ciphertext_bytes,
-                    })
-                })
-                .collect::<Result<Vec<_>, FixtureError>>()?,
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
-    let (transparent_inputs, transparent_outputs) = match transaction.transparent_bundle() {
-        Some(bundle) => (
-            bundle
-                .vin
-                .iter()
-                .map(|input| CompactTransparentInput {
-                    previous_tx_id: TxId::from_bytes(*input.prevout().hash()),
-                    previous_output_index: input.prevout().n(),
-                })
-                .collect(),
-            bundle
-                .vout
-                .iter()
-                .map(|output| {
-                    Ok(CompactTransparentOutput {
-                        value_zat: Zatoshis::try_from(output.value().into_u64())
-                            .map_err(|_| FixtureError::Fixture("output value out of range"))?,
-                        script_pub_key_bytes: output.script_pubkey().0.0.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>, FixtureError>>()?,
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
-    Ok(CompactTransaction {
-        index,
-        tx_id: TxId::from_bytes(*transaction.txid().as_ref()),
-        fee_zat: None,
-        sapling_spends,
-        sapling_outputs,
-        orchard_actions: Vec::new(),
-        ironwood_actions: Vec::new(),
-        transparent_inputs,
-        transparent_outputs,
-    })
-}
-
-/// Commitment trees after the Sapling outputs of `transactions`, in order, on a chain whose
-/// trees were empty before them.
-fn sapling_trees_after(transactions: &[&Transaction]) -> Result<MockCommitmentTrees, FixtureError> {
-    let mut tree = incrementalmerkletree::frontier::CommitmentTree::<sapling::Node, 32>::empty();
-    let mut sapling_commitment_tree_size = 0_u32;
-    for output in transactions
-        .iter()
-        .filter_map(|transaction| transaction.sapling_bundle())
-        .flat_map(sapling::Bundle::shielded_outputs)
-    {
-        tree.append(sapling::Node::from_cmu(output.cmu()))
-            .map_err(|()| FixtureError::Fixture("synthetic Sapling tree is full"))?;
-        sapling_commitment_tree_size = sapling_commitment_tree_size.saturating_add(1);
-    }
-    let mut sapling_frontier_bytes = Vec::new();
-    zcash_primitives::merkle_tree::write_commitment_tree(&tree, &mut sapling_frontier_bytes)?;
-    Ok(MockCommitmentTrees {
-        sapling_frontier_bytes,
-        orchard_frontier_bytes: vec![0, 0, 0],
-        ironwood_frontier_bytes: vec![0, 0, 0],
-        chain_metadata: CompactChainMetadata {
-            sapling_commitment_tree_size,
-            orchard_commitment_tree_size: 0,
-            ironwood_commitment_tree_size: 0,
-        },
     })
 }

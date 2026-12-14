@@ -13,12 +13,15 @@ mod reorg_fixtures;
 
 mod capabilities_reports;
 mod circuit_breaker_opens_after_threshold;
+mod create_refuses_storage_with_an_account;
 mod create_then_create_returns_already_exists;
 mod create_then_open_round_trip;
 mod create_then_open_round_trip_in_memory;
 mod derive_address_populates_transparent;
 mod export_payment_disclosure_requires_retained_pczt;
+mod export_viewing_keys_round_trip;
 mod get_account_balance_round_trip;
+mod incoming_memo_is_retrieved_on_request;
 mod list_exposed_addresses_round_trip;
 mod list_unspent_shielded_notes_round_trip;
 mod metrics_snapshot_round_trip;
@@ -56,8 +59,10 @@ mod sync_skips_tree_root_check_for_empty_pools;
 mod sync_survives_epoch_rotation;
 mod tex_payment_mined_after_a_rebuild;
 mod to_uri_round_trips_through_propose;
+mod transaction_history_pages_mined_activity;
 mod transparent_utxo_refresh_decoupled_from_sync;
 mod transparent_utxo_refresh_resumes_after_retries;
 mod transparent_utxo_refresh_retires_unreported_outputs;
+mod ufvk_wallet_tracks_without_seed;
 #[cfg(feature = "unsafe_plaintext_seed")]
 mod unsafe_plaintext_seed_warns;

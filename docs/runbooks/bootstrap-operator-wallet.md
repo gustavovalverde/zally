@@ -38,7 +38,7 @@ For a mining-pool deployment, also run [`cargo run -p zally-wallet --example min
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| `WalletError::AccountAlreadyExists` | sealed seed exists and the storage already has an account | switch to `Wallet::open` |
+| `WalletError::AccountAlreadyExists` | a sealed seed exists, or the storage already has an account | switch to `Wallet::open`, or `Wallet::ufvk_builder` for an account imported from a UFVK; `create` sealed nothing |
 | `WalletError::NoSealedSeed` (on open) | first run, or sealed file deleted | run `Wallet::create` |
 | `WalletError::NetworkMismatch` | sealing or storage created against a different network | re-bootstrap; networks are pinned at creation |
 | `WalletError::SealingError(_)` with `requires_operator: true` | wrong passphrase or corrupted sealed file | rotate from mnemonic backup; never patch the sealed file in place |

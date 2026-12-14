@@ -22,13 +22,13 @@ cargo check --workspace --all-targets --all-features && \
 cargo clippy --workspace --all-targets --all-features -- -D warnings && \
 cargo nextest run --profile=ci && \
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps && \
-cargo deny check && \
+python3 scripts/check-dependencies.py && \
 cargo machete
 ```
 
 The PR validation gate matches this command.
 
-For v0.3.0 release work, see the [scoped dependency policy check](CHANGELOG.md#sqlite-security).
+[ADR-0006](docs/adrs/0006-librustzcash-ironwood-version-floor.md) decision 10 limits the dependency script’s temporary SQLite exception to a full checkout.
 
 ## Live node tests
 

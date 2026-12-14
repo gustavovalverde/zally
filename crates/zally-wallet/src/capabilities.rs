@@ -34,7 +34,8 @@ pub struct WalletCapabilities {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Capability {
-    /// ZIP-311 Draft1 Sapling payment-disclosure export.
+    /// ZIP-311 Draft1 Sapling payment-disclosure export. Reported only with
+    /// [`Capability::LocalSpendAuthority`].
     Zip311Draft1SaplingDisclosures,
     /// ZIP-316 Unified Addresses.
     Zip316UnifiedAddresses,
@@ -51,6 +52,7 @@ pub enum Capability {
     /// `Wallet::observe` is available.
     EventStream,
     /// `Wallet::send_payment` honours the caller-supplied `zally_core::IdempotencyKey`.
+    /// Reported only with [`Capability::LocalSpendAuthority`].
     IdempotentSend,
     /// PCZT v1 and v2 export and import via `zally-pczt`.
     PcztV1AndV2,
@@ -62,4 +64,10 @@ pub enum Capability {
     /// short-circuits with [`crate::WalletError::CircuitBroken`] until the breaker cools
     /// down. Cleared automatically when the breaker re-closes.
     CircuitBroken,
+    /// The wallet holds its account's spending key behind its seed sealing, so
+    /// `Wallet::send_payment`, `Wallet::shield_transparent_funds`, `Wallet::prove_pczt`,
+    /// `Wallet::sign_pczt`, and `Wallet::export_payment_disclosure` run in process. A wallet
+    /// that tracks an imported UFVK lacks it, reports `SealingCapability::NoSeed`, and refuses
+    /// those calls with [`crate::WalletError::SpendingKeyUnavailable`].
+    LocalSpendAuthority,
 }

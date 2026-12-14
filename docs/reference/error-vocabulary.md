@@ -22,9 +22,12 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `Sealing` | Mirrors `SealingError` | Seed sealing or unsealing failed. |
 | `Storage` | Mirrors `StorageError` | Wallet storage failed. |
 | `KeyDerivation` | Mirrors `KeyDerivationError` | Key derivation failed. |
+| `ViewingKey` | Mirrors `ViewingKeyError` | A viewing key could not be encoded or derived during `Wallet::export_ufvk` or `Wallet::export_uivk`. |
 | `NoSealedSeed` | `not_retryable` | `Wallet::open` or `Wallet::open_or_create_account` had no sealed seed. |
-| `AccountAlreadyExists` | `not_retryable` | `Wallet::create` found an existing account. |
-| `AccountNotFound` | `not_retryable` | The sealed seed does not match any storage account. |
+| `AccountAlreadyExists` | `not_retryable` | `Wallet::create` found an existing account, or a UFVK wallet builder found storage that holds another account. The wallet never replaces or extends it. |
+| `AccountNotFound` | `requires_operator` | No account in wallet storage matches the supplied identifier or seed. |
+| `AccountKindMismatch` | `requires_operator` | The storage's account holds its keys another way than the builder expects: a UFVK builder found the account derived from a seed, or a seeded builder found the account imported from its UFVK. `stored` and `requested` are `AccountKind` values. Open the storage with the matching builder. |
+| `SpendingKeyUnavailable` | `not_retryable` | A seed-free UFVK wallet was asked for a call that needs the spending key; `operation` names it. Nothing was submitted, no idempotency key was bound, and no inputs were selected or released. Spend through `propose_pczt`, an external signer, and `extract_and_submit_pczt` instead (PCZT-11). |
 | `NetworkMismatch` | `requires_operator` | Two configured boundaries disagree on network. |
 | `ChainSource(ChainSourceError)` | Mirrors `ChainSourceError` | A chain-read operation failed. |
 | `Submitter(SubmitterError)` | Mirrors `SubmitterError` | Transaction broadcast failed. |
@@ -46,7 +49,12 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `PendingBroadcastUnsettled` | `retryable` | A retried send's idempotency key names a transaction the next block can no longer include, and the pending-broadcast verdict has not settled it. Do not pay again under another key; retry the same key after `PendingBroadcastUnmineable` (the key then builds a replacement) or `TransactionConfirmed`. |
 | `BroadcastUnconfirmed` | `retryable` | The node kept a submitted transaction queued for verification for `WalletOptions::queued_broadcast_confirmation_ms` after its first queued answer and never answered accepted or duplicate, so nothing shows it reached the mempool; a node drops a transaction that fails verification without another answer. The send's idempotency key stays bound to it: retry the same key, which submits the same bytes again, and never pay again under another key. `PendingBroadcastUnmineable` frees the key once the transaction can no longer be mined. |
 | `TransparentUtxoRefreshIncomplete` | Inherits its `source` | A `Wallet::refresh_transparent_utxos` walk stopped before it refreshed every transparent receiver, either on a failure that allows no retry or once its retry policy ran out of attempts. It counts the receivers refreshed and the attempts spent; the refreshed receivers keep their reconciled UTXOs. |
+| `TransactionHistoryCursorStale` | `restartable` | A transaction-history cursor is pinned to a block that a reorg or rebuild replaced, or that the wallet is no longer fully scanned through. List again from the first page. |
+| `TransactionHistoryCursorScopeMismatch` | `not_retryable` | A transaction-history cursor was issued for another account or network. |
+| `TransactionHistoryCursorInvalid` | `not_retryable` | `TransactionHistoryCursor::from_bytes` received bytes that are not a cursor this release encodes. |
 | `SyncDriverFailed` | Carries `FailurePosture` | The sync driver failed outside a wallet operation. Cancellation surfaces `Retryable`; panic surfaces `RequiresOperator`. |
+| `ShieldedReceiveNotFound` | `not_retryable` | The account received no note in the receive's pool at its output index of the transaction, mined at its height. Pass a receive the account's `Wallet::list_shielded_receives` returns. |
+| `ShieldedReceiveBlockDiverged` | `restartable` | `Wallet::sync_shielded_receive_memo` found the transaction outside the block the wallet recorded for the receive, or the wallet's block at that height changed during the lookup. Nothing was stored. Sync, list the receives again, and retry. |
 
 ## ChainSourceError
 
@@ -70,6 +78,9 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `BlockingTaskFailed` | `retryable` | A `spawn_blocking` task panicked or was cancelled. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root query path on this chain source. |
 | `Indexer(IndexerError)` | Mirrors `IndexerError::retry_policy` | Lossless pass-through of a `zinder-client` error. |
+| `OperationUnsupported` | `requires_operator` | The source does not implement the named `ChainSource` method, such as `mined_transaction`; use a source that does. |
+| `TransactionBytesUnavailable` | `requires_operator` | The source holds the transaction in a canonical block but keeps no bytes for it. A Zinder deployment keeps them only when its ingest `raw_blob_policy` retains transactions. |
+| `MalformedTransaction` | `requires_operator` | The source served bytes that are not exactly the requested transaction; `source` is the `TransactionParseError`. |
 
 ## SubmitterError
 
@@ -88,6 +99,8 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | Variant | Posture | Meaning |
 |---------|---------|---------|
 | `Read` | `not_retryable` | Serialized transaction bytes could not be decoded. |
+| `TrailingBytes` | `not_retryable` | Bytes follow a complete transaction. |
+| `TransactionIdMismatch` | `not_retryable` | The bytes encode a transaction other than the expected one. |
 
 ## UnmineableReason
 
@@ -105,12 +118,15 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 |---------|---------|---------|
 | `NotOpened` | `not_retryable` | Storage was used before `open_or_create`. |
 | `MigrationFailed` | `requires_operator` | SQLite schema migration failed. |
+| `OperationUnsupported` | `requires_operator` | The storage backend does not implement the named `WalletStorage` method, such as `get_account_ufvk`; use a backend that does. |
 | `DatabaseLocked` | `requires_operator` | Another storage handle, in this process or another, holds the wallet database open for writing; a database admits one writer (CORE-7). Stop the other writer, or share one handle by cloning it. |
 | `SqliteFailed` | Carries `is_retryable` | SQLite returned an implementation error. |
 | `AccountNotFound` | `not_retryable` | The requested account was absent from storage. |
-| `AccountAlreadyExists` | `not_retryable` | The wallet already has its single supported account. |
+| `AccountAlreadyExists` | `not_retryable` | The wallet already has its single supported account, including when a different account would replace it. |
+| `AccountKindMismatch` | `requires_operator` | The stored account was created another way than the call requests: from a seed when a UFVK was supplied, or from a UFVK when a seed was supplied. |
+| `NetworkMismatch` | `requires_operator` | A UFVK passed to storage encodes for another network than the storage's. |
 | `BlockingTaskFailed` | `retryable` | A blocking storage task was cancelled or panicked. |
-| `KeyDerivationFailed` | `not_retryable` | Deterministic key derivation failed inside storage. |
+| `KeyDerivationFailed` | `not_retryable` | Deterministic key derivation failed inside storage, including for a UFVK with no ZIP-316 Revision 0 encoding, from which the account identity derives. |
 | `ProverUnavailable` | `requires_operator` | Sapling proving parameters are missing from the configured paths or the platform-default location. |
 | `IdempotencyKeyConflict` | `not_retryable` | A send idempotency key already maps to a different transaction that can still be mined. A key whose transaction was recorded as unmineable is rebound instead. |
 | `FinalizedPcztConflict` | `not_retryable` | A transaction ID is already bound to different finalized PCZT bytes. |
@@ -122,6 +138,22 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 | `ProposalRejected` | Follows `ProposalRejectionKind` | librustzcash refused to build a proposal or transaction; `kind` says why. |
 | `ProposalBuildFailed` | Carries `FailurePosture` | Zally could not finish a proposal artifact librustzcash built, such as serializing a PCZT. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root write path in this storage backend. |
+| `ShieldedReceiveNotFound` | `not_retryable` | No note the account received matches the requested pool, output index, and mined height of the transaction. |
+| `ShieldedReceiveBlockDiverged` | `restartable` | The block the wallet holds at the receive's height is not the block the caller confirmed holds the transaction, or the wallet holds none there. Nothing was written. |
+| `ShieldedReceiveNetworkMismatch` | `not_retryable` | The storage request names a note on another network. Use a note listed by this wallet. |
+| `ShieldedReceiveTransactionMismatch` | `requires_operator` | The bytes given for a receive are not exactly its transaction, or the transaction gives the account no note at the receive's output. The receive's memo stays unretrieved. |
+| `TransactionHistoryAnchorReorganized` | `restartable` | A continued transaction-history listing is pinned to a block the wallet no longer holds at that height, or is no longer fully scanned through. |
+| `TransactionHistoryNetworkMismatch` | `not_retryable` | The position came from a different network. Use a position issued by this wallet. |
+
+## ViewingKeyError
+
+Returned by `Ufvk` and `Uivk` construction, decoding, and derivation. No variant carries key text.
+
+| Variant | Posture | Meaning |
+|---------|---------|---------|
+| `Malformed` | `not_retryable` | The string is not a valid ZIP-316 viewing key of the requested kind, including a UIVK passed to `Ufvk::decode` or a UFVK passed to `Uivk::decode`. |
+| `NetworkMismatch` | `not_retryable` | The string encodes a viewing key for a network other than the requested one. |
+| `NotRepresentable` | `not_retryable` | The key has no ZIP-316 encoding at Revision 0 or Revision 2. |
 
 ## ProposalRejectionKind
 

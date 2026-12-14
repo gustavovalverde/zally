@@ -262,6 +262,42 @@ pub enum ChainSourceError {
     #[cfg(feature = "zinder")]
     #[error("zinder indexer error: {0}")]
     Indexer(#[from] IndexerError),
+
+    /// The source does not implement `operation`.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]. Returned by the default implementation of
+    /// a [`crate::ChainSource`] method the source does not override; use a source that
+    /// implements it.
+    #[error("chain source does not implement {operation}")]
+    OperationUnsupported {
+        /// Name of the [`crate::ChainSource`] method.
+        operation: &'static str,
+    },
+
+    /// The source holds the transaction in a canonical block but keeps no serialized bytes
+    /// for it.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]. Asking again returns the same answer
+    /// until the source retains transaction bytes; a Zinder deployment retains them only when
+    /// its ingest `raw_blob_policy` keeps transactions.
+    #[error("chain source keeps no bytes for transaction {tx_id}")]
+    TransactionBytesUnavailable {
+        /// Transaction the caller asked for.
+        tx_id: TxId,
+    },
+
+    /// The source served bytes that are not exactly the serialization of the transaction it
+    /// was asked for.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]. The source's stored bytes are wrong or
+    /// it answered for another transaction; asking again returns the same bytes.
+    #[error("chain source served malformed bytes for transaction {tx_id}: {source}")]
+    MalformedTransaction {
+        /// Transaction the caller asked for.
+        tx_id: TxId,
+        /// What is wrong with the bytes.
+        source: crate::TransactionParseError,
+    },
 }
 
 impl ChainSourceError {
@@ -286,7 +322,10 @@ impl ChainSourceError {
             | Self::MalformedTransparentUtxoSet { .. }
             | Self::TreeStateAnchorHeightMismatch { .. }
             | Self::ShieldedPoolUnsupported { .. }
-            | Self::TransactionAbsenceUnprovable { .. } => FailurePosture::RequiresOperator,
+            | Self::TransactionAbsenceUnprovable { .. }
+            | Self::OperationUnsupported { .. }
+            | Self::TransactionBytesUnavailable { .. }
+            | Self::MalformedTransaction { .. } => FailurePosture::RequiresOperator,
             #[cfg(feature = "zinder")]
             Self::Indexer(err) => posture_for_indexer(err.retry_policy()),
         }
@@ -527,6 +566,27 @@ mod tests {
                 ChainSourceError::TransactionAbsenceUnprovable {
                     tx_id: TxId::from_bytes([7; 32]),
                     first_available_height: None,
+                },
+                FailurePosture::RequiresOperator,
+            ),
+            (
+                ChainSourceError::OperationUnsupported {
+                    operation: "mined_transaction",
+                },
+                FailurePosture::RequiresOperator,
+            ),
+            (
+                ChainSourceError::TransactionBytesUnavailable {
+                    tx_id: TxId::from_bytes([7; 32]),
+                },
+                FailurePosture::RequiresOperator,
+            ),
+            (
+                ChainSourceError::MalformedTransaction {
+                    tx_id: TxId::from_bytes([7; 32]),
+                    source: crate::TransactionParseError::TrailingBytes {
+                        trailing_byte_count: 1,
+                    },
                 },
                 FailurePosture::RequiresOperator,
             ),

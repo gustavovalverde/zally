@@ -6,9 +6,11 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use zally_chain::ChainSource;
-use zally_core::{AccountId, BlockHeight, HoldId, IdempotencyKey, Network, TxId, Zatoshis};
-use zally_keys::{Mnemonic, SealingError, SeedMaterial, SeedSealing};
-use zally_storage::{ProposalRejectionKind, WalletStorage};
+use zally_core::{
+    AccountId, BlockHeight, HoldId, IdempotencyKey, Network, TreeStateArtifact, TxId, Zatoshis,
+};
+use zally_keys::{Mnemonic, SealingError, SeedMaterial, SeedSealing, Ufvk, Uivk};
+use zally_storage::{ProposalRejectionKind, StorageError, WalletStorage};
 use zcash_keys::address::UnifiedAddress;
 
 use crate::capabilities::{Capability, SealingCapability, StorageCapability, WalletCapabilities};
@@ -29,16 +31,29 @@ const EVENT_CHANNEL_CAPACITY: usize = 1024;
 ///
 /// Cheap to clone; cloning shares the inner sealing and storage handles via `Arc`. All async
 /// methods are cancellation-safe. Zally holds one account per wallet; the `AccountId`
-/// returned by [`WalletBuilder::create`] and [`WalletBuilder::open`] names that single
-/// account.
+/// returned by [`WalletBuilder::create`], [`WalletBuilder::open`], or
+/// [`UfvkWalletBuilder::open_or_create_account`] names that single account.
+///
+/// A wallet opened through [`Wallet::ufvk_builder`] tracks an imported UFVK and holds no
+/// spending key. It syncs, reports balances and receives, derives addresses, proposes and
+/// extracts PCZTs, and rebuilds like a seeded wallet; every call that needs the spending key
+/// fails with [`WalletError::SpendingKeyUnavailable`] before it changes anything.
 #[derive(Clone)]
 pub struct Wallet {
     pub(crate) inner: Arc<WalletInner>,
 }
 
+/// What authorizes the wallet's account, fixed when the wallet opens.
+pub(crate) enum WalletAuthority {
+    /// The sealed seed the account derives from. Unsealed only by calls that sign.
+    SealedSeed(Box<dyn SeedSealing>),
+    /// The UFVK the account was imported from. Spending keys stay outside the wallet.
+    ImportedUfvk(Box<Ufvk>),
+}
+
 pub(crate) struct WalletInner {
     pub(crate) network: Network,
-    pub(crate) sealing: Box<dyn SeedSealing>,
+    pub(crate) authority: WalletAuthority,
     pub(crate) storage: Box<dyn WalletStorage>,
     pub(crate) base_capabilities: WalletCapabilities,
     pub(crate) event_tx: broadcast::Sender<WalletEvent>,
@@ -76,6 +91,43 @@ impl Wallet {
         St: WalletStorage,
     {
         WalletBuilder::new(network, sealing, storage)
+    }
+
+    /// Starts a builder for a seed-free [`Wallet`] that tracks the account of `ufvk`.
+    ///
+    /// The wallet holds no seed and no spending key. Pair it with an external signer that
+    /// completes the PCZTs it proposes. `ufvk`, the chain source, and the storage must all be
+    /// for `network`. Use a separate database on the monitoring host. A full viewing key
+    /// reveals account activity and must remain private.
+    ///
+    /// ```no_run
+    /// # use zally_chain::ChainSource;
+    /// # use zally_core::{BlockHeight, Network};
+    /// # use zally_keys::Ufvk;
+    /// # use zally_storage::Sqlite;
+    /// # use zally_wallet::{Wallet, WalletError};
+    /// # async fn monitor(network: Network, encoded: &str, storage: Sqlite,
+    /// #     chain: &dyn ChainSource, birthday: BlockHeight) -> Result<(), WalletError> {
+    /// let ufvk = Ufvk::decode(network, encoded)?;
+    /// let (wallet, account_id) = Wallet::ufvk_builder(network, ufvk, storage)
+    ///     .open_or_create_account(chain, birthday)
+    ///     .await?;
+    /// wallet.sync(chain).await?;
+    /// let receipts = wallet.list_shielded_receives(account_id).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn ufvk_builder<St>(network: Network, ufvk: Ufvk, storage: St) -> UfvkWalletBuilder<St>
+    where
+        St: WalletStorage,
+    {
+        UfvkWalletBuilder {
+            network,
+            ufvk,
+            storage,
+            options: WalletOptions::default(),
+        }
     }
 
     /// Returns the network this wallet is bound to.
@@ -155,39 +207,66 @@ impl Wallet {
         *self.inner.transparent_utxo_refresh_retry_policy.lock() = policy;
     }
 
-    /// Rebuilds the wallet's derived chain state from the sealed seed at the account
-    /// birthday, keeping the payment ledger.
+    /// Rebuilds the wallet's derived chain state at the account birthday from the key that
+    /// authorizes the wallet, the sealed seed or the imported UFVK, keeping the payment
+    /// ledger.
     ///
     /// The deepest repair rung of the sync driver: wallet chain state is disposable derived
     /// state, so when it can no longer be reconciled with the chain the wallet rebuilds it
     /// from first principles. Reads the birthday before any destructive step, then
-    /// recreates the database with a fresh account for the unsealed seed and publishes
+    /// recreates the database with a fresh account for the same key and publishes
     /// [`WalletEvent::DerivedStateReset`] so hosts observe the rebuild. Chain state rebuilds
     /// by rescan. The payment ledger survives: send idempotency records, holds, finalized
     /// PCZTs, pending broadcasts, reverted broadcasts, and the chain-event cursor.
     ///
-    /// The storage layer derives the [`AccountId`] deterministically from the seed, so the
-    /// account id does not change across the rebuild; handles holding the prior id keep
-    /// working.
+    /// The storage layer derives the [`AccountId`] deterministically from the account's
+    /// UFVK, so the account id does not change across the rebuild; handles holding the prior
+    /// id keep working.
     ///
     /// `requires_operator` when no sealed seed or account exists; `retryable` on transient
     /// I/O.
     pub async fn reset_to_birthday(&self, chain: &dyn ChainSource) -> Result<(), WalletError> {
         let birthday = self.inner.storage.account_birthday().await?;
-        let seed = match self.inner.sealing.unseal_seed().await {
-            Ok(seed) => seed,
-            Err(SealingError::NoSealedSeed) => return Err(WalletError::NoSealedSeed),
-            Err(e) => return Err(WalletError::from(e)),
+        let account_id = match &self.inner.authority {
+            WalletAuthority::SealedSeed(sealing) => {
+                let seed = match sealing.unseal_seed().await {
+                    Ok(seed) => seed,
+                    Err(SealingError::NoSealedSeed) => return Err(WalletError::NoSealedSeed),
+                    Err(e) => return Err(WalletError::from(e)),
+                };
+                let prior_chain_state = birthday_chain_state(chain, birthday).await?;
+                self.inner
+                    .storage
+                    .recreate_with_account(&seed, prior_chain_state)
+                    .await?
+            }
+            WalletAuthority::ImportedUfvk(ufvk) => {
+                let prior_chain_state = birthday_chain_state(chain, birthday).await?;
+                self.inner
+                    .storage
+                    .recreate_with_ufvk_account(ufvk, prior_chain_state)
+                    .await?
+            }
         };
-        let chain_epoch = chain.current_epoch().await?;
-        let prior_chain_state = fetch_prior_chain_state(chain, chain_epoch, birthday).await?;
-        let account_id = self
-            .inner
-            .storage
-            .recreate_with_account(&seed, prior_chain_state)
-            .await?;
         self.publish_event(WalletEvent::DerivedStateReset { account_id });
         Ok(())
+    }
+
+    /// Returns the sealing that holds the account's seed, or refuses `operation` with
+    /// [`WalletError::SpendingKeyUnavailable`] when the wallet tracks an imported UFVK.
+    ///
+    /// Every call that signs, or otherwise needs the spending key, asks here before it
+    /// changes anything.
+    pub(crate) fn seed_sealing(
+        &self,
+        operation: &'static str,
+    ) -> Result<&dyn SeedSealing, WalletError> {
+        match &self.inner.authority {
+            WalletAuthority::SealedSeed(sealing) => Ok(sealing.as_ref()),
+            WalletAuthority::ImportedUfvk(_) => {
+                Err(WalletError::SpendingKeyUnavailable { operation })
+            }
+        }
     }
 
     /// Derives, persists, and marks-as-exposed the next available Unified Address for
@@ -304,6 +383,42 @@ impl Wallet {
         )
     }
 
+    /// Exports the ZIP-316 Unified Full Viewing Key of `account_id`.
+    ///
+    /// Reads the stored key without unsealing the seed. Share it only with parties allowed
+    /// to see received notes, spends, and recoverable outgoing payments. The key cannot
+    /// authorize a spend. [`Ufvk::encode`] gives the string form.
+    ///
+    /// `requires_operator` on unknown account, on a storage backend that cannot read the key,
+    /// or when storage returns a key for another network; `retryable` on transient storage
+    /// I/O.
+    pub async fn export_ufvk(&self, account_id: AccountId) -> Result<Ufvk, WalletError> {
+        let ufvk = self
+            .inner
+            .storage
+            .get_account_ufvk(account_id)
+            .await
+            .map_err(WalletError::from)?;
+        if ufvk.network() != self.inner.network {
+            return Err(WalletError::NetworkMismatch {
+                storage: ufvk.network(),
+                requested: self.inner.network,
+            });
+        }
+        Ok(ufvk)
+    }
+
+    /// Exports the ZIP-316 Unified Incoming Viewing Key of `account_id`.
+    ///
+    /// Derived from the stored UFVK without unsealing the seed. The key reveals incoming
+    /// payments to external receivers. [`Uivk::encode`] gives the string form.
+    ///
+    /// Fails as [`Wallet::export_ufvk`] does, and with `not_retryable`
+    /// [`WalletError::ViewingKey`] when the derived key has no ZIP-316 encoding.
+    pub async fn export_uivk(&self, account_id: AccountId) -> Result<Uivk, WalletError> {
+        Ok(self.export_ufvk(account_id).await?.derive_uivk()?)
+    }
+
     /// Returns every Unified Address previously exposed for `account_id`, in derivation
     /// order (ascending by exposure height, then by diversifier index).
     ///
@@ -379,18 +494,17 @@ impl Wallet {
         Ok(rows.into_iter().map(translate_received_note).collect())
     }
 
-    /// Returns the decoded text memo for a shielded note the wallet owns.
+    /// Reads the text memo of one sent or received shielded output from storage.
     ///
-    /// Returns `Ok(Some(text))` only when the memo encodes a UTF-8 string per
-    /// ZIP 302's text-memo case. Empty memos, arbitrary memos, future-reserved
-    /// memos, and notes the wallet does not know all return `Ok(None)`. The
-    /// implementation resolves across Sapling, Orchard, and Ironwood transparently.
+    /// ZIP 302 empty, arbitrary, future, or invalid text memos return `Ok(None)`, as do
+    /// unknown outputs and memos absent from compact scans. Indices are local to a pool.
+    /// If multiple pools have an output at this index, the call returns `Ok(None)`.
     ///
-    /// Callers that surface memos to a public audience should only project
-    /// the text variant: the other variants are opaque by construction and
-    /// unsafe to render as strings.
+    /// For an incoming payment, [`Wallet::get_shielded_receive_memo`] identifies the pool
+    /// and distinguishes missing bytes from an empty memo. To retrieve missing bytes from
+    /// a trusted source, call [`Wallet::sync_shielded_receive_memo`].
     ///
-    /// `not_retryable` on schema errors; `retryable` on transient I/O.
+    /// `not_retryable` on schema errors. `retryable` on transient I/O.
     pub async fn read_text_memo(
         &self,
         tx_id: TxId,
@@ -682,8 +796,12 @@ where
 
     /// Creates a fresh wallet: generates a 24-word BIP-39 mnemonic, derives the seed,
     /// seals it, opens (or creates) the storage, and creates the first account at
-    /// `birthday`. Returns [`WalletError::AccountAlreadyExists`] if the storage already
-    /// has an account.
+    /// `birthday`.
+    ///
+    /// Returns [`WalletError::AccountAlreadyExists`] when the sealing already holds a seed or
+    /// the storage already holds an account, from a seed or a UFVK. Both checks run before a
+    /// mnemonic is generated, so a refused create seals nothing and leaves the existing
+    /// account as it was.
     pub async fn create(
         self,
         chain: &dyn ChainSource,
@@ -697,20 +815,26 @@ where
         } = self;
         validate_construction_networks(network, chain.network(), storage.network())?;
         storage.open_or_create().await?;
+        require_empty_storage(&storage).await?;
         match sealing.unseal_seed().await {
             Ok(_) => return Err(WalletError::AccountAlreadyExists),
             Err(SealingError::NoSealedSeed) => {}
             Err(e) => return Err(WalletError::from(e)),
         }
-        let chain_epoch = chain.current_epoch().await?;
-        let prior_chain_state = fetch_prior_chain_state(chain, chain_epoch, birthday).await?;
+        let prior_chain_state = birthday_chain_state(chain, birthday).await?;
         let mnemonic = Mnemonic::generate();
         let seed = SeedMaterial::from_mnemonic(&mnemonic, "");
         sealing.seal_seed(&seed).await?;
         let account_id = storage
             .create_account_for_seed(&seed, prior_chain_state)
             .await?;
-        let wallet = assemble_wallet_inner(network, sealing, storage, options, "create");
+        let wallet = assemble_wallet_inner(
+            network,
+            WalletAuthority::SealedSeed(Box::new(sealing)),
+            storage,
+            options,
+            "create",
+        );
         Ok((wallet, account_id, mnemonic))
     }
 
@@ -739,7 +863,13 @@ where
             .find_account_for_seed(&seed)
             .await?
             .ok_or(WalletError::AccountNotFound)?;
-        let wallet = assemble_wallet_inner(network, sealing, storage, options, "open");
+        let wallet = assemble_wallet_inner(
+            network,
+            WalletAuthority::SealedSeed(Box::new(sealing)),
+            storage,
+            options,
+            "open",
+        );
         Ok((wallet, account_id))
     }
 
@@ -767,16 +897,118 @@ where
         let account_id = if let Some(existing) = storage.find_account_for_seed(&seed).await? {
             existing
         } else {
-            let chain_epoch = chain.current_epoch().await?;
-            let prior_chain_state = fetch_prior_chain_state(chain, chain_epoch, birthday).await?;
+            require_empty_storage(&storage).await?;
+            let prior_chain_state = birthday_chain_state(chain, birthday).await?;
             storage
                 .create_account_for_seed(&seed, prior_chain_state)
                 .await?
         };
-        let wallet =
-            assemble_wallet_inner(network, sealing, storage, options, "open_or_create_account");
+        let wallet = assemble_wallet_inner(
+            network,
+            WalletAuthority::SealedSeed(Box::new(sealing)),
+            storage,
+            options,
+            "open_or_create_account",
+        );
         Ok((wallet, account_id))
     }
+}
+
+/// Builder for a seed-free [`Wallet`] that tracks the account of an imported UFVK.
+///
+/// Created by [`Wallet::ufvk_builder`]. Options default to [`WalletOptions::default`];
+/// replace them with [`UfvkWalletBuilder::with_options`]. The terminal
+/// [`UfvkWalletBuilder::open_or_create_account`] consumes the builder.
+pub struct UfvkWalletBuilder<St> {
+    network: Network,
+    ufvk: Ufvk,
+    storage: St,
+    options: WalletOptions,
+}
+
+impl<St> UfvkWalletBuilder<St>
+where
+    St: WalletStorage,
+{
+    /// Replaces the open-time [`WalletOptions`].
+    #[must_use]
+    pub fn with_options(mut self, options: WalletOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Opens the wallet whose account was imported from this UFVK, or imports it at
+    /// `birthday` into storage that holds no account yet.
+    ///
+    /// The returned [`AccountId`] equals the one a seeded wallet with the same UFVK reports,
+    /// so a seed-free replica and its seeded wallet name the account identically. The chain
+    /// source is read only to anchor a new account at `birthday`.
+    ///
+    /// Every check runs before an account is created. A UFVK, chain source, or storage for
+    /// another network fails with [`WalletError::NetworkMismatch`]. Storage whose account was
+    /// derived from a seed with this UFVK fails with [`WalletError::AccountKindMismatch`].
+    /// Storage that holds any other account fails with [`WalletError::AccountAlreadyExists`]:
+    /// the wallet never replaces or extends a different account. A UFVK without a ZIP-316
+    /// Revision 0 encoding, from which the account identity derives, fails with
+    /// [`WalletError::Storage`] wrapping `StorageError::KeyDerivationFailed`.
+    ///
+    /// `requires_operator` on a network or account kind mismatch, or on a storage backend that
+    /// cannot import a UFVK; `not_retryable` on another account or an unrepresentable key;
+    /// `retryable` on transient chain or storage I/O.
+    pub async fn open_or_create_account(
+        self,
+        chain: &dyn ChainSource,
+        birthday: BlockHeight,
+    ) -> Result<(Wallet, AccountId), WalletError> {
+        let Self {
+            network,
+            ufvk,
+            storage,
+            options,
+        } = self;
+        if ufvk.network() != network {
+            return Err(WalletError::NetworkMismatch {
+                storage: ufvk.network(),
+                requested: network,
+            });
+        }
+        validate_construction_networks(network, chain.network(), storage.network())?;
+        storage.open_or_create().await?;
+        let account_id = if let Some(existing) = storage.find_account_for_ufvk(&ufvk).await? {
+            existing
+        } else {
+            require_empty_storage(&storage).await?;
+            let prior_chain_state = birthday_chain_state(chain, birthday).await?;
+            storage
+                .create_account_for_ufvk(&ufvk, prior_chain_state)
+                .await?
+        };
+        let wallet = assemble_wallet_inner(
+            network,
+            WalletAuthority::ImportedUfvk(Box::new(ufvk)),
+            storage,
+            options,
+            "open_or_create_ufvk_account",
+        );
+        Ok((wallet, account_id))
+    }
+}
+
+async fn require_empty_storage(storage: &dyn WalletStorage) -> Result<(), WalletError> {
+    match storage.account_birthday().await {
+        Ok(_) => Err(WalletError::AccountAlreadyExists),
+        Err(StorageError::AccountNotFound) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Tree state just below `birthday`, which anchors a new or rebuilt account.
+async fn birthday_chain_state(
+    chain: &dyn ChainSource,
+    birthday: BlockHeight,
+) -> Result<TreeStateArtifact, WalletError> {
+    let chain_epoch = chain.current_epoch().await?;
+    fetch_prior_chain_state(chain, chain_epoch, birthday).await
 }
 
 fn validate_construction_networks(
@@ -799,25 +1031,22 @@ fn validate_construction_networks(
     Ok(())
 }
 
-fn assemble_wallet_inner<S, St>(
+fn assemble_wallet_inner<St>(
     network: Network,
-    sealing: S,
+    authority: WalletAuthority,
     storage: St,
     options: WalletOptions,
     event_suffix: &'static str,
 ) -> Wallet
 where
-    S: SeedSealing,
     St: WalletStorage,
 {
-    let sealing_capability = sealing.kind();
-    let storage_capability = storage.kind();
-    let capabilities = build_capabilities(network, sealing_capability, storage_capability);
+    let capabilities = build_capabilities(network, &authority, storage.kind());
     emit_plaintext_warning_if_needed(&capabilities, event_suffix);
     let (event_tx, _rx_keepalive) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
     let inner = Arc::new(WalletInner {
         network,
-        sealing: Box::new(sealing),
+        authority,
         storage: Box::new(storage),
         base_capabilities: capabilities,
         event_tx,
@@ -839,11 +1068,10 @@ where
 
 fn build_capabilities(
     network: Network,
-    sealing: SealingCapability,
+    authority: &WalletAuthority,
     storage: StorageCapability,
 ) -> WalletCapabilities {
     let mut features = BTreeSet::new();
-    features.insert(Capability::Zip311Draft1SaplingDisclosures);
     features.insert(Capability::Zip316UnifiedAddresses);
     features.insert(Capability::Zip302Memos);
     features.insert(Capability::Zip320TexAddresses);
@@ -851,10 +1079,18 @@ fn build_capabilities(
     features.insert(Capability::SyncIncremental);
     features.insert(Capability::SyncDriver);
     features.insert(Capability::EventStream);
-    features.insert(Capability::IdempotentSend);
     features.insert(Capability::PcztV1AndV2);
     features.insert(Capability::MetricsSnapshot);
     features.insert(Capability::StatusSnapshot);
+    let sealing = match authority {
+        WalletAuthority::SealedSeed(sealing) => {
+            features.insert(Capability::LocalSpendAuthority);
+            features.insert(Capability::IdempotentSend);
+            features.insert(Capability::Zip311Draft1SaplingDisclosures);
+            sealing.kind()
+        }
+        WalletAuthority::ImportedUfvk(_) => SealingCapability::NoSeed,
+    };
     WalletCapabilities {
         network,
         sealing,

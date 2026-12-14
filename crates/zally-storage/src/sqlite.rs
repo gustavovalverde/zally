@@ -30,7 +30,7 @@ use zally_core::{
     CompactTransaction, FailurePosture, HoldId, IdempotencyKey, Network, NetworkParameters,
     OutPoint, TransparentGapLimit, TreeStateArtifact, TxId, Zatoshis,
 };
-use zally_keys::{KeyDerivationError, SeedMaterial, derive_ufvk};
+use zally_keys::{KeyDerivationError, SeedMaterial, Ufvk, derive_ufvk};
 use zcash_address::unified::Revision;
 use zcash_client_backend::data_api::chain::{ChainState, CommitmentTreeRoot};
 use zcash_client_backend::data_api::scanning::ScanRange;
@@ -41,8 +41,8 @@ use zcash_client_backend::data_api::wallet::{
     },
 };
 use zcash_client_backend::data_api::{
-    Account, AccountBirthday, MaxSpendMode, OutputLockStore, TargetValue, WalletCommitmentTrees,
-    WalletRead, WalletWrite,
+    Account, AccountBirthday, AccountPurpose, AccountSource, MaxSpendMode, OutputLockStore,
+    TargetValue, WalletCommitmentTrees, WalletRead, WalletWrite,
 };
 use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, standard};
 use zcash_client_backend::proto::compact_formats::{
@@ -53,7 +53,7 @@ use zcash_client_backend::proto::compact_formats::{
     CompactTxIn as UpstreamCompactTransparentInput, TxOut as UpstreamCompactTransparentOutput,
 };
 use zcash_client_backend::proto::service::TreeState as UpstreamTreeState;
-use zcash_client_backend::wallet::{LockOwner, NoteId, OutputRef, WalletTransparentOutput};
+use zcash_client_backend::wallet::{LockOwner, OutputRef, WalletTransparentOutput};
 use zcash_client_sqlite::AccountUuid;
 use zcash_client_sqlite::WalletDb;
 use zcash_client_sqlite::error::SqliteClientError;
@@ -69,10 +69,13 @@ use zcash_protocol::{PoolType, ShieldedPool};
 use zcash_transparent::address::Script;
 use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
 
-use crate::ProposalRejectionKind;
 use crate::error::StorageError;
 use crate::wallet::{ChainTips, WalletStorage};
 use crate::zip218::check_zip218_limits;
+use crate::{
+    AccountKind, ProposalRejectionKind, TransactionHistoryAnchor, TransactionHistoryContinuation,
+    TransactionHistoryEntry, TransactionHistoryListing, TransactionHistoryPosition,
+};
 
 type StorageClock = SystemClock;
 type StorageOsRng = rand::rand_core::UnwrapErr<SysRng>;
@@ -416,6 +419,50 @@ impl Sqlite {
         .await
     }
 
+    /// Rebuilds the database with a fresh account for `account_key`, keeping the ledger.
+    ///
+    /// With `ufvk_identity` set, the open database's account must be that imported identity,
+    /// or absent, checked in the same actor step as the rebuild.
+    async fn recreate_with(
+        &self,
+        account_key: AccountKey,
+        ufvk_identity: Option<AccountId>,
+        prior_chain_state: ChainState,
+    ) -> Result<AccountId, StorageError> {
+        self.dispatch(move |state, options| {
+            if let Some(requested_id) = ufvk_identity {
+                let WalletDbState::Opened { db, .. } = state else {
+                    return Err(StorageError::NotOpened);
+                };
+                ensure_rebuild_keeps_ufvk_account(db.as_ref(), options.network, requested_id)?;
+            }
+            let writer_lock = match std::mem::replace(state, WalletDbState::NotOpened) {
+                WalletDbState::Opened { writer_lock, .. } => writer_lock,
+                WalletDbState::NotOpened => lock_database_writer(&options.db_path)?,
+            };
+            let rebuilt = rebuild_database_with_ledger(options, &account_key, prior_chain_state);
+            match open_wallet_db(options) {
+                Ok((db, ledger)) => {
+                    *state = WalletDbState::Opened {
+                        db,
+                        ledger,
+                        writer_lock,
+                    };
+                }
+                Err(reopen_error) => return Err(rebuilt.err().unwrap_or(reopen_error)),
+            }
+            let account_id = rebuilt?;
+            tracing::warn!(
+                target: "zally::storage",
+                event = "wallet_db_recreated",
+                account_id = %account_id.as_uuid(),
+                "wallet database rebuilt with a fresh account; payment ledger kept"
+            );
+            Ok(account_id)
+        })
+        .await
+    }
+
     async fn with_db_and_ledger<F, T>(&self, work: F) -> Result<T, StorageError>
     where
         F: FnOnce(&Db, &rusqlite::Connection) -> Result<T, StorageError> + Send + 'static,
@@ -742,7 +789,7 @@ fn remove_database_sidecars(db_path: &Path) -> Result<(), StorageError> {
 /// every connection to the live file first.
 fn rebuild_database_with_ledger(
     options: &SqliteOptions,
-    secret: &SecretVec<u8>,
+    account_key: &AccountKey,
     prior_chain_state: ChainState,
 ) -> Result<AccountId, StorageError> {
     let rebuild_path = sibling_path(&options.db_path, REBUILD_FILE_SUFFIX);
@@ -761,7 +808,7 @@ fn rebuild_database_with_ledger(
             &mut db,
             options.network,
             &options.account_name,
-            secret,
+            account_key,
             prior_chain_state,
         )?;
         if let Some(high_index) = prior_ephemeral_high_index {
@@ -918,6 +965,35 @@ fn read_stored_transaction(
         reason: format!("stored transaction does not parse: {err}"),
         posture: FailurePosture::NotRetryable,
     })
+}
+
+/// Parses the full transaction of a shielded receive: the bytes must be exactly the
+/// serialization of `tx_id`.
+fn read_received_transaction(
+    raw_tx_bytes: &[u8],
+    tx_id: TxId,
+) -> Result<zcash_primitives::transaction::Transaction, StorageError> {
+    let mismatch =
+        |reason: String| StorageError::ShieldedReceiveTransactionMismatch { tx_id, reason };
+    let mut unread = raw_tx_bytes;
+    let transaction = zcash_primitives::transaction::Transaction::read(
+        &mut unread,
+        zcash_protocol::consensus::BranchId::Nu5,
+    )
+    .map_err(|err| mismatch(format!("the bytes do not parse: {err}")))?;
+    if !unread.is_empty() {
+        return Err(mismatch(format!(
+            "{} bytes follow the transaction",
+            unread.len()
+        )));
+    }
+    let parsed_tx_id = TxId::from_bytes(*transaction.txid().as_ref());
+    if parsed_tx_id != tx_id {
+        return Err(mismatch(format!(
+            "the bytes encode transaction {parsed_tx_id}"
+        )));
+    }
+    Ok(transaction)
 }
 
 /// One carried send: its paying transaction and its steps in submission order.
@@ -1272,10 +1348,10 @@ impl WalletStorage for Sqlite {
         let network = self.options.network;
         let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
         let account_name = self.options.account_name.clone();
-        let secret = SecretVec::new(seed.expose_secret().to_vec());
+        let account_key = AccountKey::Seed(SecretVec::new(seed.expose_secret().to_vec()));
 
         self.with_db_mut(move |db| {
-            create_account_on(db, network, &account_name, &secret, prior_chain_state)
+            create_account_on(db, network, &account_name, &account_key, prior_chain_state)
         })
         .await
     }
@@ -1286,34 +1362,9 @@ impl WalletStorage for Sqlite {
         prior_chain_state: TreeStateArtifact,
     ) -> Result<AccountId, StorageError> {
         let prior_chain_state = tree_state_to_upstream(prior_chain_state, self.options.network)?;
-        let secret = SecretVec::new(seed.expose_secret().to_vec());
-
-        self.dispatch(move |state, options| {
-            let writer_lock = match std::mem::replace(state, WalletDbState::NotOpened) {
-                WalletDbState::Opened { writer_lock, .. } => writer_lock,
-                WalletDbState::NotOpened => lock_database_writer(&options.db_path)?,
-            };
-            let rebuilt = rebuild_database_with_ledger(options, &secret, prior_chain_state);
-            match open_wallet_db(options) {
-                Ok((db, ledger)) => {
-                    *state = WalletDbState::Opened {
-                        db,
-                        ledger,
-                        writer_lock,
-                    };
-                }
-                Err(reopen_error) => return Err(rebuilt.err().unwrap_or(reopen_error)),
-            }
-            let account_id = rebuilt?;
-            tracing::warn!(
-                target: "zally::storage",
-                event = "wallet_db_recreated",
-                account_id = %account_id.as_uuid(),
-                "wallet database rebuilt with a fresh account; payment ledger kept"
-            );
-            Ok(account_id)
-        })
-        .await
+        let account_key = AccountKey::Seed(SecretVec::new(seed.expose_secret().to_vec()));
+        self.recreate_with(account_key, None, prior_chain_state)
+            .await
     }
 
     async fn find_account_for_seed(
@@ -1324,13 +1375,68 @@ impl WalletStorage for Sqlite {
         let ufvk = derive_ufvk(network, seed, zip32::AccountId::ZERO)
             .map_err(|e| map_derivation_error(&e))?;
 
+        self.with_db(move |db| find_account_identity(db, network, &ufvk, AccountKind::SeedDerived))
+            .await
+    }
+
+    async fn create_account_for_ufvk(
+        &self,
+        ufvk: &Ufvk,
+        prior_chain_state: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, ufvk.network())?;
+        let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
+        let account_name = self.options.account_name.clone();
+        let account_key = AccountKey::Ufvk(Box::new(ufvk.as_unified_full_viewing_key().clone()));
+
+        self.with_db_mut(move |db| {
+            create_account_on(db, network, &account_name, &account_key, prior_chain_state)
+        })
+        .await
+    }
+
+    async fn find_account_for_ufvk(&self, ufvk: &Ufvk) -> Result<Option<AccountId>, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, ufvk.network())?;
+        let key = ufvk.as_unified_full_viewing_key().clone();
+        self.with_db(move |db| find_account_identity(db, network, &key, AccountKind::UfvkImported))
+            .await
+    }
+
+    async fn recreate_with_ufvk_account(
+        &self,
+        ufvk: &Ufvk,
+        prior_chain_state: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, ufvk.network())?;
+        let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
+        let key = ufvk.as_unified_full_viewing_key().clone();
+        let requested_id = account_id_from_ufvk(network, &key)?;
+        self.recreate_with(
+            AccountKey::Ufvk(Box::new(key)),
+            Some(requested_id),
+            prior_chain_state,
+        )
+        .await
+    }
+
+    async fn get_account_ufvk(&self, account_id: AccountId) -> Result<Ufvk, StorageError> {
+        let network = self.options.network;
         self.with_db(move |db| {
-            let account = db
-                .get_account_for_ufvk(&ufvk)
-                .map_err(|e| map_sqlite_error(&e))?;
-            account
-                .map(|a| deterministic_account_id(network, &a))
-                .transpose()
+            let ufvk = db
+                .get_unified_full_viewing_keys()
+                .map_err(|e| map_sqlite_error(&e))?
+                .into_values()
+                .next()
+                .ok_or(StorageError::AccountNotFound)?;
+            if account_id_from_ufvk(network, &ufvk)? != account_id {
+                return Err(StorageError::AccountNotFound);
+            }
+            Ufvk::new(network, ufvk).map_err(|err| StorageError::KeyDerivationFailed {
+                reason: err.to_string(),
+            })
         })
         .await
     }
@@ -2533,51 +2639,7 @@ impl WalletStorage for Sqlite {
     }
 
     async fn find_chain_tips(&self) -> Result<Option<ChainTips>, StorageError> {
-        self.with_ledger(move |conn| {
-            let outcome = conn
-                .query_row(
-                    "SELECT visible_tip_height, settled_tip_height \
-                     FROM ext_zally_chain_tips WHERE id = 0",
-                    [],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .optional()
-                .map_err(|err| StorageError::SqliteFailed {
-                    reason: format!("ext_zally_chain_tips pair lookup failed: {err}"),
-                    posture: FailurePosture::NotRetryable,
-                })?;
-            outcome
-                .map(|(visible_raw, settled_raw)| {
-                    let visible_tip = u32::try_from(visible_raw).map(BlockHeight::from).map_err(
-                        |_| StorageError::SqliteFailed {
-                            reason: format!(
-                                "ext_zally_chain_tips.visible_tip_height out of u32: {visible_raw}"
-                            ),
-                            posture: FailurePosture::NotRetryable,
-                        },
-                    )?;
-                    let settled_tip = u32::try_from(settled_raw).map(BlockHeight::from).map_err(
-                        |_| StorageError::SqliteFailed {
-                            reason: format!(
-                                "ext_zally_chain_tips.settled_tip_height out of u32: {settled_raw}"
-                            ),
-                            posture: FailurePosture::NotRetryable,
-                        },
-                    )?;
-                    if settled_tip > visible_tip {
-                        return Err(StorageError::InvalidChainTips {
-                            visible_tip,
-                            settled_tip,
-                        });
-                    }
-                    Ok(ChainTips {
-                        visible: visible_tip,
-                        settled: settled_tip,
-                    })
-                })
-                .transpose()
-        })
-        .await
+        self.with_ledger(find_chain_tips_on).await
     }
 
     async fn find_settled_tip(&self) -> Result<Option<BlockHeight>, StorageError> {
@@ -3180,39 +3242,153 @@ impl WalletStorage for Sqlite {
         .await
     }
 
+    async fn list_transaction_history(
+        &self,
+        account_id: AccountId,
+        continuation: Option<TransactionHistoryContinuation>,
+        max_row_count: u32,
+    ) -> Result<TransactionHistoryListing, StorageError> {
+        let network = self.options.network;
+        self.with_db_and_ledger(move |db, ledger| {
+            let account_uuid = resolve_account_uuid(db, network, account_id)?;
+            let fully_scanned =
+                WalletRead::block_fully_scanned(db).map_err(|e| map_sqlite_error(&e))?;
+            let fully_scanned_height = fully_scanned
+                .as_ref()
+                .map(|block| BlockHeight::from(u32::from(block.block_height())));
+            let chain_tips = find_chain_tips_on(ledger)?;
+            let anchor = match continuation {
+                Some(continuation) => {
+                    if continuation.after.network != network {
+                        return Err(StorageError::TransactionHistoryNetworkMismatch);
+                    }
+                    let anchor = continuation.anchor;
+                    let held_hash = WalletRead::get_block_hash(
+                        db,
+                        zcash_protocol::consensus::BlockHeight::from(anchor.height.as_u32()),
+                    )
+                    .map_err(|e| map_sqlite_error(&e))?
+                    .map(|hash| BlockHash::from_bytes(hash.0));
+                    let is_scanned_through = fully_scanned_height >= Some(anchor.height);
+                    if !is_scanned_through || held_hash != Some(anchor.block_hash) {
+                        return Err(StorageError::TransactionHistoryAnchorReorganized {
+                            anchor_height: anchor.height,
+                        });
+                    }
+                    Some(anchor)
+                }
+                None => fully_scanned.map(|block| TransactionHistoryAnchor {
+                    height: BlockHeight::from(u32::from(block.block_height())),
+                    block_hash: BlockHash::from_bytes(block.block_hash().0),
+                }),
+            };
+            let Some(anchor) = anchor else {
+                return Ok(TransactionHistoryListing::new(
+                    Vec::new(),
+                    None,
+                    false,
+                    fully_scanned_height,
+                    chain_tips,
+                ));
+            };
+            let mut rows = query_transaction_history_rows(
+                ledger,
+                (network, account_uuid),
+                anchor.height,
+                continuation.map(|continuation| continuation.after),
+                max_row_count.saturating_add(1),
+            )?;
+            let max_row_len = usize::try_from(max_row_count).unwrap_or(usize::MAX);
+            let has_more_rows = rows.len() > max_row_len;
+            rows.truncate(max_row_len);
+            Ok(TransactionHistoryListing::new(
+                rows,
+                Some(anchor),
+                has_more_rows,
+                fully_scanned_height,
+                chain_tips,
+            ))
+        })
+        .await
+    }
+
     async fn read_text_memo(
         &self,
         tx_id: TxId,
         output_index: u16,
     ) -> Result<Option<String>, StorageError> {
-        let upstream_tx_id = zcash_protocol::TxId::from_bytes(*tx_id.as_bytes());
-        self.with_db(move |db| {
-            // Caller does not know which pool the note lives on; try Sapling
-            // first (the dominant pool for current donations), then Orchard,
-            // then Ironwood. `get_memo` returns `Ok(None)` when the note is
-            // unknown to that pool, which lets the loop fall through. Once we
-            // find a memo on any pool we return immediately: a single (tx,
-            // output_index) pair belongs to at most one pool.
-            for protocol in [
-                ShieldedPool::Sapling,
-                ShieldedPool::Orchard,
-                ShieldedPool::Ironwood,
-            ] {
-                let note_id = NoteId::new(upstream_tx_id, protocol, output_index);
-                let memo = db
-                    .get_memo(note_id)
-                    .map_err(|err| StorageError::SqliteFailed {
-                        reason: format!("read_text_memo get_memo failed: {err}"),
-                        posture: FailurePosture::Retryable,
-                    })?;
-                if let Some(memo) = memo {
-                    return Ok(match memo {
-                        Memo::Text(text) => Some(text.to_string()),
-                        Memo::Empty | Memo::Future(_) | Memo::Arbitrary(_) => None,
-                    });
+        self.with_ledger(move |conn| text_memo_at_index(conn, tx_id, output_index))
+            .await
+    }
+
+    async fn find_shielded_receive_memo(
+        &self,
+        note: crate::ReceivedShieldedNoteId,
+    ) -> Result<Option<zally_core::MemoBytes>, StorageError> {
+        let network = self.options.network;
+        if note.network != network {
+            return Err(StorageError::ShieldedReceiveNetworkMismatch);
+        }
+        self.with_db_and_ledger(move |db, conn| {
+            let account_uuid = resolve_account_uuid(db, network, note.account_id)?;
+            match find_received_note_memo(conn, account_uuid, &note)? {
+                ReceivedNoteMemo::NoteNotFound => {
+                    Err(StorageError::ShieldedReceiveNotFound { tx_id: note.tx_id })
+                }
+                ReceivedNoteMemo::NotRetrieved => Ok(None),
+                ReceivedNoteMemo::Retrieved(memo_bytes) => {
+                    decode_stored_memo(&memo_bytes).map(Some)
                 }
             }
-            Ok(None)
+        })
+        .await
+    }
+
+    async fn record_shielded_receive_transaction(
+        &self,
+        note: crate::ReceivedShieldedNoteId,
+        block_hash: BlockHash,
+        raw_tx_bytes: Vec<u8>,
+    ) -> Result<zally_core::MemoBytes, StorageError> {
+        let network = self.options.network;
+        if note.network != network {
+            return Err(StorageError::ShieldedReceiveNetworkMismatch);
+        }
+        let params = network.to_parameters();
+        self.with_db_mut_and_ledger(move |db, ledger| {
+            let account_uuid = resolve_account_uuid(db, network, note.account_id)?;
+            let mined_height =
+                zcash_protocol::consensus::BlockHeight::from_u32(note.mined_height.as_u32());
+            let held_block_hash = WalletRead::get_block_hash(db, mined_height)
+                .map_err(|err| map_sqlite_error(&err))?
+                .map(|hash| BlockHash::from_bytes(hash.0));
+            if held_block_hash != Some(block_hash) {
+                return Err(StorageError::ShieldedReceiveBlockDiverged {
+                    tx_id: note.tx_id,
+                    mined_height: note.mined_height,
+                });
+            }
+            if find_received_note_memo(ledger, account_uuid, &note)?
+                == ReceivedNoteMemo::NoteNotFound
+            {
+                return Err(StorageError::ShieldedReceiveNotFound { tx_id: note.tx_id });
+            }
+            let transaction = read_received_transaction(&raw_tx_bytes, note.tx_id)?;
+            let ufvks = db
+                .get_unified_full_viewing_keys()
+                .map_err(|err| map_sqlite_error(&err))?;
+            let chain_height = db.chain_height().map_err(|err| map_sqlite_error(&err))?;
+            let decrypted = zcash_client_backend::decrypt_transaction(
+                &params,
+                Some(mined_height),
+                chain_height,
+                &transaction,
+                &ufvks,
+            );
+            let memo_bytes = scanned_receive_memo(ledger, account_uuid, &note, &decrypted)?;
+            db.store_decrypted_tx(decrypted)
+                .map_err(|err| map_sqlite_error(&err))?;
+            Ok(memo_bytes)
         })
         .await
     }
@@ -4036,6 +4212,245 @@ const RECEIVED_SHIELDED_NOTES_FOR_ACCOUNT_SQL: &str = "\
     WHERE a.uuid = ?1 AND t.mined_height IS NOT NULL \
     ORDER BY mined_height ASC, txid ASC, output_index ASC, pool ASC";
 
+fn text_memo_at_index(
+    conn: &rusqlite::Connection,
+    tx_id: TxId,
+    output_index: u16,
+) -> Result<Option<String>, StorageError> {
+    // The upstream view merges both sides of self-payments and keeps pool indices distinct.
+    let mut stmt = conn
+        .prepare(
+            "SELECT memo FROM v_tx_outputs
+             WHERE transaction_id = (SELECT id_tx FROM transactions WHERE txid = ?1)
+               AND output_index = ?2 AND output_pool != 0
+             LIMIT 2",
+        )
+        .map_err(|err| memo_lookup_failed("prepare", &err))?;
+    let memos = stmt
+        .query_map(
+            rusqlite::params![tx_id.as_bytes().as_slice(), output_index],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .map_err(|err| memo_lookup_failed("query", &err))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| memo_lookup_failed("row", &err))?;
+    let [Some(memo_bytes)] = memos.as_slice() else {
+        return Ok(None);
+    };
+    Ok(match Memo::try_from(decode_stored_memo(memo_bytes)?) {
+        Ok(Memo::Text(text)) => Some(text.to_string()),
+        Ok(Memo::Empty | Memo::Future(_) | Memo::Arbitrary(_)) | Err(_) => None,
+    })
+}
+
+/// Memo of the note one account received in one pool, matched on every field of a
+/// [`crate::ReceivedShieldedNoteId`].
+const fn received_note_memo_sql(protocol: ShieldedPool) -> &'static str {
+    match protocol {
+        ShieldedPool::Sapling => {
+            "SELECT rn.memo FROM sapling_received_notes rn \
+             JOIN transactions t ON rn.transaction_id = t.id_tx \
+             JOIN accounts a ON rn.account_id = a.id \
+             WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.output_index = ?3 \
+               AND t.mined_height = ?4"
+        }
+        ShieldedPool::Orchard => {
+            "SELECT rn.memo FROM orchard_received_notes rn \
+             JOIN transactions t ON rn.transaction_id = t.id_tx \
+             JOIN accounts a ON rn.account_id = a.id \
+             WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.action_index = ?3 \
+               AND t.mined_height = ?4"
+        }
+        ShieldedPool::Ironwood => {
+            "SELECT rn.memo FROM ironwood_received_notes rn \
+             JOIN transactions t ON rn.transaction_id = t.id_tx \
+             JOIN accounts a ON rn.account_id = a.id \
+             WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.action_index = ?3 \
+               AND t.mined_height = ?4"
+        }
+    }
+}
+
+/// What the wallet holds of the memo of the note a [`crate::ReceivedShieldedNoteId`] names.
+#[derive(Debug, Eq, PartialEq)]
+enum ReceivedNoteMemo {
+    NoteNotFound,
+    NotRetrieved,
+    Retrieved(Vec<u8>),
+}
+
+fn find_received_note_memo(
+    conn: &rusqlite::Connection,
+    account_uuid: AccountUuid,
+    note: &crate::ReceivedShieldedNoteId,
+) -> Result<ReceivedNoteMemo, StorageError> {
+    let memo_bytes = conn
+        .query_row(
+            received_note_memo_sql(note.protocol),
+            rusqlite::params![
+                account_uuid.expose_uuid().as_bytes().as_slice(),
+                note.tx_id.as_bytes().as_slice(),
+                note.output_index,
+                note.mined_height.as_u32(),
+            ],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()
+        .map_err(|err| memo_lookup_failed("query", &err))?;
+    Ok(match memo_bytes {
+        None => ReceivedNoteMemo::NoteNotFound,
+        Some(None) => ReceivedNoteMemo::NotRetrieved,
+        Some(Some(memo_bytes)) => ReceivedNoteMemo::Retrieved(memo_bytes),
+    })
+}
+
+/// Whether one account holds the Sapling note with these plaintext fields at the output and
+/// mined height a [`crate::ReceivedShieldedNoteId`] names.
+const SCANNED_SAPLING_NOTE_SQL: &str = "\
+    SELECT EXISTS ( \
+        SELECT 1 FROM sapling_received_notes rn \
+        JOIN transactions t ON rn.transaction_id = t.id_tx \
+        JOIN accounts a ON rn.account_id = a.id \
+        WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.output_index = ?3 \
+          AND t.mined_height = ?4 AND rn.diversifier = ?5 AND rn.value = ?6 \
+          AND rn.rcm = ?7)";
+
+/// Orchard and Ironwood counterpart of [`SCANNED_SAPLING_NOTE_SQL`].
+const fn scanned_orchard_family_note_sql(pool: orchard::ValuePool) -> &'static str {
+    match pool {
+        orchard::ValuePool::Orchard => {
+            "SELECT EXISTS ( \
+                SELECT 1 FROM orchard_received_notes rn \
+                JOIN transactions t ON rn.transaction_id = t.id_tx \
+                JOIN accounts a ON rn.account_id = a.id \
+                WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.action_index = ?3 \
+                  AND t.mined_height = ?4 AND rn.diversifier = ?5 AND rn.value = ?6 \
+                  AND rn.rho = ?7 AND rn.rseed = ?8)"
+        }
+        orchard::ValuePool::Ironwood => {
+            "SELECT EXISTS ( \
+                SELECT 1 FROM ironwood_received_notes rn \
+                JOIN transactions t ON rn.transaction_id = t.id_tx \
+                JOIN accounts a ON rn.account_id = a.id \
+                WHERE a.uuid = ?1 AND t.txid = ?2 AND rn.action_index = ?3 \
+                  AND t.mined_height = ?4 AND rn.diversifier = ?5 AND rn.value = ?6 \
+                  AND rn.rho = ?7 AND rn.rseed = ?8)"
+        }
+    }
+}
+
+/// The memo `decrypted` reveals for the note `note` names.
+///
+/// The transaction must give the account an incoming or internal note at that pool and
+/// output, and that note must be the one the wallet scanned there, so a source whose compact
+/// block misplaced the output cannot make the store rewrite or add notes.
+fn scanned_receive_memo(
+    ledger: &rusqlite::Connection,
+    account_uuid: AccountUuid,
+    note: &crate::ReceivedShieldedNoteId,
+    decrypted: &zcash_client_backend::data_api::DecryptedTransaction<
+        '_,
+        zcash_primitives::transaction::Transaction,
+        AccountUuid,
+    >,
+) -> Result<zally_core::MemoBytes, StorageError> {
+    let mismatch = |reason: &str| StorageError::ShieldedReceiveTransactionMismatch {
+        tx_id: note.tx_id,
+        reason: reason.to_owned(),
+    };
+    let no_received_note =
+        || mismatch("the transaction carries no note of the account at that output");
+    let account_uuid_bytes = *account_uuid.expose_uuid().as_bytes();
+    let tx_id_bytes = note.tx_id.as_bytes();
+    let mined_height = note.mined_height.as_u32();
+    let (is_scanned, memo_bytes) = match note.protocol {
+        ShieldedPool::Sapling => {
+            let output = decrypted
+                .sapling_outputs()
+                .iter()
+                .find(|output| is_received_output(output, account_uuid, note))
+                .ok_or_else(no_received_note)?;
+            let plaintext = output.note();
+            let is_scanned = ledger.query_row(
+                SCANNED_SAPLING_NOTE_SQL,
+                rusqlite::params![
+                    account_uuid_bytes.as_slice(),
+                    tx_id_bytes.as_slice(),
+                    note.output_index,
+                    mined_height,
+                    plaintext.recipient().diversifier().0.as_slice(),
+                    plaintext.value().inner(),
+                    plaintext.rcm().to_bytes().as_slice(),
+                ],
+                |row| row.get::<_, bool>(0),
+            );
+            (is_scanned, output.memo())
+        }
+        ShieldedPool::Orchard | ShieldedPool::Ironwood => {
+            let output = decrypted
+                .orchard_outputs()
+                .iter()
+                .chain(decrypted.ironwood_outputs())
+                .find(|output| is_received_output(output, account_uuid, note))
+                .ok_or_else(no_received_note)?;
+            let (plaintext, pool) = output.note();
+            let is_scanned = ledger.query_row(
+                scanned_orchard_family_note_sql(*pool),
+                rusqlite::params![
+                    account_uuid_bytes.as_slice(),
+                    tx_id_bytes.as_slice(),
+                    note.output_index,
+                    mined_height,
+                    plaintext.recipient().diversifier().as_array().as_slice(),
+                    plaintext.value().inner(),
+                    plaintext.rho().to_bytes().as_slice(),
+                    plaintext.rseed().as_bytes().as_slice(),
+                ],
+                |row| row.get::<_, bool>(0),
+            );
+            (is_scanned, output.memo())
+        }
+    };
+    if is_scanned.map_err(|err| memo_lookup_failed("note match", &err))? {
+        Ok(memo_bytes.clone())
+    } else {
+        Err(mismatch(
+            "the note at that output differs from the one the wallet scanned",
+        ))
+    }
+}
+
+/// Whether `output` is a note `account_uuid` received, not one it sent, at the pool and
+/// output `note` names.
+fn is_received_output<N>(
+    output: &zcash_client_backend::DecryptedOutput<N, AccountUuid>,
+    account_uuid: AccountUuid,
+    note: &crate::ReceivedShieldedNoteId,
+) -> bool {
+    output.value_pool() == note.protocol
+        && u32::try_from(output.index()) == Ok(note.output_index)
+        && *output.account() == account_uuid
+        && matches!(
+            output.transfer_type(),
+            zcash_client_backend::TransferType::Incoming
+                | zcash_client_backend::TransferType::AccountInternal
+        )
+}
+
+fn decode_stored_memo(memo_bytes: &[u8]) -> Result<zally_core::MemoBytes, StorageError> {
+    zally_core::MemoBytes::from_bytes(memo_bytes).map_err(|err| StorageError::RowValueOutOfRange {
+        column: "received_notes.memo",
+        raw: format!("{} bytes: {err}", memo_bytes.len()),
+    })
+}
+
+fn memo_lookup_failed(step: &str, err: &rusqlite::Error) -> StorageError {
+    StorageError::SqliteFailed {
+        reason: format!("shielded memo {step} failed: {err}"),
+        posture: sqlite_failure_posture(err),
+    }
+}
+
 type ReceivedShieldedNoteRowRaw = (
     Vec<u8>,
     Vec<u8>,
@@ -4636,32 +5051,135 @@ fn resolve_account_uuid(
     }
 }
 
+/// Key material the wallet's single account is created from.
+enum AccountKey {
+    /// A seed, from which the account is derived at ZIP 32 account 0.
+    Seed(SecretVec<u8>),
+    /// A UFVK, imported without a spending key.
+    Ufvk(Box<UnifiedFullViewingKey>),
+}
+
+/// How `account` holds its keys, read from its upstream account source.
+fn account_kind<A: Account>(account: &A) -> AccountKind {
+    match account.source() {
+        AccountSource::Derived { .. } => AccountKind::SeedDerived,
+        AccountSource::Imported { .. } => AccountKind::UfvkImported,
+    }
+}
+
+fn find_account_identity(
+    db: &Db,
+    network: Network,
+    ufvk: &UnifiedFullViewingKey,
+    requested: AccountKind,
+) -> Result<Option<AccountId>, StorageError> {
+    let requested_id = account_id_from_ufvk(network, ufvk)?;
+    let Some(account) = db
+        .get_account_for_ufvk(ufvk)
+        .map_err(|e| map_sqlite_error(&e))?
+    else {
+        return Ok(None);
+    };
+    // Upstream also matches a single shared component. Only the complete key names this account.
+    if deterministic_account_id(network, &account)? != requested_id {
+        return Ok(None);
+    }
+    let stored = account_kind(&account);
+    if stored != requested {
+        return Err(StorageError::AccountKindMismatch { stored, requested });
+    }
+    Ok(Some(requested_id))
+}
+
+fn ensure_storage_network(storage: Network, requested: Network) -> Result<(), StorageError> {
+    if storage == requested {
+        Ok(())
+    } else {
+        Err(StorageError::NetworkMismatch { storage, requested })
+    }
+}
+
 /// Imports the wallet's single account, anchored at `prior_chain_state`.
 ///
-/// Returns the account's deterministic [`AccountId`]. Shared by
-/// `create_account_for_seed` and `recreate_with_account` so both create the account
-/// identically.
+/// Returns the account's deterministic [`AccountId`]. Shared by the create and rebuild paths
+/// so each creates the account identically. Refuses a database that already holds an
+/// account, because upstream would add a second account beside it, or upgrade it in place
+/// for a matching UFVK.
+///
+/// A UFVK is imported for spending without derivation metadata
+/// (`AccountPurpose::Spending { derivation: None }`): the wallet keeps the note witnesses
+/// an externally signed PCZT needs, and the PCZT carries no invented key path.
 fn create_account_on(
     db: &mut Db,
     network: Network,
     account_name: &str,
-    secret: &SecretVec<u8>,
+    account_key: &AccountKey,
     prior_chain_state: ChainState,
 ) -> Result<AccountId, StorageError> {
+    let has_account = !db
+        .get_account_ids()
+        .map_err(|e| map_sqlite_error(&e))?
+        .is_empty();
+    if has_account {
+        return Err(StorageError::AccountAlreadyExists);
+    }
     let birthday_height = prior_chain_state.block_height() + 1;
     let account_birthday = AccountBirthday::from_parts(prior_chain_state, None);
-    let (account, _usk) = db
-        .import_account_hd(
-            account_name,
-            secret,
-            zip32::AccountId::ZERO,
-            &account_birthday,
-            None,
-        )
-        .map_err(|e| map_sqlite_error(&e))?;
+    let account = match account_key {
+        AccountKey::Seed(secret) => {
+            let (account, _usk) = db
+                .import_account_hd(
+                    account_name,
+                    secret,
+                    zip32::AccountId::ZERO,
+                    &account_birthday,
+                    None,
+                )
+                .map_err(|e| map_sqlite_error(&e))?;
+            account
+        }
+        AccountKey::Ufvk(ufvk) => {
+            account_id_from_ufvk(network, ufvk)?;
+            db.import_account_ufvk(
+                account_name,
+                ufvk,
+                &account_birthday,
+                AccountPurpose::Spending { derivation: None },
+                None,
+            )
+            .map_err(|e| map_sqlite_error(&e))?
+        }
+    };
     db.update_chain_tip(birthday_height)
         .map_err(|e| map_sqlite_error(&e))?;
     deterministic_account_id(network, &account)
+}
+
+/// Refuses a UFVK rebuild of a database whose account is another identity or was derived
+/// from a seed, so a rebuild never replaces a different account.
+fn ensure_rebuild_keeps_ufvk_account(
+    db: &Db,
+    network: Network,
+    requested_id: AccountId,
+) -> Result<(), StorageError> {
+    let account_uuid = match resolve_account(db, network) {
+        Ok((account_id, _)) if account_id != requested_id => {
+            return Err(StorageError::AccountAlreadyExists);
+        }
+        Ok((_, account_uuid)) => account_uuid,
+        Err(StorageError::AccountNotFound) => return Ok(()),
+        Err(other) => return Err(other),
+    };
+    let account = WalletRead::get_account(db, account_uuid)
+        .map_err(|e| map_sqlite_error(&e))?
+        .ok_or(StorageError::AccountNotFound)?;
+    match account_kind(&account) {
+        AccountKind::UfvkImported => Ok(()),
+        stored @ AccountKind::SeedDerived => Err(StorageError::AccountKindMismatch {
+            stored,
+            requested: AccountKind::UfvkImported,
+        }),
+    }
 }
 
 /// The shielded pool for new value with no matching spend to route into.
@@ -5244,6 +5762,126 @@ fn spendable_shielded_value_by_pool(
         orchard: Zatoshis::try_from(orchard).unwrap_or(Zatoshis::zero()),
         ironwood: Zatoshis::try_from(ironwood).unwrap_or(Zatoshis::zero()),
     }
+}
+
+/// Reads the visible/settled pair from `ext_zally_chain_tips` through `ledger`.
+fn find_chain_tips_on(conn: &rusqlite::Connection) -> Result<Option<ChainTips>, StorageError> {
+    let outcome = conn
+        .query_row(
+            "SELECT visible_tip_height, settled_tip_height \
+             FROM ext_zally_chain_tips WHERE id = 0",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|err| StorageError::SqliteFailed {
+            reason: format!("ext_zally_chain_tips pair lookup failed: {err}"),
+            posture: FailurePosture::NotRetryable,
+        })?;
+    outcome
+        .map(|(visible_raw, settled_raw)| {
+            let visible_tip = u32::try_from(visible_raw)
+                .map(BlockHeight::from)
+                .map_err(|_| StorageError::SqliteFailed {
+                    reason: format!(
+                        "ext_zally_chain_tips.visible_tip_height out of u32: {visible_raw}"
+                    ),
+                    posture: FailurePosture::NotRetryable,
+                })?;
+            let settled_tip = u32::try_from(settled_raw)
+                .map(BlockHeight::from)
+                .map_err(|_| StorageError::SqliteFailed {
+                    reason: format!(
+                        "ext_zally_chain_tips.settled_tip_height out of u32: {settled_raw}"
+                    ),
+                    posture: FailurePosture::NotRetryable,
+                })?;
+            if settled_tip > visible_tip {
+                return Err(StorageError::InvalidChainTips {
+                    visible_tip,
+                    settled_tip,
+                });
+            }
+            Ok(ChainTips {
+                visible: visible_tip,
+                settled: settled_tip,
+            })
+        })
+        .transpose()
+}
+
+/// Mined transactions of one account at or below a height, newest first.
+///
+/// Reads upstream `v_transactions`, which nets every received and spent output the wallet
+/// knows per account and transaction.
+const TRANSACTION_HISTORY_SQL: &str = "\
+    SELECT txid, mined_height, account_balance_delta, fee_paid \
+    FROM v_transactions \
+    WHERE account_uuid = :account_uuid \
+      AND mined_height IS NOT NULL \
+      AND mined_height <= :through_height \
+      AND (:after_height IS NULL \
+           OR mined_height < :after_height \
+           OR (mined_height = :after_height AND txid < :after_txid)) \
+    ORDER BY mined_height DESC, txid DESC \
+    LIMIT :row_limit";
+
+fn query_transaction_history_rows(
+    ledger: &rusqlite::Connection,
+    (network, account_uuid): (Network, AccountUuid),
+    through_height: BlockHeight,
+    after: Option<TransactionHistoryPosition>,
+    row_limit: u32,
+) -> Result<Vec<TransactionHistoryEntry>, StorageError> {
+    let query_failed = |err: rusqlite::Error| StorageError::SqliteFailed {
+        reason: format!("transaction history query failed: {err}"),
+        posture: sqlite_failure_posture(&err),
+    };
+    let mut stmt = ledger
+        .prepare(TRANSACTION_HISTORY_SQL)
+        .map_err(query_failed)?;
+    let mapped = stmt
+        .query_map(
+            rusqlite::named_params! {
+                ":account_uuid": account_uuid.expose_uuid().as_bytes().as_slice(),
+                ":through_height": i64::from(through_height.as_u32()),
+                ":after_height": after.map(|position| i64::from(position.mined_height.as_u32())),
+                ":after_txid": after.map(|position| position.tx_id.as_bytes().to_vec()),
+                ":row_limit": i64::from(row_limit),
+            },
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .map_err(query_failed)?;
+    let mut rows = Vec::new();
+    for mapped_row in mapped {
+        let (txid_bytes, mined_height_raw, delta_zat, fee_raw) =
+            mapped_row.map_err(query_failed)?;
+        let tx_id = decode_txid_bytes(txid_bytes, "v_transactions.txid")?;
+        let mined_height = u32::try_from(mined_height_raw)
+            .map(BlockHeight::from)
+            .map_err(|_| StorageError::RowValueOutOfRange {
+                column: "v_transactions.mined_height",
+                raw: mined_height_raw.to_string(),
+            })?;
+        let fee_zat = fee_raw
+            .map(|fee| decode_row_zatoshis(fee, "v_transactions.fee_paid"))
+            .transpose()?;
+        rows.push(TransactionHistoryEntry::new(
+            network,
+            tx_id,
+            mined_height,
+            delta_zat,
+            fee_zat,
+        ));
+    }
+    Ok(rows)
 }
 
 /// Reads the visible tip from `ext_zally_chain_tips` through `ledger` and decodes it into a typed
@@ -5863,6 +6501,28 @@ mod tests {
         let ledger = rusqlite::Connection::open_in_memory()?;
         ledger.execute_batch(LEDGER_SCHEMA_SQL)?;
         Ok(ledger)
+    }
+
+    #[test]
+    fn text_memo_indices_are_ambiguous_across_shielded_pools() -> Result<(), StorageError> {
+        let tx_id = TxId::from_bytes([0; 32]);
+        let conn = rusqlite::Connection::open_in_memory()
+            .map_err(|err| memo_lookup_failed("open", &err))?;
+        conn.execute_batch(
+            "CREATE TABLE transactions (id_tx INTEGER, txid BLOB);
+             CREATE TABLE v_tx_outputs (transaction_id INTEGER, output_pool INTEGER,
+                                        output_index INTEGER, memo BLOB);
+             INSERT INTO transactions VALUES (1, zeroblob(32));
+             INSERT INTO v_tx_outputs VALUES
+                 (1, 0, 0, NULL), (1, 2, 0, X'616263'), (1, 3, 1, X'78');",
+        )
+        .map_err(|err| memo_lookup_failed("fixture", &err))?;
+        assert_eq!(text_memo_at_index(&conn, tx_id, 0)?.as_deref(), Some("abc"));
+        conn.execute_batch("INSERT INTO v_tx_outputs VALUES (1, 3, 0, NULL)")
+            .map_err(|err| memo_lookup_failed("fixture", &err))?;
+        assert_eq!(text_memo_at_index(&conn, tx_id, 0)?, None);
+        assert_eq!(text_memo_at_index(&conn, tx_id, 1)?.as_deref(), Some("x"));
+        Ok(())
     }
 
     fn carried_send(paying_byte: u8) -> CarriedSend {

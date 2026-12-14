@@ -43,11 +43,13 @@ pub struct WalletOptions {
     /// Default: [`CircuitBreakerConfig::default`], five consecutive retryable failures and a
     /// one-minute cooldown.
     pub circuit_breaker: CircuitBreakerConfig,
-    /// Longest the wallet waits for one chain source read that backs an unmineable verdict:
-    /// the reorg window, the epoch pin, and the transaction lookup.
+    /// Longest the wallet waits for one chain source read that backs an unmineable verdict
+    /// (the reorg window, the epoch pin, and the transaction lookup) or a memo lookup by
+    /// [`crate::Wallet::sync_shielded_receive_memo`] (the epoch pin and the transaction).
     ///
     /// A read that does not answer in time leaves the verdict for a later sync, so a hung
-    /// source neither hangs [`crate::Wallet::sync`] nor stalls scanning.
+    /// source neither hangs [`crate::Wallet::sync`] nor stalls scanning. A memo lookup that
+    /// does not answer in time fails as retryable and stores nothing.
     ///
     /// Default: 30 seconds.
     pub source_lookup_timeout_ms: u64,

@@ -23,7 +23,7 @@ cargo check --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo nextest run --profile=ci
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps
-cargo deny check
+python3 scripts/check-dependencies.py
 cargo machete
 ```
 
@@ -33,8 +33,13 @@ Live-node tests (T3) run on demand:
 ZALLY_TEST_LIVE=1 ZALLY_NETWORK=regtest cargo nextest run --profile=ci-live --run-ignored=all
 ```
 
-The [v0.3.0 release notes](CHANGELOG.md#sqlite-security) describe the scoped SQLite
-exception and the policy command for that release.
+`cargo deny check` reports RUSTSEC-2026-0459 for the bundled SQLite. Run the
+dependency script from a full checkout to apply the [temporary exception](docs/adrs/0006-librustzcash-ironwood-version-floor.md).
+It ends at 2027-01-13 00:00 UTC or when any workspace crate
+leaves version 0.3.0, whichever comes first. Any other policy failure still
+fails the command. The bundled SQLite remains affected. Keep each wallet
+database and its write-ahead log in a directory that only the wallet operator
+can write.
 
 ## Integrate Zally
 
@@ -42,7 +47,8 @@ Use the same [Git release tag](https://github.com/gustavovalverde/zally/releases
 for each Zally crate in your application's `Cargo.toml`. Enable `zinder` on
 `zally-wallet` for the native Zinder wallet transport. The [live Testnet
 probe](docs/runbooks/live-test-setup.md#public-testnet) syncs an unfunded wallet
-and reads a settled tree state. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
+and reads a settled tree state from a native `WalletQuery` endpoint that you
+supply. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
 shows how to open the chain source, use age sealing and SQLite, and create and
 sync a wallet.
 
@@ -72,6 +78,10 @@ dependency policy, compares public Rust types against the base revision, and
 compiles Zinder's wallet consumer against your checkout. The
 [dependency policy ADR](docs/adrs/0006-librustzcash-ironwood-version-floor.md)
 explains which Zcash crates move together.
+
+The optional [live Testnet reads](docs/runbooks/live-test-setup.md#public-testnet)
+run only when the repository Actions variable `ZINDER_TESTNET_ENDPOINT` is set.
+Use a public native `WalletQuery` address without credentials.
 
 See [AGENTS.md](AGENTS.md) for pull request conventions and the
 [changelog](CHANGELOG.md) for changes and upgrade instructions by tag.

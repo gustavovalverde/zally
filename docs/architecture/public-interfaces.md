@@ -95,6 +95,7 @@ A name must survive a change of its implementation.
 | `Memo` | `zally-core` | ZIP-302 memo wrapper. Refuses construction over 512 bytes. |
 | `TransparentGapLimit` | `zally-core` | BIP-44 gap-limit policy (`external`, `internal`, `ephemeral`). Zally raises the external/ephemeral defaults above the upstream `GapLimits::default()` to avoid Sapling-diversifier-driven first-reservation failures on a randomly-seeded fresh wallet. |
 | `Wallet` | `zally-wallet` | The operator-facing handle. Async API. |
+| `ShieldedReceiveMemo` | `zally-wallet` | The memo the wallet holds for a shielded receive: `NotRetrieved`, `Empty`, `Text`, or `Opaque` (SYNC-15). `Debug` names the variant only. |
 | `AccountBalance` | `zally-wallet` | Per-pool balance snapshot anchored to the persisted visible tip; network-tagged with mature/immature transparent split. |
 | `ExposedAddress` | `zally-wallet` | Previously-derived Unified Address in derivation order, with diversifier index and transparent-receiver flag. |
 | `PendingTransparentInputs` | `zally-wallet` | Snapshot of transparent outpoints locked by wallet-owned broadcasts not yet observed mined. |
@@ -108,15 +109,22 @@ A name must survive a change of its implementation.
 | `ExportPaymentDisclosurePlan` | `zally-wallet` | Network-tagged recipient, transaction, amount, message, and explicit ZIP-311 profile used by `Wallet::export_payment_disclosure`. |
 | `PaymentDisclosure` | `zally-wallet` | Network-tagged wrapper around the portable, canonically encoded disclosure. Its `Debug` output omits messages, proofs, and outgoing cipher keys. |
 | `OutPoint` | `zally-core` | Transparent transaction outpoint (`tx_id` + `output_index`). Zally-owned so the public surface composes only Zally domain types; inside `zally-storage` the upstream `zcash_transparent::bundle::OutPoint` is imported as `UpstreamOutPoint` to avoid the same-name collision. |
+| `TransactionHistoryRequest` | `zally-wallet` | Input to `Wallet::list_transaction_history`: the first page or the page after a cursor, holding 1 to 500 entries. |
+| `TransactionHistoryPage` | `zally-wallet` | One network-tagged page of an account's mined transactions, newest first, with `next_cursor`, `listed_through_height`, `fully_scanned_height`, and `settled_tip_height`. |
+| `TransactionHistoryEntry` | `zally-wallet` | One mined transaction with its network, `tx_id`, `mined_height`, signed `delta_zat`, and `fee_zat` (`None` when unknown). Re-exported from `zally-storage`. |
+| `TransactionHistoryCursor` | `zally-wallet` | Opaque, versioned position in one account's history, pinned to a scanned block. `to_bytes` and `from_bytes` carry it across restarts. See [ADR-0010](../adrs/0010-account-transaction-history.md). |
 | `WalletStatus` | `zally-wallet` | Operator readiness snapshot derived from persisted wallet progress. |
 | `SyncDriver` | `zally-wallet` | Caller-owned continuous sync loop over a `Wallet` and `ChainSource`. |
 | `SyncSnapshot` | `zally-wallet` | Observable state emitted by a running `SyncDriver`. |
 | `SyncObservation` | `zally-wallet` | The wallet's most recent verification of its committed chain state. Freshness comes from a checked scan or an initial recheck of the persisted tip, reported in `SyncSnapshot::last_observation`. |
 | `WalletStorage` | `zally-storage` | Trait abstraction over librustzcash's `WalletRead` + `WalletWrite`. |
+| `TransactionHistoryListing` | `zally-storage` | Rows, anchor, and watermarks returned by `WalletStorage::list_transaction_history`, with `TransactionHistoryEntry`, `TransactionHistoryAnchor`, `TransactionHistoryPosition`, and `TransactionHistoryContinuation`. |
+| `ReceivedShieldedNoteId` | `zally-storage` | Identifies a received note by network, account, pool, transaction, output index, and mined height. |
 | `PendingBroadcastTransaction` | `zally-storage` | A wallet-owned broadcast whose fate the chain has not settled: transaction ID, stored bytes, and mined height. Returned by `WalletStorage::list_pending_broadcast_transactions`. |
 | `ProposalRejectionKind` | `zally-storage`, re-exported by `zally-wallet` | Why a proposal or its transaction could not be built, with its posture. Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`; see the [error vocabulary](../reference/error-vocabulary.md#proposalrejectionkind). |
 | `ShieldedBlockLimit` | `zally-storage`, re-exported by `zally-wallet` | The ZIP 218 per-block limit a proposal exceeded: Orchard actions, Ironwood actions, Sapling spends and outputs, or all shielded pools together. Carried by `ProposalRejectionKind::ShieldedLimitExceeded`. |
-| `ChainSource` | `zally-chain` | Trait for compact-block reads, tree state, transparent UTXO lookups. |
+| `ChainSource` | `zally-chain` | Trait for compact-block reads, tree state, transparent UTXO lookups, and the mined full transactions a caller asks for (CHAIN-9). |
+| `MinedTransaction` | `zally-chain` | Network, transaction ID, `BlockId`, and the serialized transaction. Construction checks the ID and rejects trailing bytes. `Debug` omits the bytes. |
 | `ChainEventCursor` | `zally-chain` | Opaque cursor for resuming chain-event streams without exposing backend internals. |
 | `ChainEventStreamStart` | `zally-chain` | Explicit chain-event subscription start position (`AfterCursor` \| `EarliestRetained` \| `LiveTail`). |
 | `ChainEventEnvelope` | `zally-chain` | Cursor-bound chain event consumed by sync drivers. |
@@ -125,6 +133,10 @@ A name must survive a change of its implementation.
 | `TransactionHeader` | `zally-chain` | Version, consensus branch, and expiry height of a serialized transaction or a PCZT. `check_mineable` says whether any block after a given tip can still include it. |
 | `UnmineableReason` | `zally-chain` | Why a transaction can never be mined: `Expired`, `ConsensusBranchMismatch`, or `VersionNotAccepted`. Carried by `WalletError::TransactionUnmineable`. |
 | `SeedSealing` | `zally-keys` | Trait for at-rest seed encryption. |
+| `Ufvk` | `zally-keys` | ZIP-316 Unified Full Viewing Key bound to its `Network`. Returned by `Wallet::export_ufvk` and accepted by `Wallet::ufvk_builder`; `Ufvk::decode` parses a key for a requested network. `Debug` prints only the network, and there is no `Display`. `Ufvk::as_unified_full_viewing_key` lends the librustzcash key, which also has no `Debug` or `Display`, to storage backends. |
+| `Uivk` | `zally-keys` | ZIP-316 Unified Incoming Viewing Key bound to its `Network`. Returned by `Wallet::export_uivk` and `Ufvk::derive_uivk`; same encoding and redaction rules as `Ufvk`. |
+| `UfvkWalletBuilder` | `zally-wallet` | Builder returned by `Wallet::ufvk_builder(network, ufvk, storage)`. `open_or_create_account(chain, birthday)` opens or imports the account of a UFVK without a seed (CORE-9). |
+| `AccountKind` | `zally-storage`, re-exported by `zally-wallet` | How the wallet's account holds its keys: `SeedDerived` from the sealed seed, or `UfvkImported` from a UFVK with no spending key. Carried by `WalletError::AccountKindMismatch` and `StorageError::AccountKindMismatch`. |
 | `WalletCapabilities` | `zally-wallet` | Runtime descriptor of supported features (ZIP coverage, PCZT version, sealing impl). |
 
 ### Byte order for hash newtypes
@@ -245,6 +257,10 @@ Judging shielding maturity at the chain source's tip made this breaking change:
 
 - `ShieldTransparentRequest` gained the public field `source_tip_height`, set with `with_source_tip_height`, so code that builds the request with a struct literal must name it. `WalletStorage::shield_transparent_funds` judges maturity at the lower of it and the wallet's chain tip.
 
+Account transaction history made this additive change:
+
+- Added `list_transaction_history` with a default implementation that fails with `StorageError::OperationUnsupported`, so existing implementations keep compiling and never answer with a silently empty history.
+
 The minimum source reorg window made this breaking change to `ChainSource`, a public trait:
 
 - Added `reorg_window_blocks`, the depth of the deepest reorg the source follows.
@@ -260,28 +276,48 @@ Binding the idempotency key before submission made these breaking changes:
 - Added `record_pending_submission`, which binds a key to the transaction that pays and records every transaction of the send as its steps, with their pending-broadcast inputs, in one storage transaction, and `release_pending_submission`, which undoes it for transactions that can never be mined.
 - Added `list_send_steps`, `record_confirmed_broadcast`, and `store_carried_send_steps`, which return a bound send's steps, record a broadcast the chain source reports mined, and store a rebuilt wallet's carried steps before each scan step. `store_carried_send_steps` returns the paying transactions of the sends the scan may pass without recognizing them mined, which the verdict never judges unmineable. A send is marked when its earlier steps' outputs cannot be recorded or its steps fail to store for a reason a retry would repeat; a transient database failure marks nothing and fails the call with a retryable error.
 
+Storage backends implement `WalletStorage::get_account_ufvk` to support both viewing-key exports. Backends without this operation return `StorageError::OperationUnsupported` (`requires_operator`) by default.
+
+Existing chain and storage implementations can adopt memo retrieval independently.
+
+- `ChainSource::mined_transaction` fails with `ChainSourceError::OperationUnsupported` unless the source implements it.
+- `WalletStorage::find_shielded_receive_memo` and `WalletStorage::record_shielded_receive_transaction` fail with `StorageError::OperationUnsupported` unless the backend implements them.
+
+`Wallet::read_text_memo` reads sent and received outputs. When several shielded pools have an output at the same index, it returns `None`. Use the pool-specific receive methods in SYNC-15 to distinguish those notes.
+
+Seed-free UFVK wallets (CORE-9) added `create_account_for_ufvk`, `find_account_for_ufvk`, and `recreate_with_ufvk_account` to `WalletStorage` with default bodies, so existing implementations still compile. The defaults return `StorageError::OperationUnsupported` (`requires_operator`), and `Wallet::ufvk_builder` then fails before it creates anything. `SealingKind::NoSeed`, `Capability::LocalSpendAuthority`, `AccountKind`, and the new error variants extend `#[non_exhaustive]` enums. Two behaviors of the `Sqlite` backend changed:
+
+- `create_account_for_seed` refuses a database that already holds any account with `StorageError::AccountAlreadyExists`, instead of adding a second account beside it.
+- `find_account_for_seed` returns `StorageError::AccountKindMismatch` when the seed's account was imported from its UFVK.
+
 ## Capability surface
 
 The contract surface Zally publishes, grouped by domain. Each item is a guarantee the public API enforces.
 
 ### Wallet core (CORE)
 
-- **CORE-1**: Generate a fresh wallet (mnemonic plus ZIP-32 derivation) for any network. Single async call.
+- **CORE-1**: Generate a fresh wallet (mnemonic plus ZIP-32 derivation) for any network. Single async call. `WalletBuilder::create` seals the new seed before it writes the account derived from it. Sealing that already holds a seed, or storage that already holds an account from a seed or a UFVK, fails with `WalletError::AccountAlreadyExists` before a mnemonic is generated, so a refused create seals nothing and leaves the existing account usable.
 - **CORE-2**: Open an existing wallet from a sealed seed; fail closed on integrity error.
 - **CORE-3**: One operator identity per process; the wallet has one account per `Wallet::create`.
-- **CORE-4**: UA derivation per ZIP-316; UFVK and UIVK export. Previously exposed Unified Addresses are queryable in derivation order via `Wallet::list_exposed_addresses` without advancing the diversifier index or consuming BIP-44 transparent gap-limit slots.
+- **CORE-4**: UA derivation per ZIP-316; UFVK and UIVK export. `Wallet::export_ufvk(account_id) -> Ufvk` returns the UFVK stored with the account, read through `WalletStorage::get_account_ufvk`, and `Wallet::export_uivk(account_id) -> Uivk` derives the UIVK from it; neither unseals the seed. An identifier that does not name the wallet's account fails with `WalletError::AccountNotFound`, and a stored key from another network fails with `WalletError::NetworkMismatch`. Previously exposed Unified Addresses are queryable in derivation order via `Wallet::list_exposed_addresses` without advancing the diversifier index or consuming BIP-44 transparent gap-limit slots.
 - **CORE-5**: Idempotent send by `IdempotencyKey`. `Wallet::send_payment` and `Wallet::shield_transparent_funds` return the transaction a key already names while it is pending or mined, without building another. The key is bound to the transaction that pays, the last step of a multi-step (ZIP 320) proposal, before anything is submitted, in the storage transaction that records the send's pending-broadcast inputs. A lost submit acknowledgement, a crash after the broadcast, or a node rejection therefore leaves the key bound, and a retry returns that transaction. A retry first submits the bound transaction again while the wallet has not seen it mined, after every earlier step of its send the wallet has not seen mined, in submission order, so `Ok` means a node accepted, holds, or mined it; a submit error or rejection is returned and the key stays bound. A bound transaction the next block can no longer include fails with `WalletError::PendingBroadcastUnsettled` (retryable) until SYNC-10 settles it. A key that already names a transaction answers with it even while new spends are refused (SYNC-13, SYNC-14). The binding is released at once only when the paying transaction can no longer be mined: the send stopped before it reached a submitter, or a node rejected a step for a reason that holds for every block. No rejection reason the chain source reports qualifies yet. Once SYNC-10 records the transaction as unmineable, the key builds one replacement on its next send; that verdict is final only while the chain source's reorg window covers every reorg the node can produce (SYNC-14). Sends that share a key through one wallet handle and its clones run one at a time, so concurrent retries return the same transaction; the database admits one writer (CORE-7).
 - **CORE-6**: Network-tagged types throughout; compile error if a network is missing.
 - **CORE-7**: One writer per wallet database. A `Sqlite` storage handle takes an exclusive advisory lock on the sibling file `<db_path>.lock` when it opens the database and holds it until its last clone is dropped. Another handle on the same file, in this process or another, fails to open with `StorageError::DatabaseLocked`, after waiting up to two seconds for a handle that is closing. Run one `Wallet` per database and clone it for concurrent use: clones share the per-key send lock (CORE-5), and a rebuild (ADR-0005 decision 10) replaces the file under no other writer. Two `Wallet` values built over clones of one storage handle are not refused and still cannot pay twice, because the second binding of a key conflicts, but a concurrent retry through the other value then fails with `IdempotencyKeyConflict` instead of returning the bound transaction.
 
 Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can represent the address, and at Revision 2 otherwise. Addresses that Zally derives always carry a shielded receiver and no metadata, so they encode at Revision 0 (for example, Regtest `uregtest1…`). A recipient may still present a Revision 2 address, whose prefixes differ (for example, `zuregtest1…` or `turegtest1…`). Callers should parse the address and validate its network instead of classifying it by a fixed prefix. `AccountId` values derive from the Revision 0 UFVK encoding and stay stable across upstream encoder changes.
 
+- **CORE-9**: `Wallet::ufvk_builder(network, ufvk, storage).open_or_create_account(&chain, birthday)` opens or imports one account without a seed. Its identity matches the seeded account. The monitor can sync, read balances and receipts, derive addresses, follow reorgs, and reset to its birthday while keeping its payment ledger. It can propose a PCZT for an external signer (PCZT-11). A local operation that requires spending authority returns `WalletError::SpendingKeyUnavailable` before it locks inputs or submits a transaction.
+  - A key, chain source, or database for a different network returns `WalletError::NetworkMismatch`.
+  - The same key under a different authority returns `WalletError::AccountKindMismatch`. Another account returns `WalletError::AccountAlreadyExists`.
+  - Account identity requires a ZIP-316 Revision 0 key encoding. A key that cannot be represented this way returns `StorageError::KeyDerivationFailed`. See [ADR-0008](../adrs/0008-seed-free-ufvk-wallets.md).
+
 ### Key management (KEYS)
 
 - **KEYS-1**: `SeedSealing` trait with `AgeFileSealing` as default.
 - **KEYS-2**: `unsafe_plaintext_seed` opt-in with `WARN`-level log on every open.
 - **KEYS-3**: USK derived from seed at signing time; zeroized after use.
-- **KEYS-4**: UFVK / UIVK export with stable serialization; spending key never serialized through Zally's public API.
+- **KEYS-4**: UFVK / UIVK export with stable serialization; spending key never serialized through Zally's public API. `Ufvk::encode` and `Uivk::encode` emit ZIP-316 Revision 0 when it can represent the key and Revision 2 otherwise, so a seed-derived key always encodes at Revision 0. `Ufvk::decode` and `Uivk::decode` accept supported revisions for the requested network, and refuse the other key kind. Both keys are sensitive. A UFVK reveals received notes, spends, and recoverable outgoing payments. A UIVK exposes incoming payments to external receivers. Their `Debug` output names only the network, and `ViewingKeyError` never carries key text.
+- **KEYS-5**: A wallet built from a UFVK (CORE-9) holds no seed and no spending key. Its capabilities report `SealingCapability::NoSeed`, the `SealingKind::NoSeed` variant that no `SeedSealing` implementation reports. Zally never logs the imported key or its encoding.
 
 ### Chain source and submission (CHAIN)
 
@@ -292,6 +328,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **CHAIN-5**: A chain-event subscription states its start position explicitly through `ChainEventStreamStart` (`AfterCursor` | `EarliestRetained` | `LiveTail`); there is no implicit empty-cursor default.
 - **CHAIN-6**: `parse_transaction_expiry_height` parses a serialized transaction through the same librustzcash family as the chain plane and returns its `BlockHeight` without pulling a storage backend into the caller.
 - **CHAIN-7**: `parse_transaction_header` returns a transaction's `TransactionHeader`, and `TransactionHeader::from_pczt_global` builds one from a PCZT's global fields. `TransactionHeader::check_mineable(network, tip_height)` judges the block after the tip with `BranchId::for_height` and `TxVersion::valid_in_branch`: it rejects a transaction that expired, that commits to a consensus branch the chain has left, or whose version the branch no longer accepts. A transaction committed to a branch that activates later is not rejected.
+- **CHAIN-9**: `ChainSource::mined_transaction(epoch, tx_id)` returns a `MinedTransaction` with the exact bytes of a transaction mined in a canonical block the epoch makes visible, and that block's height and hash. It returns `None` for a transaction in no such block, including one only in the mempool; a source that cannot prove that absence fails with `ChainSourceError::TransactionAbsenceUnprovable` instead. A source that keeps no bytes for a mined transaction fails with `ChainSourceError::TransactionBytesUnavailable`; `ZinderChainSource` keeps them only when the Zinder ingest `raw_blob_policy` retains transactions. Bytes that do not parse, that carry trailing bytes, or that encode another transaction fail with `ChainSourceError::MalformedTransaction`. Asking reveals interest in the transaction to the source's operator, so only an explicit caller request asks (SYNC-15). The source does not retry.
 
 ### Sync and scanning (SYNC)
 
@@ -309,6 +346,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **SYNC-12**: A transaction a rewind removed from the chain is a pending broadcast again and is settled only by the SYNC-10 verdict, including after a rebuild. `SyncDriver::with_submitter` resubmits a reverted withdrawal once while the next block can include it.
 - **SYNC-13**: A chain source whose visible tip has not moved for `SyncDriverOptions::visible_tip_stall_limit_ms` halts the driver (`SyncDriverPhase::SourceHalted`), and new spends fail with `WalletError::ChainSourceHalted` until the tip moves. `WalletEvent::SourceHalted` and `WalletEvent::SourceRecovered` report entering and leaving the halt.
 - **SYNC-14**: With `WalletOptions::minimum_source_reorg_window_blocks` set (1,000 by default, the deepest reorg Zebra produces), `Wallet::sync` and `Wallet::scan_queued_range` read `ChainSource::reorg_window_blocks` right before a SYNC-10 verdict would record a broadcast unmineable, and record nothing unless the read meets the minimum, so no key is freed and no hold reopened; a failed or timed-out read holds the verdict too. After a read showed the window too shallow, each call reads it again, so the spend refusal lifts without a driver once the source meets the minimum. `SyncDriver` also reads the window when it starts, each time it reopens the chain-event stream, and on every polling wakeup until a read succeeds. New spends fail with `WalletError::SourceReorgWindowUnverified` while a driver has not read the window, and with `WalletError::SourceReorgWindowTooShallow` while the last read showed a smaller one. `WalletEvent::SourceReorgWindowTooShallow` and `WalletEvent::SourceReorgWindowSufficient` mark a shortfall's start and end. Scanning continues, and closing the driver lifts its spend refusal. See [ADR-0005](../adrs/0005-wallet-sync-resume-anchor-cadence.md) decision 12.
+- **SYNC-15**: Compact blocks omit memos. `Wallet::get_shielded_receive_memo(account_id, receive)` reads a listed receipt locally and reports `ShieldedReceiveMemo::NotRetrieved` until the wallet has the full transaction. Only an explicit `Wallet::sync_shielded_receive_memo(account_id, receive, chain)` requests missing bytes through CHAIN-9. This reveals the transaction ID to the source. The wallet verifies the account, pool, output index, and mined height before making a request. It checks the block hash, transaction ID, and decrypted output before storing the transaction as received. A reorg during lookup can return the restartable `WalletError::ShieldedReceiveBlockDiverged`. Each chain read is bounded by `WalletOptions::source_lookup_timeout_ms` and runs once. A failed lookup leaves the receipt unchanged. `Wallet::read_text_memo` continues to read both sent and received outputs and returns `None` if an index is ambiguous across pools. See [ADR-0011](../adrs/0011-shielded-receive-memo-retrieval.md).
 
 ### Spending (SPEND)
 
@@ -337,6 +375,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **PCZT-8**: Successful finalized-PCZT extraction retains the exact PCZT bytes by transaction ID before submission. The retained bytes are privacy-sensitive disclosure source material: they are never logged, identical writes are idempotent, and conflicting bytes fail closed.
 - **PCZT-9**: Every Zally-created PCZT carries an opaque, non-secret librustzcash lock-owner token while Zally retains the exact selected output references in its wallet ledger. `Wallet::abandon_pczt(&pczt)` releases only that artifact's inputs and is idempotent; successful extraction deletes the lifecycle row after upstream transaction storage clears the locks. If an async caller is cancelled before accepting a newly created PCZT, the storage actor performs the same owner-scoped release.
 - **PCZT-10**: `Wallet::prove_pczt`, `Wallet::sign_pczt`, `Wallet::extract_pczt`, and `Wallet::extract_and_submit_pczt` judge the PCZT with CHAIN-7 at the wallet's recorded visible tip before touching the seed or storing a transaction. A PCZT that can never be mined, such as one created before NU7 activated, fails with `WalletError::TransactionUnmineable` after its inputs are released as by `Wallet::abandon_pczt`; signing it again cannot repair it, so the caller recreates it. The verdict is safe only while the wallet is the PCZT's sole broadcaster: a copy extracted and broadcast elsewhere, for example by a facilitator, may already be mined, and recreating its payment would pay twice.
+- **PCZT-11**: A seed-free UFVK wallet (CORE-9) creates PCZTs with `Wallet::propose_pczt` and extracts fully authorized ones with `Wallet::extract_pczt` or `Wallet::extract_and_submit_pczt`. An external signer that holds the spending key creates the proofs and the spend authorizations. `Wallet::prove_pczt` and `Wallet::sign_pczt` refuse with `WalletError::SpendingKeyUnavailable` before PCZT-10 judges the PCZT, so its inputs stay held for the external signer until extraction or `Wallet::abandon_pczt`. The PCZT carries no ZIP-32 derivation path for the imported account, so the signer matches its keys to the spends itself. The signer also creates Sapling proofs, because they need the proof-generation key, which the UFVK does not hold.
 
 ### Payment disclosures (DISCLOSURE)
 
@@ -354,6 +393,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **OBS-3**: `WalletEvent` async stream documented as the canonical push notification channel for state changes.
 - **OBS-4**: `SyncHandle::observe_status() -> SyncSnapshotStream` is the canonical push channel for sync-driver lifecycle state. The driver publishes on every lifecycle transition and republishes its current snapshot on every polling wakeup in every phase, `Waiting` included, even when the chain source emits nothing. While the driver task runs, consecutive snapshots are never further apart than the longer of `SyncDriverOptions::poll_interval_ms` and `SyncDriverOptions::sync_timeout_seconds` plus `SyncRecoveryPolicy::fault_backoff_cap_ms`, so a host can treat a longer silence in `SyncSnapshot::published_at_ms` as a stopped driver.
 - **OBS-5**: `Wallet::get_pending_transparent_inputs` is the operator-facing view of transparent inputs attached to recent wallet-owned broadcasts. Upstream proposal locks and persisted-spend exclusion remain internal storage invariants rather than a second Zally event stream.
+- **OBS-6**: `Wallet::list_transaction_history(account_id, request)` lists mined activity through the first page's fully scanned block, newest first by height and then by transaction ID. Each entry reports the net change in zatoshis and the fee when known. Pages include scan and settlement heights. A replaced anchor returns `TransactionHistoryCursorStale` (`restartable`). Start a fresh listing to include later blocks or newly discovered activity below the anchor. Transparent history covers only observed activity. See [ADR-0010](../adrs/0010-account-transaction-history.md).
 
 ### Documentation and DX (DOC)
 
@@ -382,7 +422,7 @@ Which ZIPs Zally implements directly, which it inherits through librustzcash, an
 - **ZIP-302**: Memo encoding (current 512-byte format). Encoded and decoded per spec.
 - **ZIP-311**: Draft1 Sapling payment-disclosure production and verification. The proof algorithms follow the Draft ZIP; the explicitly versioned wire encoding is incubating because the ZIP has not specified one.
 - **ZIP-315**: Wallet best practices. Explicit transparent shielding, trusted vs untrusted TXO accounting, confirmation-depth defaults aligned with the ZIP.
-- **ZIP-316**: Unified Addresses, UFVKs, UIVKs. First-class address type; UFVK export.
+- **ZIP-316**: Unified Addresses, UFVKs, UIVKs. First-class address type; network-tagged UFVK and UIVK export and decoding (CORE-4, KEYS-4); seed-free wallets from an imported UFVK (CORE-9).
 - **ZIP-218**: Per-block shielded limits after NU7. Proposals whose steps exceed a limit are refused before they are built (SPEND-12).
 - **ZIP-317**: Conventional fee mechanism.
 - **ZIP-320**: TEX addresses. Recognised as transparent recipients at the API boundary.

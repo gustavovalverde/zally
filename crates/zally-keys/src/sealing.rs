@@ -20,6 +20,9 @@ pub enum SealingKind {
     Plaintext,
     /// A custom sealing implementation provided by the operator.
     Custom,
+    /// No sealed seed: the wallet tracks an imported UFVK and holds no spending key.
+    /// No [`SeedSealing`] implementation reports it.
+    NoSeed,
 }
 
 /// The security posture the sealing implementation provides at runtime.

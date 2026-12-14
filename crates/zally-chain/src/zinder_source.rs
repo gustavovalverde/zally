@@ -42,8 +42,8 @@ use crate::error::ChainSourceError;
 use crate::source::{
     BlockHeightRange, BlockId, ChainEpoch, ChainEpochCommitted, ChainEpochId, ChainEvent,
     ChainEventCursor, ChainEventCursorRecovery, ChainEventEnvelope, ChainEventEnvelopeStream,
-    ChainEventStreamStart, ChainRangeReverted, ChainSource, CompactBlockStream, ShieldedPool,
-    SubtreeIndex, SubtreeRoot, TransactionStatus, TransparentUtxo,
+    ChainEventStreamStart, ChainRangeReverted, ChainSource, CompactBlockStream, MinedTransaction,
+    ShieldedPool, SubtreeIndex, SubtreeRoot, TransactionStatus, TransparentUtxo,
 };
 
 const DEFAULT_SUBTREE_PAGE_SIZE: u32 = 256;
@@ -337,8 +337,8 @@ impl ChainSource for ZinderChainSource {
         chain_epoch: ChainEpoch,
         tx_id: TxId,
     ) -> Result<TransactionStatus, ChainSourceError> {
-        self.ensure_capabilities(&[Capability::Transaction]).await?;
         let epoch = self.pinned_epoch(chain_epoch)?;
+        self.ensure_capabilities(&[Capability::Transaction]).await?;
         let zinder_id = ZinderTransactionId::from_bytes(*tx_id.as_bytes());
         let status = self
             .inner
@@ -363,6 +363,22 @@ impl ChainSource for ZinderChainSource {
             }
         };
         Ok(translated)
+    }
+
+    async fn mined_transaction(
+        &self,
+        chain_epoch: ChainEpoch,
+        tx_id: TxId,
+    ) -> Result<Option<MinedTransaction>, ChainSourceError> {
+        let epoch = self.pinned_epoch(chain_epoch)?;
+        self.ensure_capabilities(&[Capability::Transaction]).await?;
+        let zinder_id = ZinderTransactionId::from_bytes(*tx_id.as_bytes());
+        let status = self
+            .inner
+            .transaction_by_id(zinder_id, Some(epoch))
+            .await
+            .map_err(|error| Self::map_transaction_lookup_error(tx_id, error))?;
+        translate_mined_transaction(self.network, tx_id, status)
     }
 
     async fn transparent_utxos(
@@ -442,6 +458,37 @@ impl ChainSource for ZinderChainSource {
 
     async fn reorg_window_blocks(&self) -> Result<u32, ChainSourceError> {
         Ok(self.server_descriptor().await?.reorg_window_blocks)
+    }
+}
+
+/// Keeps a transaction lookup's answer only when a canonical block holds the transaction and
+/// the source kept its exact bytes.
+fn translate_mined_transaction(
+    network: Network,
+    tx_id: TxId,
+    status: ZinderTxStatus,
+) -> Result<Option<MinedTransaction>, ChainSourceError> {
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "non_exhaustive zinder tx statuses fail closed on unknown variants"
+    )]
+    match status {
+        ZinderTxStatus::Mined(mined) => {
+            let raw_tx_bytes = mined
+                .raw_transaction_bytes
+                .ok_or(ChainSourceError::TransactionBytesUnavailable { tx_id })?;
+            let block = BlockId {
+                height: BlockHeight::from(mined.location.block_height.value()),
+                hash: BlockHash::from_bytes(mined.location.block_hash.as_bytes()),
+            };
+            MinedTransaction::new(network, tx_id, block, raw_tx_bytes)
+                .map(Some)
+                .map_err(|source| ChainSourceError::MalformedTransaction { tx_id, source })
+        }
+        ZinderTxStatus::InMempool(_) | ZinderTxStatus::NotFound => Ok(None),
+        _ => Err(ChainSourceError::UnsupportedResponse {
+            response: "TransactionStatus",
+        }),
     }
 }
 
@@ -1090,6 +1137,101 @@ mod tests {
                 zinder_client::IndexerError::ChainEpochPinUnavailable
             ),
             ChainSourceError::ChainEpochPinUnavailable
+        ));
+    }
+
+    fn minimal_v5_transaction(expiry_height: u32) -> Vec<u8> {
+        let transaction = zcash_primitives::transaction::TransactionData::from_parts(
+            zcash_primitives::transaction::TxVersion::V5,
+            zcash_protocol::consensus::BranchId::Nu5,
+            0,
+            zcash_protocol::consensus::BlockHeight::from_u32(expiry_height),
+            None,
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .expect("freeze minimal v5 transaction");
+        let mut raw_tx_bytes = Vec::new();
+        transaction
+            .write(&mut raw_tx_bytes)
+            .expect("write minimal v5 transaction");
+        raw_tx_bytes
+    }
+
+    fn mined_status(tx_id: TxId, raw_tx_bytes: Option<Vec<u8>>) -> ZinderTxStatus {
+        ZinderTxStatus::Mined(zinder_core::MinedTransaction::new(
+            zinder_core::TransactionLocation::new(
+                ZinderTransactionId::from_bytes(*tx_id.as_bytes()),
+                ZinderBlockHeight::new(42),
+                ZinderBlockHash::from_bytes([9; 32]),
+                1,
+            ),
+            zinder_core::MinedTransactionChainContext {
+                consensus_branch_id: zinder_core::ConsensusBranchId::new(0),
+                block_time: 0,
+                confirmations: 1,
+            },
+            raw_tx_bytes,
+        ))
+    }
+
+    #[test]
+    fn mined_transaction_keeps_exact_bytes_and_their_block() {
+        let raw_tx_bytes = minimal_v5_transaction(10);
+        let tx_id = crate::parse_transaction_id(&raw_tx_bytes).expect("parse transaction id");
+        let mined = translate_mined_transaction(
+            Network::regtest(),
+            tx_id,
+            mined_status(tx_id, Some(raw_tx_bytes)),
+        )
+        .expect("translate mined transaction")
+        .expect("mined transaction is present");
+        assert_eq!(mined.network(), Network::regtest());
+        assert_eq!(mined.tx_id(), tx_id);
+        assert_eq!(
+            mined.block(),
+            BlockId {
+                height: BlockHeight::from(42),
+                hash: BlockHash::from_bytes([9; 32]),
+            }
+        );
+    }
+
+    #[test]
+    fn mined_transaction_without_retained_bytes_is_unavailable() {
+        let tx_id = TxId::from_bytes([3; 32]);
+        assert!(matches!(
+            translate_mined_transaction(Network::regtest(), tx_id, mined_status(tx_id, None)),
+            Err(ChainSourceError::TransactionBytesUnavailable { tx_id: unavailable })
+                if unavailable == tx_id
+        ));
+    }
+
+    #[test]
+    fn mined_transaction_refuses_bytes_of_another_transaction() {
+        let tx_id = TxId::from_bytes([3; 32]);
+        let other_bytes = minimal_v5_transaction(10);
+        assert!(matches!(
+            translate_mined_transaction(
+                Network::regtest(),
+                tx_id,
+                mined_status(tx_id, Some(other_bytes))
+            ),
+            Err(ChainSourceError::MalformedTransaction {
+                source: crate::TransactionParseError::TransactionIdMismatch { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn mined_transaction_absent_from_canonical_blocks_is_none() {
+        let tx_id = TxId::from_bytes([3; 32]);
+        assert!(matches!(
+            translate_mined_transaction(Network::regtest(), tx_id, ZinderTxStatus::NotFound),
+            Ok(None)
         ));
     }
 }

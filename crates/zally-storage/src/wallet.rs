@@ -2,9 +2,11 @@
 
 use async_trait::async_trait;
 use zally_core::{
-    AccountId, BlockHash, BlockHeight, CompactBlockArtifact, HoldId, IdempotencyKey, Network,
-    OutPoint, TreeStateArtifact, TxId, Zatoshis,
+    AccountId, BlockHash, BlockHeight, CompactBlockArtifact, HoldId, IdempotencyKey, MemoBytes,
+    Network, OutPoint, TreeStateArtifact, TxId, Zatoshis,
 };
+
+use crate::ReceivedShieldedNoteId;
 
 /// The storage backend behind a wallet handle.
 ///
@@ -28,7 +30,7 @@ pub struct ChainTips {
     /// Source-settled reorg-window watermark used by finality policy.
     pub settled: BlockHeight,
 }
-use zally_keys::SeedMaterial;
+use zally_keys::{SeedMaterial, Ufvk};
 use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_keys::address::UnifiedAddress;
 use zcash_protocol::ShieldedPool;
@@ -545,8 +547,8 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// `NonSequentialBlocks` because the wallet's commitment tree progression no longer
     /// matches the chain.
     ///
-    /// Zally holds one account per wallet: a second call returns
-    /// [`StorageError::AccountAlreadyExists`].
+    /// Zally holds one account per wallet: a database that already holds an account, from a
+    /// seed or a UFVK, returns [`StorageError::AccountAlreadyExists`].
     ///
     /// `not_retryable` on `AccountAlreadyExists`. `retryable` on transient I/O.
     /// `requires_operator` on migration mismatch.
@@ -583,13 +585,108 @@ pub trait WalletStorage: Send + Sync + 'static {
 
     /// Looks up the [`AccountId`] for the account whose UFVK matches the seed.
     ///
-    /// Returns `Ok(None)` if no account matches.
+    /// Returns `Ok(None)` if no account matches. A backend that supports
+    /// [`Self::create_account_for_ufvk`] returns [`StorageError::AccountKindMismatch`] when the
+    /// matching account was imported from a UFVK, because the seed must not sign for an
+    /// account the wallet tracks without it.
     ///
-    /// `not_retryable`.
+    /// `not_retryable` on no match; `requires_operator` on an account kind mismatch.
     async fn find_account_for_seed(
         &self,
         seed: &SeedMaterial,
     ) -> Result<Option<AccountId>, StorageError>;
+
+    /// Creates the wallet's first account by importing `ufvk`, anchored at
+    /// `prior_chain_state`, and returns its [`AccountId`].
+    ///
+    /// The account tracks received notes, their spends, and the witnesses a PCZT proposal
+    /// needs, but no spending key: an external signer holds it. The [`AccountId`] is the one a
+    /// seed-derived account with the same UFVK has, so a seed-free wallet and its seeded
+    /// counterpart name the account identically. `prior_chain_state` follows the rules of
+    /// [`Self::create_account_for_seed`].
+    ///
+    /// Every check runs before the database changes. A key for another network fails with
+    /// [`StorageError::NetworkMismatch`], and a key with no ZIP-316 Revision 0 encoding, from
+    /// which the identity derives, fails with [`StorageError::KeyDerivationFailed`]. A database
+    /// that already holds an account fails with [`StorageError::AccountAlreadyExists`], so a
+    /// different account is never replaced or extended.
+    ///
+    /// The default returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `not_retryable` on an existing account or an unrepresentable key. `requires_operator`
+    /// on a network mismatch or a backend that does not implement it. `retryable` on
+    /// transient I/O.
+    async fn create_account_for_ufvk(
+        &self,
+        ufvk: &Ufvk,
+        prior_chain_state: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError> {
+        let _ = (ufvk, prior_chain_state);
+        Err(StorageError::OperationUnsupported {
+            operation: "create_account_for_ufvk",
+        })
+    }
+
+    /// Looks up the [`AccountId`] of the account imported from exactly `ufvk`.
+    ///
+    /// Returns `Ok(None)` when the database holds no account with this identity, including
+    /// one that shares only some of the key's components. A seed-derived account with this
+    /// identity fails with [`StorageError::AccountKindMismatch`], because a seed-free wallet
+    /// must not open an account whose spends the seed signs. A key for another network fails
+    /// with [`StorageError::NetworkMismatch`].
+    ///
+    /// The default returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `requires_operator` on a mismatch or a backend that does not implement it.
+    /// `retryable` on transient I/O.
+    async fn find_account_for_ufvk(&self, ufvk: &Ufvk) -> Result<Option<AccountId>, StorageError> {
+        let _ = ufvk;
+        Err(StorageError::OperationUnsupported {
+            operation: "find_account_for_ufvk",
+        })
+    }
+
+    /// Rebuilds the wallet database with a fresh account imported from `ufvk`, anchored at
+    /// `prior_chain_state`, and keeps the payment ledger.
+    ///
+    /// The UFVK counterpart of [`Self::recreate_with_account`], with the same derived-state
+    /// reset, ledger guarantees, and stable [`AccountId`]. It checks the key's network and
+    /// identity as [`Self::create_account_for_ufvk`] does before it discards anything. An
+    /// open database whose account is another identity fails with
+    /// [`StorageError::AccountAlreadyExists`], and one whose account was derived from a seed
+    /// fails with [`StorageError::AccountKindMismatch`], so neither is replaced.
+    ///
+    /// The default returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `not_retryable` on another account, an unrepresentable key, or storage that is not
+    /// open. `requires_operator` on migration failure, a network or account kind mismatch, or
+    /// a backend that does not implement it. `retryable` on transient I/O.
+    async fn recreate_with_ufvk_account(
+        &self,
+        ufvk: &Ufvk,
+        prior_chain_state: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError> {
+        let _ = (ufvk, prior_chain_state);
+        Err(StorageError::OperationUnsupported {
+            operation: "recreate_with_ufvk_account",
+        })
+    }
+
+    /// Returns the stored Unified Full Viewing Key of `account_id`, tagged with
+    /// [`Self::network`].
+    ///
+    /// Reads the key the account was created with; it never touches seed material. The
+    /// default returns [`StorageError::OperationUnsupported`], because no other method of
+    /// this trait can supply the key.
+    ///
+    /// `not_retryable` on unknown account or an account without a UFVK. `requires_operator`
+    /// on a backend that does not implement it. `retryable` on transient I/O.
+    async fn get_account_ufvk(&self, account_id: AccountId) -> Result<Ufvk, StorageError> {
+        let _ = account_id;
+        Err(StorageError::OperationUnsupported {
+            operation: "get_account_ufvk",
+        })
+    }
 
     /// Generates, persists, and marks as exposed the next-available Unified Address for
     /// `account_id` with Sapling + Orchard receivers (no transparent). Repeated calls walk
@@ -771,7 +868,8 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// fresh wallet (rather than genesis) to keep cold sync proportional to the operator's
     /// real receive window, and a full rebuild of derived state rescans from it.
     ///
-    /// Wraps `WalletRead::get_wallet_birthday`.
+    /// Wraps `WalletRead::get_wallet_birthday`. Return [`StorageError::AccountNotFound`]
+    /// for an empty database. Wallet creation uses this distinction before sealing a seed.
     ///
     /// `not_retryable` on missing account; `retryable` on transient I/O.
     async fn account_birthday(&self) -> Result<BlockHeight, StorageError>;
@@ -1276,26 +1374,105 @@ pub trait WalletStorage: Send + Sync + 'static {
         account_id: AccountId,
     ) -> Result<Vec<ReceivedShieldedNoteRow>, StorageError>;
 
-    /// Returns the decoded text memo for a shielded note the wallet owns.
+    /// Lists up to `max_row_count` mined transactions that affected `account_id`,
+    /// newest first: by mined height, then by transaction ID bytes, both descending.
     ///
-    /// Returns `Ok(Some(text))` only when the memo encodes a UTF-8 string per
-    /// ZIP 302's text-memo case (first byte `0x00..=0xF4`, trailing zeros stripped,
-    /// remainder decodes as UTF-8). Empty memos (`0xF6` padding), arbitrary
-    /// memos (`0xF5`, `0xFF`), future-reserved memos (`0xF7..=0xFE`), and notes
-    /// the wallet does not know all return `Ok(None)`. Callers that surface
-    /// memos to the public must only project the text variant; the other
-    /// variants are opaque by construction and unsafe to render as strings.
+    /// Rows cover transactions mined at or below the listing's anchor. Without
+    /// `continuation` the anchor is the wallet's fully scanned block. With it, the listing
+    /// resumes strictly after `continuation.after` and keeps `continuation.anchor`, provided
+    /// the wallet still holds that block at that height and is fully scanned through it.
+    /// The rows, the anchor check, and the returned watermarks come from one storage step,
+    /// so no write lands between them.
     ///
-    /// `tx_id` and `output_index` together identify the note; the implementation
-    /// resolves across Sapling, Orchard, and Ironwood without requiring the caller to know
-    /// which pool the note lives on.
+    /// Each row's `delta_zat` is the value the account received minus the value it spent in
+    /// the transaction. Transparent activity the wallet did not observe is absent.
     ///
-    /// `not_retryable` on schema errors; `retryable` on transient I/O.
+    /// The default implementation fails with
+    /// [`StorageError::OperationUnsupported`].
+    ///
+    /// `restartable` on [`StorageError::TransactionHistoryAnchorReorganized`];
+    /// `not_retryable` on an unknown account or wrong network; `requires_operator` without history;
+    /// `retryable` on transient I/O.
+    async fn list_transaction_history(
+        &self,
+        account_id: AccountId,
+        continuation: Option<crate::TransactionHistoryContinuation>,
+        max_row_count: u32,
+    ) -> Result<crate::TransactionHistoryListing, StorageError> {
+        let _ = (account_id, continuation, max_row_count);
+        Err(StorageError::OperationUnsupported {
+            operation: "list_transaction_history",
+        })
+    }
+
+    /// Reads the text memo of one sent or received shielded output from storage.
+    ///
+    /// ZIP 302 empty, arbitrary, future, or invalid text memos return `Ok(None)`, as do
+    /// unknown outputs and memos absent from compact scans. Indices are local to a pool.
+    /// If multiple pools have an output at this index, the call returns `Ok(None)`.
+    ///
+    /// Use [`WalletStorage::find_shielded_receive_memo`] to specify the pool and account.
+    ///
+    /// `not_retryable` on schema errors. `retryable` on transient I/O.
     async fn read_text_memo(
         &self,
         tx_id: TxId,
         output_index: u16,
     ) -> Result<Option<String>, StorageError>;
+
+    /// Returns the memo stored for the shielded note `note` names, or `None` while the wallet
+    /// holds no memo bytes for it.
+    ///
+    /// Compact blocks carry no memos, so a note found by scanning has none until
+    /// [`WalletStorage::record_shielded_receive_transaction`] stores its full transaction.
+    /// Reads storage only.
+    ///
+    /// Fails with [`StorageError::ShieldedReceiveNotFound`] unless `note.account_id` received
+    /// a note in `note.protocol` at `note.output_index` of `note.tx_id` mined at
+    /// `note.mined_height`, so a note at the same index in another pool never answers.
+    ///
+    /// The default implementation returns [`StorageError::OperationUnsupported`].
+    ///
+    /// An unknown account, missing note, or network mismatch is `not_retryable`.
+    /// Transient I/O is `retryable`. Unsupported storage requires operator action.
+    async fn find_shielded_receive_memo(
+        &self,
+        note: ReceivedShieldedNoteId,
+    ) -> Result<Option<MemoBytes>, StorageError> {
+        let _ = note;
+        Err(StorageError::OperationUnsupported {
+            operation: "find_shielded_receive_memo",
+        })
+    }
+
+    /// Stores the full transaction of the shielded note `note` names and returns the note's
+    /// memo.
+    ///
+    /// `raw_tx_bytes` must be exactly the serialization of `note.tx_id`, and `block_hash` the
+    /// hash of the block the caller confirmed holds it at `note.mined_height`. In the same
+    /// storage step as the write, the call checks that the wallet still holds that block at
+    /// that height and still records the note there, so a reorg rewind that landed while the
+    /// caller read the transaction fails with [`StorageError::ShieldedReceiveBlockDiverged`]
+    /// and writes nothing. Before storing a transaction, verify that the decrypted note at
+    /// that output is the one the wallet scanned. A mismatch must leave the entire wallet
+    /// unchanged. Received transactions enter no broadcast, idempotency, or hold ledger.
+    ///
+    /// The default implementation returns [`StorageError::OperationUnsupported`].
+    ///
+    /// An unknown account, missing note, or network mismatch is `not_retryable`.
+    /// A block divergence is `restartable`. An inconsistent transaction or unsupported
+    /// storage returns `requires_operator`. Transient I/O is `retryable`.
+    async fn record_shielded_receive_transaction(
+        &self,
+        note: ReceivedShieldedNoteId,
+        block_hash: BlockHash,
+        raw_tx_bytes: Vec<u8>,
+    ) -> Result<MemoBytes, StorageError> {
+        let _ = (note, block_hash, raw_tx_bytes);
+        Err(StorageError::OperationUnsupported {
+            operation: "record_shielded_receive_transaction",
+        })
+    }
 
     /// Persists a fresh dispense reservation row, enforcing the
     /// "amount sum stays within spendable" invariant inside a single sqlite transaction.
