@@ -405,12 +405,12 @@ fn nullifier_bytes(seed: u8) -> [u8; 32] {
 /// A Sapling output paying `recipient`, encrypted as a payer would.
 fn sapling_output(
     recipient: sapling::PaymentAddress,
-    value_zat: u64,
+    amount_zat: u64,
     rseed_byte: u8,
 ) -> Result<CompactSaplingOutput, TestError> {
     let note = sapling::Note::from_parts(
         recipient,
-        sapling::value::NoteValue::from_raw(value_zat),
+        sapling::value::NoteValue::from_raw(amount_zat),
         sapling::Rseed::AfterZip212([rseed_byte; 32]),
     );
     let encryption = NoteEncryption::<sapling::note_encryption::SaplingDomain>::new(
@@ -433,7 +433,7 @@ struct ShieldedAction {
 
 fn orchard_action(
     recipient: orchard::Address,
-    value_zat: u64,
+    amount_zat: u64,
     nullifier: [u8; 32],
     version: NoteVersion,
 ) -> Result<ShieldedAction, TestError> {
@@ -447,7 +447,7 @@ fn orchard_action(
             let rseed: Option<RandomSeed> = RandomSeed::from_bytes([attempt; 32], &rho).into();
             Option::from(orchard::Note::from_parts(
                 recipient,
-                orchard::value::NoteValue::from_raw(value_zat),
+                orchard::value::NoteValue::from_raw(amount_zat),
                 rho,
                 rseed?,
                 version,
