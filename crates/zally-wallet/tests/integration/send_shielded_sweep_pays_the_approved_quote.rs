@@ -2,26 +2,31 @@
 //! when the sweep pays the amount and fee the caller approved.
 //!
 //! The funded wallet holds one Sapling note, so a sweep spends that note and a later sweep
-//! succeeds only if an earlier refusal released it.
+//! succeeds only if an earlier refusal released it. Another wallet holds more Sapling notes
+//! than one block can spend, paid to it as real encrypted outputs in one compact block.
 
+use rand::{SeedableRng as _, rngs::StdRng};
+use sapling::builder::{Builder as SaplingBuilder, BundleType as SaplingBundleType};
+use sapling::circuit::{OutputParameters, SpendParameters};
 use sapling::keys::PreparedIncomingViewingKey;
 use sapling::note_encryption::{Zip212Enforcement, try_sapling_note_decryption};
 use zally_chain::{ShieldedPool, SubmitterError};
-use zally_core::{IdempotencyKey, Memo, Network, PaymentRecipient, TxId, Zatoshis};
+use zally_core::{BlockHeight, IdempotencyKey, Memo, Network, PaymentRecipient, TxId, Zatoshis};
 use zally_keys::SeedMaterial;
-use zally_storage::{ProposalRejectionKind, WalletStorage as _};
+use zally_storage::{ProposalRejectionKind, ShieldedBlockLimit, WalletStorage as _};
 use zally_testkit::MockSubmitter;
 use zally_wallet::{
-    ReserveForDispensePlan, SendOutcome, SendShieldedSweepPlan, ShieldedSweepPlan,
+    ReserveForDispensePlan, RetryPolicy, SendOutcome, SendShieldedSweepPlan, ShieldedSweepPlan,
     ShieldedSweepQuote, ShieldedSweepRejectionKind, WalletError,
 };
-use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::BranchId;
+use zcash_primitives::transaction::{Authorized, Transaction, TransactionData};
+use zcash_protocol::consensus::{BlockHeight as UpstreamBlockHeight, BranchId};
+use zcash_protocol::value::ZatBalance;
 use zcash_transparent::address::TransparentAddress;
 
 use super::reorg_fixtures::{
-    ChainWallet, FixtureError, chain_wallet, parsed_transaction_id, transaction_id_submitter,
-    wallet_with_spendable_note,
+    ChainWallet, FixtureError, chain_wallet, compact_transaction, parsed_transaction_id,
+    sapling_trees_after, sync_to_tip, transaction_id_submitter, wallet_with_spendable_note,
 };
 
 const SWEEP_KEY: &str = "treasury-sweep-0001";
@@ -31,6 +36,10 @@ const NOTE_FUNDING_ZAT: u64 = 1_000_000;
 const FEE_ONLY_FUNDING_ZAT: u64 = 24_000;
 const SWEEP_MEMO: &[u8] = b"treasury sweep";
 const TEX_HASH: [u8; 20] = [0x33; 20];
+/// One more Sapling note than ZIP 218 lets a block spend, so sweeping them all exceeds the
+/// limit before the padded outputs are counted.
+const OVERSIZED_NOTE_COUNT: usize = 301;
+const OVERSIZED_DEPOSIT_HEIGHT: u32 = 11;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_pays_the_approved_amount_and_fee() -> Result<(), FixtureError> {
@@ -318,6 +327,92 @@ async fn a_tex_or_foreign_recipient_is_refused_before_anything_is_recorded()
     }
     assert_nothing_recorded(&base, &submitter).await?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_sweep_reports_the_block_limit_whatever_was_approved()
+-> Result<(), FixtureError> {
+    let base = wallet_with_sapling_notes(OVERSIZED_NOTE_COUNT).await?;
+    let plan = OutsideRecipient::on(base.network)?.sweep_of(&base);
+    let submitter = transaction_id_submitter(base.network);
+
+    let stale_approval = ShieldedSweepQuote::new(plan.clone(), zatoshis(1)?, zatoshis(10_000)?);
+    let refused = sweep(&base, stale_approval, &submitter).await;
+    let previewed = base.wallet.propose_shielded_sweep(&plan).await;
+    for outcome in [refused.map(|_| ()), previewed.map(|_| ())] {
+        assert!(
+            matches!(
+                &outcome,
+                Err(WalletError::ProposalRejected {
+                    kind: ProposalRejectionKind::ShieldedLimitExceeded {
+                        limit: ShieldedBlockLimit::SaplingSpendsAndOutputs,
+                        component_count,
+                    },
+                    ..
+                }) if *component_count > OVERSIZED_NOTE_COUNT
+            ),
+            "no block could include the sweep, whatever was approved, and the preview after \
+             the refusal finds every note unlocked: {outcome:?}"
+        );
+    }
+    assert_nothing_recorded(&base, &submitter).await?;
+    Ok(())
+}
+
+/// A wallet whose default Sapling address a payer paid `note_count` notes in one block.
+async fn wallet_with_sapling_notes(note_count: usize) -> Result<ChainWallet, FixtureError> {
+    let base = chain_wallet(OVERSIZED_DEPOSIT_HEIGHT - 1).await?;
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
+    let ufvk = zally_keys::derive_ufvk(base.network, &base.seed, zip32::AccountId::ZERO)
+        .map_err(|_| FixtureError::Fixture("wallet viewing key"))?;
+    let (_, wallet_address) = ufvk
+        .sapling()
+        .ok_or(FixtureError::Fixture("wallet has no Sapling key"))?
+        .default_address();
+    let mut builder = SaplingBuilder::new(
+        Zip212Enforcement::On,
+        SaplingBundleType::DEFAULT,
+        sapling::Anchor::empty_tree(),
+    );
+    for _ in 0..note_count {
+        let note_zat = sapling::value::NoteValue::from_raw(NOTE_FUNDING_ZAT);
+        builder
+            .add_output(None, wallet_address, note_zat, [0; 512])
+            .map_err(|_| FixtureError::Fixture("Sapling output"))?;
+    }
+    let (bundle, _) = builder
+        .build::<SpendParameters, OutputParameters, _, ZatBalance>(&[], StdRng::seed_from_u64(7))
+        .map_err(|_| FixtureError::Fixture("Sapling bundle"))?
+        .ok_or(FixtureError::Fixture("empty Sapling bundle"))?;
+    let bundle = bundle.map_authorization::<(), sapling::bundle::Authorized>(
+        (),
+        |(), _| [0; 192],
+        |(), _| [0; 192],
+        |(), _| [0; 64].into(),
+        |(), _| sapling::bundle::Authorized {
+            binding_sig: [0; 64].into(),
+        },
+    );
+    let deposit = TransactionData::<Authorized>::from_parts_v6(
+        BranchId::Nu7,
+        0,
+        UpstreamBlockHeight::from_u32(0),
+        None,
+        Some(bundle),
+        None,
+        None,
+    )
+    .freeze()?;
+    base.chain_handle.mine_transactions(
+        BlockHeight::from(OVERSIZED_DEPOSIT_HEIGHT),
+        vec![compact_transaction(&deposit, 0)?],
+        sapling_trees_after(&[&deposit])?,
+    );
+    base.chain_handle
+        .advance_tip(BlockHeight::from(OVERSIZED_DEPOSIT_HEIGHT + 20));
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
+    base.wallet.set_retry_policy(RetryPolicy::none());
+    Ok(base)
 }
 
 /// What a submitted Sapling-only transaction pays a recipient, read from its bytes.
