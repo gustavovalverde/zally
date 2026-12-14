@@ -247,12 +247,12 @@ pub(crate) async fn record_transparent_utxo_at(
     record_transparent_utxo_worth(base, funding_tx_id, mined_height, TRANSPARENT_UTXO_ZAT).await
 }
 
-/// Same as [`record_transparent_utxo_at`], for an output worth `value_zat`.
+/// Same as [`record_transparent_utxo_at`], for an output worth `funding_zat`.
 pub(crate) async fn record_transparent_utxo_worth(
     base: &ChainWallet,
     funding_tx_id: [u8; 32],
     mined_height: u32,
-    value_zat: u64,
+    funding_zat: u64,
 ) -> Result<Vec<u8>, FixtureError> {
     let address = base
         .storage
@@ -263,14 +263,14 @@ pub(crate) async fn record_transparent_utxo_worth(
     ))?;
     let script_pub_key_bytes = Script::from(transparent.script()).0.0;
     let tx_id = TxId::from_bytes(funding_tx_id);
-    let value_zat = zatoshis(value_zat)?;
+    let funding_zat = zatoshis(funding_zat)?;
     let mined_height = BlockHeight::from(mined_height);
     base.chain_handle.serve_transparent_utxos(
         script_pub_key_bytes.clone(),
         vec![TransparentUtxo {
             tx_id,
             output_index: 0,
-            value_zat,
+            value_zat: funding_zat,
             confirmed_at_height: mined_height,
             script_pub_key_bytes: script_pub_key_bytes.clone(),
         }],
@@ -281,7 +281,7 @@ pub(crate) async fn record_transparent_utxo_worth(
             vec![TransparentUtxoRow::new(
                 tx_id,
                 0,
-                value_zat,
+                funding_zat,
                 mined_height,
                 script_pub_key_bytes.clone(),
             )],

@@ -53,6 +53,7 @@ async fn a_payment_request_pays_every_recipient_in_one_transaction() -> Result<(
         .wallet
         .propose_payment_request(base.account_id, &request)
         .await?;
+    assert_eq!(preview.network(), base.network);
     assert_eq!(preview.payment_count(), 3);
     assert_eq!(preview.total_zat(), zatoshis(120_000)?);
 
@@ -183,7 +184,8 @@ async fn a_request_over_the_zip_218_limit_leaves_no_lock_or_ledger_row() -> Resu
     let over_limit = PaymentRequest::from_payments(
         (0..OVER_LIMIT_SAPLING_PAYMENT_COUNT)
             .map(|_| {
-                zatoshis(1_000).map(|amount| ParsedPayment::new(recipients.sapling.clone(), amount))
+                zatoshis(1_000)
+                    .map(|amount_zat| ParsedPayment::new(recipients.sapling.clone(), amount_zat))
             })
             .collect::<Result<Vec<_>, _>>()?,
         base.network,
@@ -216,9 +218,9 @@ async fn storage_refuses_a_request_that_needs_two_transactions() -> Result<(), F
     let tex_request = || -> Result<zip321::TransactionRequest, FixtureError> {
         let tex = zcash_keys::address::Address::Tex(FIRST_TRANSPARENT_HASH)
             .to_zcash_address(&base.network.to_parameters());
-        let amount = zcash_protocol::value::Zatoshis::from_u64(10_000)
+        let amount_zat = zcash_protocol::value::Zatoshis::from_u64(10_000)
             .map_err(|_| FixtureError::Fixture("TEX amount"))?;
-        let payment = zip321::Payment::new(tex, Some(amount), None, None, None, Vec::new())
+        let payment = zip321::Payment::new(tex, Some(amount_zat), None, None, None, Vec::new())
             .map_err(|_| FixtureError::Fixture("TEX payment"))?;
         zip321::TransactionRequest::new(vec![payment])
             .map_err(|_| FixtureError::Fixture("TEX request"))
@@ -334,7 +336,7 @@ impl PaidOutputs {
             })
             .map(|(note, _, memo)| (note.value().inner(), memo))
             .collect();
-        let transparent_out_zat: u64 = transparent.iter().map(|(_, value_zat)| value_zat).sum();
+        let transparent_out_zat: u64 = transparent.iter().map(|(_, amount_zat)| amount_zat).sum();
         let fee_zat = i64::from(*sapling_bundle.value_balance())
             .checked_sub(i64::try_from(transparent_out_zat).unwrap_or(i64::MAX))
             .and_then(|fee_zat| u64::try_from(fee_zat).ok())

@@ -13,9 +13,9 @@ use zally_keys::{Mnemonic, SeedMaterial, SeedSealing as _, Ufvk, derive_ufvk};
 use zally_storage::{Sqlite, SqliteOptions, WalletStorage};
 use zally_testkit::{InMemorySealing, MockChainSource, TempWalletPath};
 use zally_wallet::{
-    AccountKind, Capability, ExportPaymentDisclosurePlan, PaymentDisclosureProfile,
-    SealingCapability, SendPaymentPlan, ShieldTransparentPlan, SyncDriverPhase, SyncHandle, Wallet,
-    WalletError, WalletEvent,
+    AccountKind, Capability, ExportPaymentDisclosurePlan, ParsedPayment, PaymentDisclosureProfile,
+    PaymentRequest, SealingCapability, SendPaymentPlan, SendPaymentRequestPlan,
+    ShieldTransparentPlan, SyncDriverPhase, SyncHandle, Wallet, WalletError, WalletEvent,
 };
 
 use super::reorg_fixtures::{
@@ -140,6 +140,58 @@ async fn exported_ufvk_tracks_the_funded_account_and_refuses_local_spending()
     assert!(address.has_orchard());
 
     assert_local_spending_is_refused(&funded, &replica).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ufvk_wallet_previews_a_payment_request_but_cannot_send_it() -> Result<(), FixtureError> {
+    let funded = funded_chain(PRE_FUNDING_TIP_HEIGHT).await?;
+    let network = funded.base.network;
+    let replica = ufvk_replica(&funded).await?;
+    let submitter = transaction_id_submitter(network);
+    let request_key = key("ufvk-request-0001")?;
+    let request = PaymentRequest::from_payments(
+        vec![ParsedPayment::new(
+            PaymentRecipient::UnifiedAddress {
+                encoded: replica
+                    .wallet
+                    .derive_next_address(replica.account_id)
+                    .await?
+                    .encode(&network.to_parameters()),
+                network,
+            },
+            zatoshis(50_000)?,
+        )],
+        network,
+    )?;
+    let preview = replica
+        .wallet
+        .propose_payment_request(replica.account_id, &request)
+        .await?;
+    assert_eq!(preview.network(), network);
+    assert_eq!(preview.total_zat().as_u64(), 50_000);
+    let batch = replica
+        .wallet
+        .send_payment_request(SendPaymentRequestPlan::new(
+            replica.account_id,
+            request_key.clone(),
+            request,
+            &submitter,
+        ))
+        .await;
+    assert!(
+        is_missing_spending_key(&batch, "send_payment_request"),
+        "{batch:?}"
+    );
+
+    assert_eq!(submitter.handle().submission_count(), 0);
+    assert_eq!(
+        replica
+            .storage
+            .find_idempotent_submission(&request_key)
+            .await?,
+        None
+    );
+    Ok(())
 }
 
 /// Sends, shieldings, and disclosures fail before they submit or bind an idempotency key.

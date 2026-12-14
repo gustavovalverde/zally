@@ -2131,7 +2131,7 @@ impl WalletStorage for Sqlite {
                 None,
                 Some(lock_request),
             )?;
-            let build_result = (|| {
+            let built_transaction = (|| {
                 summarize_payments_proposal(&proposal)?;
                 check_zip218_limits(&params, &proposal)?;
                 ensure_proposal_anchors(db, &proposal)?;
@@ -2169,7 +2169,12 @@ impl WalletStorage for Sqlite {
                 }
             })();
 
-            release_proposal_inputs_after_failure(db, &proposal, lock_request.owner(), build_result)
+            release_proposal_inputs_after_failure(
+                db,
+                &proposal,
+                lock_request.owner(),
+                built_transaction,
+            )
         })
         .await
     }
