@@ -92,7 +92,7 @@ pub enum PcztError {
         spend_index: usize,
     },
 
-    /// A Sapling bundle needs proving and this spend lacks its proof-generation key.
+    /// The Sapling bundle has the note material for proving but needs a spend key.
     /// Even a proven spend needs its key when another proof in the bundle is missing.
     ///
     /// `not_retryable`: an Updater must set the key, or the caller must prove with the seed

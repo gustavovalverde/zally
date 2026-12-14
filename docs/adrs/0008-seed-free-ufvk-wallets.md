@@ -31,7 +31,7 @@ librustzcash imports an account from a UFVK through `WalletWrite::import_account
 
 6. **Proof creation and signing have separate requirements.** The UFVK wallet proposes a PCZT and retains the original. An external signer matches its keys to spends without derivation paths and returns the signed copy. The wallet can combine, prove, extract, and submit an Orchard or Ironwood transaction without a seed. Proving checks mineability first (PCZT-10).
 
-   A fully proven Sapling bundle needs no further keys. If any Sapling spend or output lacks a proof, librustzcash rebuilds every proof in the bundle. Each spend then needs its own proof-generation key. A seeded wallet can supply missing keys for its own spends. A monitor keeps a mineable proposal's inputs locked while a trusted prover completes the bundle.
+   A fully proven Sapling bundle keeps its redactions. For an incomplete bundle, the prover checks the note material before asking for keys. A seed cannot restore missing note fields or a missing witness. If any Sapling spend or output lacks a proof, librustzcash rebuilds every proof in the bundle. Each spend then needs its own proof-generation key. A seeded wallet can supply missing keys for its own spends. A monitor keeps a mineable proposal's inputs locked while a trusted prover completes the bundle.
 
 7. **Storage support is opt-in.** `WalletStorage` gains `create_account_for_ufvk`, `find_account_for_ufvk`, and `recreate_with_ufvk_account` with default bodies that return `StorageError::OperationUnsupported`. A backend without UFVK support therefore refuses with `requires_operator` instead of silently succeeding.
 
@@ -50,4 +50,4 @@ librustzcash imports an account from a UFVK through `WalletWrite::import_account
 
 ## Revision history
 
-- 2026-12-14. Decisions 5 and 6 distinguish seed-free proving from signing and identify when a Sapling spend needs an external prover.
+- 2026-12-14. Decisions 5 and 6 distinguish seed-free proving from signing and define the checks before requesting a Sapling key.

@@ -91,7 +91,8 @@ impl Wallet {
     /// proofs require no spending key. If any Sapling spend or output lacks a proof,
     /// the prover rebuilds the entire Sapling bundle's proofs. Every Sapling spend
     /// then needs its proof-generation key, even one whose proof is present. The wallet
-    /// unseals its seed only when it needs to supply a missing key.
+    /// checks for the required note fields and witnesses before unsealing its seed to
+    /// supply missing keys. A fully proven Sapling bundle keeps its redactions.
     ///
     /// The returned PCZT remains unsigned unless it was already signed. For the local
     /// single-key path, call [`Wallet::prove_pczt`] and [`Wallet::sign_pczt`] before
