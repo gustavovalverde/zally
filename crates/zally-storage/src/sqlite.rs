@@ -33,6 +33,7 @@ use zally_core::{
 use zally_keys::{KeyDerivationError, SeedMaterial, Ufvk, derive_ufvk};
 use zcash_address::unified::Revision;
 use zcash_client_backend::data_api::chain::{ChainState, CommitmentTreeRoot};
+use zcash_client_backend::data_api::locking::LockError;
 use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_client_backend::data_api::wallet::{
     ConfirmationsPolicy, LockRequest, SpendingKeys,
@@ -66,7 +67,7 @@ use zcash_protocol::consensus::{NetworkUpgrade, Parameters as _};
 use zcash_protocol::memo::Memo;
 use zcash_protocol::value::{BalanceError, Zatoshis as UpstreamZatoshis};
 use zcash_protocol::{PoolType, ShieldedPool};
-use zcash_transparent::address::Script;
+use zcash_transparent::address::{Script, TransparentAddress};
 use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
 
 use crate::error::StorageError;
@@ -76,6 +77,8 @@ use crate::{
     AccountKind, ProposalRejectionKind, TransactionHistoryAnchor, TransactionHistoryContinuation,
     TransactionHistoryEntry, TransactionHistoryListing, TransactionHistoryPosition,
 };
+
+mod pczt_account_binding;
 
 type StorageClock = SystemClock;
 type StorageOsRng = rand::rand_core::UnwrapErr<SysRng>;
@@ -140,7 +143,7 @@ enum WalletDbState {
 }
 
 #[derive(Clone, Debug)]
-struct SaplingProvingParameterPaths {
+pub(crate) struct SaplingProvingParameterPaths {
     spend: PathBuf,
     output: PathBuf,
 }
@@ -193,33 +196,50 @@ impl SqliteOptions {
     }
 
     fn resolve_sapling_prover(&self) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
-        let paths = self
-            .sapling_proving_parameter_paths
-            .clone()
-            .or_else(|| {
-                zcash_proofs::default_params_folder().map(|directory| {
-                    SaplingProvingParameterPaths {
-                        spend: directory.join(zcash_proofs::SAPLING_SPEND_NAME),
-                        output: directory.join(zcash_proofs::SAPLING_OUTPUT_NAME),
-                    }
-                })
-            })
-            .ok_or(StorageError::ProverUnavailable)?;
-        let spend_bytes = validated_sapling_parameter_bytes(
-            &paths.spend,
-            SAPLING_SPEND_PARAMETER_SIZE_BYTES,
-            SAPLING_SPEND_PARAMETER_BLAKE2B_HEX,
-        )?;
-        let output_bytes = validated_sapling_parameter_bytes(
-            &paths.output,
-            SAPLING_OUTPUT_PARAMETER_SIZE_BYTES,
-            SAPLING_OUTPUT_PARAMETER_BLAKE2B_HEX,
-        )?;
-        Ok(zcash_proofs::prover::LocalTxProver::from_bytes(
-            &spend_bytes,
-            &output_bytes,
-        ))
+        resolve_sapling_prover(self.sapling_proving_parameter_paths.as_ref())
     }
+}
+
+/// Loads Sapling proving parameters from `configured_paths`, or from the platform-default
+/// parameter directory when none are configured, after checking each file's size and digest.
+pub(crate) fn resolve_sapling_prover(
+    configured_paths: Option<&SaplingProvingParameterPaths>,
+) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
+    let paths = configured_paths
+        .cloned()
+        .or_else(|| {
+            zcash_proofs::default_params_folder().map(|directory| SaplingProvingParameterPaths {
+                spend: directory.join(zcash_proofs::SAPLING_SPEND_NAME),
+                output: directory.join(zcash_proofs::SAPLING_OUTPUT_NAME),
+            })
+        })
+        .ok_or(StorageError::ProverUnavailable)?;
+    let spend_bytes = validated_sapling_parameter_bytes(
+        &paths.spend,
+        SAPLING_SPEND_PARAMETER_SIZE_BYTES,
+        SAPLING_SPEND_PARAMETER_BLAKE2B_HEX,
+    )?;
+    let output_bytes = validated_sapling_parameter_bytes(
+        &paths.output,
+        SAPLING_OUTPUT_PARAMETER_SIZE_BYTES,
+        SAPLING_OUTPUT_PARAMETER_BLAKE2B_HEX,
+    )?;
+    Ok(zcash_proofs::prover::LocalTxProver::from_bytes(
+        &spend_bytes,
+        &output_bytes,
+    ))
+}
+
+/// Runs [`resolve_sapling_prover`] on the Tokio blocking pool, so reading and checking about
+/// 50 MB of parameters does not stall an async runtime worker.
+pub(crate) async fn resolve_sapling_prover_on_blocking_pool(
+    configured_paths: Option<SaplingProvingParameterPaths>,
+) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
+    tokio::task::spawn_blocking(move || resolve_sapling_prover(configured_paths.as_ref()))
+        .await
+        .map_err(|join_error| StorageError::BlockingTaskFailed {
+            reason: join_error.to_string(),
+        })?
 }
 
 fn validated_sapling_parameter_bytes(
@@ -542,7 +562,8 @@ fn open_wallet_db_at(
             reason: e.to_string(),
         })?;
 
-    let ledger = open_extension_ledger(db_path)?;
+    let ledger = open_extension_ledger(&db, db_path, options.network)?;
+    fill_missing_pending_pczt_account(&db, &ledger, options.network)?;
 
     Ok((Box::new(db), Box::new(ledger)))
 }
@@ -573,6 +594,10 @@ const LEDGER_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS ext_zally_idempotenc
                  pool_code INTEGER NOT NULL,\
                  tx_id_bytes BLOB NOT NULL,\
                  output_index INTEGER NOT NULL,\
+                 lock_expiry_height INTEGER,\
+                 extracted_tx_id_bytes BLOB,\
+                 account_id BLOB,\
+                 account_uuid BLOB,\
                  PRIMARY KEY (lock_owner, pool_code, tx_id_bytes, output_index)\
              ); \
              CREATE TABLE IF NOT EXISTS ext_zally_pending_broadcast_inputs (\
@@ -628,7 +653,11 @@ const LEDGER_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS ext_zally_idempotenc
                  recorded_at_ms INTEGER NOT NULL\
              );";
 
-fn open_extension_ledger(db_path: &Path) -> Result<rusqlite::Connection, StorageError> {
+fn open_extension_ledger(
+    db: &Db,
+    db_path: &Path,
+    network: Network,
+) -> Result<rusqlite::Connection, StorageError> {
     let ledger = rusqlite::Connection::open(db_path).map_err(|e| StorageError::SqliteFailed {
         reason: format!("ledger connection open failed: {e}"),
         posture: FailurePosture::NotRetryable,
@@ -640,32 +669,397 @@ fn open_extension_ledger(db_path: &Path) -> Result<rusqlite::Connection, Storage
             posture: FailurePosture::NotRetryable,
         })?;
 
-    add_idempotency_unmineable_column(&ledger)?;
+    // A NULL value keeps every earlier key bound to its transaction.
+    add_missing_column(
+        &ledger,
+        "ext_zally_idempotency",
+        "unmineable_at_height",
+        "INTEGER",
+    )?;
+    add_missing_column(
+        &ledger,
+        "ext_zally_pending_pczt_inputs",
+        "lock_expiry_height",
+        "INTEGER",
+    )?;
+    // Each scan needs only active reservations, even in a long-lived payment ledger.
+    ledger.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_pending_pczt_expiry \
+         ON ext_zally_pending_pczt_inputs(lock_expiry_height)",
+    )?;
+    for column in ["account_id", "account_uuid"] {
+        add_missing_column(&ledger, "ext_zally_pending_pczt_inputs", column, "BLOB")?;
+    }
+    reserve_earlier_extracted_pczt_inputs(&ledger, db, network)?;
+    fill_missing_pending_pczt_lock_expiry(&ledger)?;
 
     Ok(ledger)
 }
 
-/// Adds `ext_zally_idempotency.unmineable_at_height` to a ledger created before it existed.
-/// A NULL value keeps every earlier key bound to its transaction.
-fn add_idempotency_unmineable_column(ledger: &rusqlite::Connection) -> Result<(), StorageError> {
-    let has_column: bool = ledger
+/// Adds `column` to a ledger `table` created before it existed. Earlier rows read NULL.
+fn add_missing_column(
+    ledger: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+    column_type: &str,
+) -> Result<(), StorageError> {
+    if !has_column(ledger, table, column)? {
+        ledger
+            .execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {column_type}"
+            ))
+            .map_err(|err| StorageError::MigrationFailed {
+                reason: format!("{table} column add failed: {err}"),
+            })?;
+    }
+    Ok(())
+}
+
+fn has_column(
+    ledger: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, StorageError> {
+    ledger
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('ext_zally_idempotency') \
-                            WHERE name = 'unmineable_at_height')",
-            [],
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
             |row| row.get(0),
         )
         .map_err(|err| StorageError::MigrationFailed {
-            reason: format!("ext_zally_idempotency column check failed: {err}"),
-        })?;
-    if !has_column {
+            reason: format!("{table} column check failed: {err}"),
+        })
+}
+
+/// Where `zcash_client_sqlite` records one pool's received outputs and the transactions that
+/// spend them.
+struct ReceivedOutputTable {
+    pool_code: i64,
+    table: &'static str,
+    index_column: &'static str,
+    spends_table: &'static str,
+    spends_output_column: &'static str,
+}
+
+/// The received-output tables for each pending PCZT pool code.
+const RECEIVED_OUTPUT_TABLES: [ReceivedOutputTable; 4] = [
+    ReceivedOutputTable {
+        pool_code: PENDING_PCZT_POOL_TRANSPARENT,
+        table: "transparent_received_outputs",
+        index_column: "output_index",
+        spends_table: "transparent_received_output_spends",
+        spends_output_column: "transparent_received_output_id",
+    },
+    ReceivedOutputTable {
+        pool_code: PENDING_PCZT_POOL_SAPLING,
+        table: "sapling_received_notes",
+        index_column: "output_index",
+        spends_table: "sapling_received_note_spends",
+        spends_output_column: "sapling_received_note_id",
+    },
+    ReceivedOutputTable {
+        pool_code: PENDING_PCZT_POOL_ORCHARD,
+        table: "orchard_received_notes",
+        index_column: "action_index",
+        spends_table: "orchard_received_note_spends",
+        spends_output_column: "orchard_received_note_id",
+    },
+    ReceivedOutputTable {
+        pool_code: PENDING_PCZT_POOL_IRONWOOD,
+        table: "ironwood_received_notes",
+        index_column: "action_index",
+        spends_table: "ironwood_received_note_spends",
+        spends_output_column: "ironwood_received_note_id",
+    },
+];
+
+/// Adds the extracted-transaction column, reserving the inputs of earlier PCZT extractions.
+///
+/// Earlier releases deleted an extracted PCZT's input rows and left its inputs to the stored
+/// transaction's spend records, which a rebuild discards. Each reservation covers exactly the
+/// outputs those records show an unmined transaction spending, under the lock owner its
+/// retained PCZT carries, through the transaction's expiry height. The column and the
+/// reservations commit together, so later opens never revisit retained PCZTs and a failure
+/// leaves the earlier layout for the next open to retry.
+///
+/// A reservation of an output the wallet's account received also records that account, so
+/// extraction after a rebuild can rebind a PCZT that names it. Only this database's spend
+/// records show which account spent the output, and a rebuild discards them.
+fn reserve_earlier_extracted_pczt_inputs(
+    ledger: &rusqlite::Connection,
+    db: &Db,
+    network: Network,
+) -> Result<(), StorageError> {
+    let reservation_failed = |err: rusqlite::Error| StorageError::MigrationFailed {
+        reason: format!("extracted PCZT input reservation failed: {err}"),
+    };
+    let transaction = ledger.unchecked_transaction().map_err(reservation_failed)?;
+    if has_column(
+        &transaction,
+        "ext_zally_pending_pczt_inputs",
+        "extracted_tx_id_bytes",
+    )? {
+        return Ok(());
+    }
+    transaction
+        .execute_batch(
+            "ALTER TABLE ext_zally_pending_pczt_inputs ADD COLUMN extracted_tx_id_bytes BLOB",
+        )
+        .map_err(reservation_failed)?;
+    let chain_tip_height = db.chain_height().map_err(|err| map_sqlite_error(&err))?;
+    let extractions = find_earlier_pczt_extractions(&transaction, chain_tip_height)?;
+    let account = if extractions.is_empty() {
+        None
+    } else {
+        find_account(db, network)?
+    };
+    for extraction in extractions {
+        reserve_stored_transaction_spends(
+            &transaction,
+            account,
+            extraction.lock_owner,
+            &extraction.tx_id_bytes,
+            extraction.lock_expiry_height,
+        )
+        .map_err(reservation_failed)?;
+    }
+    transaction.commit().map_err(reservation_failed)
+}
+
+/// Reserves for `lock_owner`, through `lock_expiry_height`, each wallet output the stored
+/// transaction `tx_id_bytes` spends, as `zcash_client_sqlite` records its spends.
+///
+/// A retry after a rebuild sees a different database UUID. Preserve the account that created
+/// the signed PCZT so the same bytes can be extracted again. Other owners keep their rows.
+fn reserve_stored_transaction_spends(
+    conn: &rusqlite::Connection,
+    account: Option<PendingPcztAccount>,
+    lock_owner: LockOwner,
+    tx_id_bytes: &[u8],
+    lock_expiry_height: zcash_protocol::consensus::BlockHeight,
+) -> Result<(), rusqlite::Error> {
+    let account_id = account.map(|account| *account.account_id.as_uuid().as_bytes());
+    let account_uuid = account.map(|account| *account.account_uuid.expose_uuid().as_bytes());
+    for received in RECEIVED_OUTPUT_TABLES {
+        let ReceivedOutputTable {
+            pool_code,
+            table,
+            index_column,
+            spends_table,
+            spends_output_column,
+        } = received;
+        conn.execute(
+            &format!(
+                "INSERT INTO ext_zally_pending_pczt_inputs \
+                     (lock_owner, pool_code, tx_id_bytes, output_index, \
+                      lock_expiry_height, extracted_tx_id_bytes, account_id, account_uuid) \
+                 SELECT ?1, ?2, funding.txid, received.{index_column}, ?3, spending.txid, \
+                     CASE WHEN owner.id IS NOT NULL THEN ?5 END, owner.uuid \
+                 FROM {spends_table} spend \
+                 JOIN transactions spending ON spending.id_tx = spend.transaction_id \
+                 JOIN {table} received ON received.id = spend.{spends_output_column} \
+                 JOIN transactions funding ON funding.id_tx = received.transaction_id \
+                 LEFT JOIN accounts owner \
+                     ON owner.id = received.account_id AND owner.uuid = ?6 \
+                 WHERE spending.txid = ?4 \
+                 ON CONFLICT (lock_owner, pool_code, tx_id_bytes, output_index) \
+                 DO UPDATE SET lock_expiry_height = excluded.lock_expiry_height, \
+                     extracted_tx_id_bytes = excluded.extracted_tx_id_bytes, \
+                     account_id = COALESCE(account_id, excluded.account_id), \
+                     account_uuid = COALESCE(account_uuid, excluded.account_uuid)"
+            ),
+            rusqlite::params![
+                lock_owner.as_bytes().as_slice(),
+                pool_code,
+                i64::from(u32::from(lock_expiry_height)),
+                tx_id_bytes,
+                account_id.as_ref().map(<[u8; 16]>::as_slice),
+                account_uuid.as_ref().map(<[u8; 16]>::as_slice),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// A transaction an earlier release extracted from a PCZT and has not seen mined.
+struct EarlierPcztExtraction {
+    tx_id_bytes: Vec<u8>,
+    lock_owner: LockOwner,
+    lock_expiry_height: zcash_protocol::consensus::BlockHeight,
+}
+
+/// Each stored, unmined transaction extracted from a retained Zally PCZT that a block above
+/// `chain_tip_height` can still include.
+///
+/// A retained PCZT without a Zally lock owner was not created by Zally and reserves nothing.
+/// One that does not parse, or whose effects do not hash to the transaction ID it is retained
+/// under, reserves nothing either.
+fn find_earlier_pczt_extractions(
+    conn: &rusqlite::Connection,
+    chain_tip_height: Option<zcash_protocol::consensus::BlockHeight>,
+) -> Result<Vec<EarlierPcztExtraction>, StorageError> {
+    let lookup_failed = |err: rusqlite::Error| StorageError::MigrationFailed {
+        reason: format!("retained PCZT lookup failed: {err}"),
+    };
+    let mut statement = conn
+        .prepare(
+            "SELECT retained.tx_id_bytes, retained.pczt_bytes \
+             FROM ext_zally_finalized_pczts retained \
+             JOIN transactions stored ON stored.txid = retained.tx_id_bytes \
+             WHERE stored.mined_height IS NULL",
+        )
+        .map_err(lookup_failed)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(lookup_failed)?;
+    let mut extractions = Vec::new();
+    let mut unverified_count = 0_usize;
+    for row in rows {
+        let (tx_id_bytes, pczt_bytes) = row.map_err(lookup_failed)?;
+        let Ok(pczt) = pczt::Pczt::parse(&pczt_bytes) else {
+            unverified_count += 1;
+            continue;
+        };
+        let lock_owner = match pending_pczt_lock_owner(&pczt) {
+            Ok(Some(lock_owner)) => lock_owner,
+            Ok(None) => continue,
+            Err(_) => {
+                unverified_count += 1;
+                continue;
+            }
+        };
+        let Some((_, expiry_height)) = pczt_transaction_identity(pczt)
+            .filter(|(tx_id, _)| tx_id.as_ref().as_slice() == tx_id_bytes)
+        else {
+            unverified_count += 1;
+            continue;
+        };
+        let lock_expiry_height = expiry_lock_height(expiry_height);
+        if chain_tip_height.is_none_or(|tip_height| lock_expiry_height > tip_height) {
+            extractions.push(EarlierPcztExtraction {
+                tx_id_bytes,
+                lock_owner,
+                lock_expiry_height,
+            });
+        }
+    }
+    if unverified_count > 0 {
+        tracing::warn!(
+            target: "zally::storage",
+            event = "retained_pczt_unverified",
+            unverified_count,
+            "retained PCZTs that do not produce their transactions reserve no inputs"
+        );
+    }
+    Ok(extractions)
+}
+
+/// ZIP 244 commits to the effects, including expiry, but excludes wallet metadata.
+fn pczt_transaction_identity(pczt: pczt::Pczt) -> Option<(zcash_protocol::TxId, u32)> {
+    let effects = pczt.into_effects().ok()?;
+    let tx_id = zcash_primitives::transaction::txid::to_txid(
+        effects.version(),
+        effects.consensus_branch_id(),
+        &effects.digest(zcash_primitives::transaction::txid::TxIdDigester),
+    )?;
+    Some((tx_id, u32::from(effects.expiry_height())))
+}
+
+/// Records the lock expiry of pending PCZT inputs whose rows predate that column, from the
+/// lock `zcash_client_sqlite` still holds for the same owner.
+///
+/// A row whose lock is already gone keeps no expiry, so nothing ever relocks its input.
+fn fill_missing_pending_pczt_lock_expiry(
+    ledger: &rusqlite::Connection,
+) -> Result<(), StorageError> {
+    for ReceivedOutputTable {
+        pool_code,
+        table,
+        index_column,
+        ..
+    } in RECEIVED_OUTPUT_TABLES
+    {
         ledger
-            .execute_batch(
-                "ALTER TABLE ext_zally_idempotency ADD COLUMN unmineable_at_height INTEGER",
+            .execute(
+                &format!(
+                    "UPDATE ext_zally_pending_pczt_inputs SET lock_expiry_height = ( \
+                         SELECT rn.lock_expiry_height FROM {table} rn \
+                         JOIN transactions t ON t.id_tx = rn.transaction_id \
+                         WHERE t.txid = ext_zally_pending_pczt_inputs.tx_id_bytes \
+                           AND rn.{index_column} = ext_zally_pending_pczt_inputs.output_index \
+                           AND rn.lock_owner = ext_zally_pending_pczt_inputs.lock_owner) \
+                     WHERE lock_expiry_height IS NULL AND pool_code = ?1"
+                ),
+                [pool_code],
             )
             .map_err(|err| StorageError::MigrationFailed {
-                reason: format!("ext_zally_idempotency column add failed: {err}"),
+                reason: format!("pending PCZT lock expiry fill failed: {err}"),
             })?;
+    }
+    Ok(())
+}
+
+/// Records the account of each pending PCZT owner whose rows predate the account columns,
+/// when the wallet still holds an input lock for that owner.
+///
+/// A lock this database holds shows that the owner's PCZT was created by its account. A
+/// rebuild discards the locks, so an owner whose lock is already gone keeps no account, and
+/// extraction never rebinds its PCZT to a rebuilt account.
+fn fill_missing_pending_pczt_account(
+    db: &Db,
+    ledger: &rusqlite::Connection,
+    network: Network,
+) -> Result<(), StorageError> {
+    let fill_failed = |err: rusqlite::Error| StorageError::MigrationFailed {
+        reason: format!("pending PCZT account fill failed: {err}"),
+    };
+    let has_unrecorded: bool = ledger
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM ext_zally_pending_pczt_inputs \
+                            WHERE account_uuid IS NULL AND extracted_tx_id_bytes IS NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(fill_failed)?;
+    if !has_unrecorded {
+        return Ok(());
+    }
+    let Some(PendingPcztAccount {
+        account_id,
+        account_uuid,
+    }) = find_account(db, network)?
+    else {
+        return Ok(());
+    };
+    for ReceivedOutputTable {
+        pool_code,
+        table,
+        index_column,
+        ..
+    } in RECEIVED_OUTPUT_TABLES
+    {
+        ledger
+            .execute(
+                &format!(
+                    "UPDATE ext_zally_pending_pczt_inputs SET account_id = ?2, account_uuid = ?3 \
+                     WHERE account_uuid IS NULL AND extracted_tx_id_bytes IS NULL AND lock_owner IN ( \
+                         SELECT p.lock_owner FROM ext_zally_pending_pczt_inputs p \
+                         JOIN transactions t ON t.txid = p.tx_id_bytes \
+                         JOIN {table} rn ON rn.transaction_id = t.id_tx \
+                           AND rn.{index_column} = p.output_index \
+                           AND rn.lock_owner = p.lock_owner \
+                         JOIN accounts a ON a.id = rn.account_id \
+                         WHERE p.pool_code = ?1 AND a.uuid = ?3)"
+                ),
+                rusqlite::params![
+                    pool_code,
+                    account_id.as_uuid().as_bytes().as_slice(),
+                    account_uuid.expose_uuid().as_bytes().as_slice(),
+                ],
+            )
+            .map_err(fill_failed)?;
     }
     Ok(())
 }
@@ -1329,7 +1723,8 @@ impl WalletStorage for Sqlite {
                 return Ok(());
             }
             let writer_lock = lock_database_writer(&options.db_path)?;
-            let (db, ledger) = open_wallet_db(options)?;
+            let (mut db, ledger) = open_wallet_db(options)?;
+            restore_pending_pczt_locks(&mut db, &ledger)?;
             *state = WalletDbState::Opened {
                 db,
                 ledger,
@@ -1465,12 +1860,6 @@ impl WalletStorage for Sqlite {
     ) -> Result<UnifiedAddress, StorageError> {
         let network = self.options.network;
 
-        // `AllAvailableKeys` resolves the request against the actual UFVK. P2PKH becomes
-        // `Require` for Zally UFVKs with a transparent component, which routes upstream
-        // into the gap-limit pre-generation path. The first call to this method
-        // on a fresh wallet returns a UA with a transparent receiver; subsequent calls
-        // fail with the gap-limit error until an on-chain transaction credits one of the
-        // reserved transparent addresses.
         self.with_db_mut(move |db| {
             let sqlite_uuid = resolve_account_uuid(db, network, account_id)?;
             let outcome = db
@@ -1513,9 +1902,9 @@ impl WalletStorage for Sqlite {
         min_scanned_height: Option<BlockHeight>,
         utxos: Vec<crate::wallet::TransparentUtxoRow>,
     ) -> Result<u64, StorageError> {
-        self.with_db_mut(move |db| {
+        self.with_db_mut_and_ledger(move |db, ledger| {
             ensure_scan_frontier_at_least(db, min_scanned_height)?;
-            put_transparent_utxo_rows(db, utxos)
+            put_transparent_utxo_rows(db, ledger, utxos)
         })
         .await
     }
@@ -1544,7 +1933,7 @@ impl WalletStorage for Sqlite {
                 utxos,
             } = unspent_set;
             let reported_tx_ids: HashSet<TxId> = utxos.iter().map(|utxo| utxo.tx_id).collect();
-            let recorded_count = put_transparent_utxo_rows(db, utxos)?;
+            let recorded_count = put_transparent_utxo_rows(db, ledger, utxos)?;
             let Some(chain_tip) = db.chain_height().map_err(|e| map_sqlite_error(&e))? else {
                 return Ok(crate::wallet::TransparentUnspentSetRecorded {
                     network,
@@ -1576,12 +1965,22 @@ impl WalletStorage for Sqlite {
         crate::wallet::StorageKind::Sqlite
     }
 
+    async fn resolve_sapling_prover(
+        &self,
+    ) -> Result<zcash_proofs::prover::LocalTxProver, StorageError> {
+        resolve_sapling_prover_on_blocking_pool(
+            self.options.sapling_proving_parameter_paths.clone(),
+        )
+        .await
+    }
+
     async fn scan_blocks(
         &self,
         request: crate::wallet::ScanRequest,
     ) -> Result<crate::wallet::ScanResult, StorageError> {
         let scan = PreparedScan::new(request, self.options.network)?;
-        self.with_db_mut(move |db| scan.run(db)).await
+        self.with_db_mut_and_ledger(move |db, ledger| scan.run(db, ledger))
+            .await
     }
 
     async fn scan_blocks_to_tip(
@@ -1594,7 +1993,7 @@ impl WalletStorage for Sqlite {
         self.with_db_mut_and_ledger(move |db, ledger| {
             update_upstream_chain_tip(db, chain_tips.visible)?;
             upsert_chain_tips(ledger, chain_tips)?;
-            scan.run(db)
+            scan.run(db, ledger)
         })
         .await
     }
@@ -2344,6 +2743,14 @@ impl WalletStorage for Sqlite {
                         zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
                     )
                     .map_err(|err| classify_proposal_build_error(&err))?;
+                    let inputs = proposal_input_refs(&proposal);
+                    let lock_expiry_height = extend_pczt_lock(
+                        db,
+                        &inputs,
+                        lock_owner,
+                        proposal.min_target_height().into(),
+                        *pczt.global().expiry_height(),
+                    )?;
                     let pczt = pczt::roles::updater::Updater::new(pczt)
                         .update_global_with(|mut global| {
                             global.set_proprietary(
@@ -2360,8 +2767,13 @@ impl WalletStorage for Sqlite {
                             })?;
                     record_pending_pczt_inputs(
                         ledger.as_ref(),
+                        PendingPcztAccount {
+                            account_id,
+                            account_uuid,
+                        },
                         lock_owner,
-                        &proposal_input_refs(&proposal),
+                        &inputs,
+                        lock_expiry_height,
                     )?;
                     Ok(pczt_bytes)
                 })();
@@ -2389,10 +2801,18 @@ impl WalletStorage for Sqlite {
             None
         };
 
-        self.dispatch(move |state, _options| match state {
+        self.dispatch(move |state, options| match state {
             WalletDbState::NotOpened => Err(StorageError::NotOpened),
             WalletDbState::Opened { db, ledger, .. } => {
                 let db = db.as_mut();
+                let (parsed, account) = match lock_owner {
+                    Some(lock_owner) => {
+                        let account = find_account(db, options.network)?;
+                        let parsed = pczt_for_extraction(ledger.as_ref(), account, lock_owner, parsed)?;
+                        (parsed, account)
+                    }
+                    None => (parsed, None),
+                };
                 let clock = storage_clock();
                 let mut rng = storage_os_rng();
                 let tx_id =
@@ -2428,6 +2848,7 @@ impl WalletStorage for Sqlite {
                         posture: FailurePosture::NotRetryable,
                     })?;
                 let tx_expiry_height = BlockHeight::from(u32::from(stored.expiry_height()));
+                let extraction = ledger.unchecked_transaction()?;
                 // PCZT extraction does not currently propagate transparent inputs through the
                 // envelope, so the operator pending-broadcast read model has no inputs to
                 // record. Upstream transaction storage still persists the spends and clears
@@ -2445,8 +2866,15 @@ impl WalletStorage for Sqlite {
                 }
                 record_finalized_pczt_bytes(ledger.as_ref(), prepared.tx_id, &pczt_bytes)?;
                 if let Some(lock_owner) = lock_owner {
-                    delete_pending_pczt_inputs(ledger.as_ref(), lock_owner)?;
+                    record_extracted_pczt_inputs(
+                        &extraction,
+                        account,
+                        lock_owner,
+                        prepared.tx_id,
+                        tx_expiry_height.as_u32(),
+                    )?;
                 }
+                extraction.commit()?;
                 Ok(prepared)
             }
         })
@@ -3714,10 +4142,21 @@ fn record_finalized_pczt_bytes(
     }
 }
 
+/// The account a pending PCZT was created for: its key identity and the
+/// `zcash_client_sqlite` account that held it then. A rebuild from the birthday keeps the
+/// first and replaces the second.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingPcztAccount {
+    account_id: AccountId,
+    account_uuid: AccountUuid,
+}
+
 fn record_pending_pczt_inputs(
     conn: &rusqlite::Connection,
+    account: PendingPcztAccount,
     lock_owner: LockOwner,
     inputs: &[OutputRef],
+    lock_expiry_height: zcash_protocol::consensus::BlockHeight,
 ) -> Result<(), StorageError> {
     let transaction = conn
         .unchecked_transaction()
@@ -3726,18 +4165,93 @@ fn record_pending_pczt_inputs(
         transaction
             .execute(
                 "INSERT INTO ext_zally_pending_pczt_inputs \
-                     (lock_owner, pool_code, tx_id_bytes, output_index) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                     (lock_owner, pool_code, tx_id_bytes, output_index, lock_expiry_height, \
+                      account_id, account_uuid) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
                     lock_owner.as_bytes().as_slice(),
                     pending_pczt_pool_code(input.pool()),
                     input.txid().as_ref().as_slice(),
                     i64::from(input.output_index()),
+                    i64::from(u32::from(lock_expiry_height)),
+                    account.account_id.as_uuid().as_bytes().as_slice(),
+                    account.account_uuid.expose_uuid().as_bytes().as_slice(),
                 ],
             )
             .map_err(|err| map_sqlite_error(&err))?;
     }
     transaction.commit().map_err(|err| map_sqlite_error(&err))
+}
+
+/// The account every input row of `lock_owner` records, or `None` when the owner has no
+/// rows, a row records no account, or the rows disagree.
+fn find_pending_pczt_account(
+    conn: &rusqlite::Connection,
+    lock_owner: LockOwner,
+) -> Result<Option<PendingPcztAccount>, StorageError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT DISTINCT account_id, account_uuid FROM ext_zally_pending_pczt_inputs \
+             WHERE lock_owner = ?1",
+        )
+        .map_err(|err| map_sqlite_error(&err))?;
+    let rows = statement
+        .query_map([lock_owner.as_bytes().as_slice()], |row| {
+            Ok((
+                row.get::<_, Option<Vec<u8>>>(0)?,
+                row.get::<_, Option<Vec<u8>>>(1)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_error(&err))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| map_row_decode_error(&err))?;
+    let [(Some(account_id), Some(account_uuid))] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let recorded_uuid = |column: &'static str, bytes: &[u8]| {
+        Uuid::from_slice(bytes).map_err(|_| StorageError::RowValueOutOfRange {
+            column,
+            raw: format!("{} bytes", bytes.len()),
+        })
+    };
+    Ok(Some(PendingPcztAccount {
+        account_id: AccountId::from_uuid(recorded_uuid(
+            "ext_zally_pending_pczt_inputs.account_id",
+            account_id,
+        )?),
+        account_uuid: AccountUuid::from_uuid(recorded_uuid(
+            "ext_zally_pending_pczt_inputs.account_uuid",
+            account_uuid,
+        )?),
+    }))
+}
+
+/// The PCZT upstream extraction stores for `lock_owner`'s PCZT.
+///
+/// A PCZT created before a rebuild from the birthday names the account the rebuild replaced.
+/// When the owner's rows record that account and the same key identity as the wallet's
+/// account, extraction stores a copy that names the wallet's account instead. Every other
+/// PCZT is extracted as given. The caller keeps the original bytes as disclosure source.
+fn pczt_for_extraction(
+    ledger: &rusqlite::Connection,
+    account: Option<PendingPcztAccount>,
+    lock_owner: LockOwner,
+    pczt: pczt::Pczt,
+) -> Result<pczt::Pczt, StorageError> {
+    let Some(recorded) = find_pending_pczt_account(ledger, lock_owner)? else {
+        return Ok(pczt);
+    };
+    let Some(PendingPcztAccount {
+        account_id,
+        account_uuid,
+    }) = account
+    else {
+        return Err(StorageError::AccountNotFound);
+    };
+    if recorded.account_id != account_id || recorded.account_uuid == account_uuid {
+        return Ok(pczt);
+    }
+    pczt_account_binding::rebind_pczt_account(pczt, recorded.account_uuid, account_uuid)
 }
 
 fn find_pending_pczt_inputs(
@@ -3748,7 +4262,7 @@ fn find_pending_pczt_inputs(
         .prepare(
             "SELECT pool_code, tx_id_bytes, output_index \
              FROM ext_zally_pending_pczt_inputs \
-             WHERE lock_owner = ?1 \
+             WHERE lock_owner = ?1 AND extracted_tx_id_bytes IS NULL \
              ORDER BY pool_code, tx_id_bytes, output_index",
         )
         .map_err(|err| map_sqlite_error(&err))?;
@@ -3765,25 +4279,211 @@ fn find_pending_pczt_inputs(
     for row in rows {
         let (pool_code, tx_id_bytes, output_index) =
             row.map_err(|err| map_row_decode_error(&err))?;
-        let tx_id_bytes: [u8; 32] =
-            tx_id_bytes
-                .try_into()
-                .map_err(|bytes: Vec<u8>| StorageError::RowValueOutOfRange {
-                    column: "ext_zally_pending_pczt_inputs.tx_id_bytes",
-                    raw: format!("{} bytes", bytes.len()),
-                })?;
-        let output_index =
-            u32::try_from(output_index).map_err(|_| StorageError::RowValueOutOfRange {
-                column: "ext_zally_pending_pczt_inputs.output_index",
-                raw: output_index.to_string(),
-            })?;
-        inputs.push(OutputRef::new(
-            zcash_protocol::TxId::from_bytes(tx_id_bytes),
-            pending_pczt_pool(pool_code)?,
-            output_index,
-        ));
+        inputs.push(pending_pczt_input(pool_code, tx_id_bytes, output_index)?);
     }
     Ok(inputs)
+}
+
+fn pending_pczt_input(
+    pool_code: i64,
+    tx_id_bytes: Vec<u8>,
+    output_index: i64,
+) -> Result<OutputRef, StorageError> {
+    let tx_id_bytes: [u8; 32] =
+        tx_id_bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| StorageError::RowValueOutOfRange {
+                column: "ext_zally_pending_pczt_inputs.tx_id_bytes",
+                raw: format!("{} bytes", bytes.len()),
+            })?;
+    let output_index =
+        u32::try_from(output_index).map_err(|_| StorageError::RowValueOutOfRange {
+            column: "ext_zally_pending_pczt_inputs.output_index",
+            raw: output_index.to_string(),
+        })?;
+    Ok(OutputRef::new(
+        zcash_protocol::TxId::from_bytes(tx_id_bytes),
+        pending_pczt_pool(pool_code)?,
+        output_index,
+    ))
+}
+
+/// One pending PCZT input whose recorded lock outlasts the chain tip.
+struct PendingPcztInputLock {
+    lock_owner: LockOwner,
+    input: OutputRef,
+    lock_expiry_height: zcash_protocol::consensus::BlockHeight,
+}
+
+/// Pending PCZT inputs whose locks end above `chain_tip_height`, latest lock expiry first.
+fn find_unexpired_pending_pczt_input_locks(
+    conn: &rusqlite::Connection,
+    chain_tip_height: zcash_protocol::consensus::BlockHeight,
+) -> Result<Vec<PendingPcztInputLock>, StorageError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT lock_owner, pool_code, tx_id_bytes, output_index, lock_expiry_height \
+             FROM ext_zally_pending_pczt_inputs \
+             WHERE lock_expiry_height > ?1 \
+             ORDER BY lock_expiry_height DESC",
+        )
+        .map_err(|err| map_sqlite_error(&err))?;
+    let rows = statement
+        .query_map([i64::from(u32::from(chain_tip_height))], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_error(&err))?;
+    let mut locks = Vec::new();
+    for row in rows {
+        let (owner_bytes, pool_code, tx_id_bytes, output_index, lock_expiry_height) =
+            row.map_err(|err| map_row_decode_error(&err))?;
+        let lock_expiry_height =
+            u32::try_from(lock_expiry_height).map_err(|_| StorageError::RowValueOutOfRange {
+                column: "ext_zally_pending_pczt_inputs.lock_expiry_height",
+                raw: lock_expiry_height.to_string(),
+            })?;
+        locks.push(PendingPcztInputLock {
+            lock_owner: pending_pczt_row_lock_owner(owner_bytes)?,
+            input: pending_pczt_input(pool_code, tx_id_bytes, output_index)?,
+            lock_expiry_height: lock_expiry_height.into(),
+        });
+    }
+    Ok(locks)
+}
+
+fn pending_pczt_row_lock_owner(owner_bytes: Vec<u8>) -> Result<LockOwner, StorageError> {
+    let owner_bytes: [u8; 32] =
+        owner_bytes
+            .try_into()
+            .map_err(|bytes: Vec<u8>| StorageError::RowValueOutOfRange {
+                column: "ext_zally_pending_pczt_inputs.lock_owner",
+                raw: format!("{} bytes", bytes.len()),
+            })?;
+    Ok(LockOwner::new(owner_bytes))
+}
+
+/// One pending PCZT input whose output a mined transaction spends.
+struct SpentPendingPcztInput {
+    lock_owner: LockOwner,
+    input: OutputRef,
+    /// Whether `lock_owner` still holds the lock on the output.
+    is_lock_held: bool,
+}
+
+/// Pending PCZT inputs whose locks end above `chain_tip_height` and whose outputs a mined
+/// transaction spends, whichever transaction that is.
+fn find_pending_pczt_inputs_spent_on_chain(
+    conn: &rusqlite::Connection,
+    chain_tip_height: zcash_protocol::consensus::BlockHeight,
+) -> Result<Vec<SpentPendingPcztInput>, StorageError> {
+    let mut spent = Vec::new();
+    for ReceivedOutputTable {
+        pool_code,
+        table,
+        index_column,
+        spends_table,
+        spends_output_column,
+    } in RECEIVED_OUTPUT_TABLES
+    {
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT pending.lock_owner, pending.tx_id_bytes, pending.output_index, \
+                     received.lock_owner IS pending.lock_owner \
+                 FROM ext_zally_pending_pczt_inputs pending \
+                 JOIN transactions funding ON funding.txid = pending.tx_id_bytes \
+                 JOIN {table} received ON received.transaction_id = funding.id_tx \
+                     AND received.{index_column} = pending.output_index \
+                 WHERE pending.pool_code = ?1 AND pending.lock_expiry_height > ?2 \
+                   AND EXISTS (SELECT 1 FROM {spends_table} spend \
+                       JOIN transactions spending ON spending.id_tx = spend.transaction_id \
+                       WHERE spend.{spends_output_column} = received.id \
+                         AND spending.mined_height IS NOT NULL)"
+            ))
+            .map_err(|err| map_sqlite_error(&err))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![pool_code, i64::from(u32::from(chain_tip_height))],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .map_err(|err| map_sqlite_error(&err))?;
+        for row in rows {
+            let (owner_bytes, tx_id_bytes, output_index, is_lock_held) =
+                row.map_err(|err| map_row_decode_error(&err))?;
+            spent.push(SpentPendingPcztInput {
+                lock_owner: pending_pczt_row_lock_owner(owner_bytes)?,
+                input: pending_pczt_input(pool_code, tx_id_bytes, output_index)?,
+                is_lock_held,
+            });
+        }
+    }
+    Ok(spent)
+}
+
+/// Locks each pending PCZT input through the end of its recorded lock, so a rebuilt wallet
+/// keeps the inputs out of other proposals for as long as the prior one did.
+///
+/// SQLite holds one lock per output. When reservations overlap, the latest expiry
+/// takes a free slot. Keep existing locks and retry undiscovered outputs on later scans.
+/// A mined spend releases the lock, but its ledger row survives in case a reorg
+/// makes the input spendable again.
+fn restore_pending_pczt_locks(
+    db: &mut Db,
+    ledger: &rusqlite::Connection,
+) -> Result<(), StorageError> {
+    let Some(chain_tip_height) = db.chain_height().map_err(|err| map_sqlite_error(&err))? else {
+        return Ok(());
+    };
+    let pending = find_unexpired_pending_pczt_input_locks(ledger, chain_tip_height)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for spent in find_pending_pczt_inputs_spent_on_chain(ledger, chain_tip_height)? {
+        if spent.is_lock_held {
+            db.unlock_output(&spent.input, spent.lock_owner)
+                .map_err(|err| map_sqlite_error(&err))?;
+        }
+        seen.insert(spent.input);
+    }
+    for account in db.get_account_ids().map_err(|err| map_sqlite_error(&err))? {
+        seen.extend(
+            db.get_locked_outputs(account)
+                .map_err(|err| map_sqlite_error(&err))?,
+        );
+    }
+    for lock in pending {
+        if !seen.insert(lock.input) {
+            continue;
+        }
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "the error is non_exhaustive; variants without a typed kind fail the restore"
+        )]
+        match db.lock_outputs(&[lock.input], lock.lock_owner, lock.lock_expiry_height) {
+            Ok(_) | Err(LockError::LockFailure(_)) => {}
+            Err(LockError::Storage(err)) => return Err(map_sqlite_error(&err)),
+            Err(other) => {
+                return Err(StorageError::SqliteFailed {
+                    reason: format!("restoring a pending PCZT input lock failed: {other:?}"),
+                    posture: FailurePosture::NotRetryable,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn delete_pending_pczt_inputs(
@@ -3791,13 +4491,53 @@ fn delete_pending_pczt_inputs(
     lock_owner: LockOwner,
 ) -> Result<(), StorageError> {
     conn.execute(
-        "DELETE FROM ext_zally_pending_pczt_inputs WHERE lock_owner = ?1",
+        "DELETE FROM ext_zally_pending_pczt_inputs \
+         WHERE lock_owner = ?1 AND extracted_tx_id_bytes IS NULL",
         [lock_owner.as_bytes().as_slice()],
     )
     .map(|_| ())
     .map_err(|err| map_sqlite_error(&err))
 }
 
+/// Turns the inputs reserved for a PCZT into the reservation of its extracted transaction,
+/// through the transaction's expiry height.
+///
+/// The wallet's record of the transaction's spends keeps the inputs out of other proposals
+/// while the transaction can be mined, and a rebuild discards that record. The reservation
+/// stands in for it after a rebuild, and abandoning a copy of the PCZT leaves it in place.
+/// It also covers every output that record shows the transaction spending, so a PCZT whose
+/// own reservation was released before extraction still reserves its inputs.
+fn record_extracted_pczt_inputs(
+    conn: &rusqlite::Connection,
+    account: Option<PendingPcztAccount>,
+    lock_owner: LockOwner,
+    tx_id: TxId,
+    tx_expiry_height: u32,
+) -> Result<(), StorageError> {
+    let lock_expiry_height = expiry_lock_height(tx_expiry_height);
+    conn.execute(
+        "UPDATE ext_zally_pending_pczt_inputs \
+         SET extracted_tx_id_bytes = ?2, lock_expiry_height = ?3 \
+         WHERE lock_owner = ?1",
+        rusqlite::params![
+            lock_owner.as_bytes().as_slice(),
+            tx_id.as_bytes().as_slice(),
+            i64::from(u32::from(lock_expiry_height)),
+        ],
+    )
+    .map_err(|err| map_sqlite_error(&err))?;
+    reserve_stored_transaction_spends(
+        conn,
+        account,
+        lock_owner,
+        tx_id.as_bytes(),
+        lock_expiry_height,
+    )
+    .map_err(|err| map_sqlite_error(&err))
+}
+
+/// Releasing one owner can uncover an extracted payment that needs the same input.
+/// Restore its lock before another proposal can select the output.
 fn release_pending_pczt_inputs(
     db: &mut Db,
     conn: &rusqlite::Connection,
@@ -3807,7 +4547,8 @@ fn release_pending_pczt_inputs(
         db.unlock_output(&input, lock_owner)
             .map_err(|err| map_sqlite_error(&err))?;
     }
-    delete_pending_pczt_inputs(conn, lock_owner)
+    delete_pending_pczt_inputs(conn, lock_owner)?;
+    restore_pending_pczt_locks(db, conn)
 }
 
 const PENDING_PCZT_POOL_TRANSPARENT: i64 = 0;
@@ -4900,6 +5641,30 @@ struct InMemoryBlockSource {
     blocks: Vec<UpstreamCompactBlock>,
 }
 
+impl InMemoryBlockSource {
+    fn has_transparent_outputs(&self) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.vtx)
+            .any(|tx| !tx.vout.is_empty())
+    }
+
+    fn list_transparent_recipients(&self) -> HashSet<TransparentAddress> {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.vtx)
+            .flat_map(|transaction| &transaction.vout)
+            .filter_map(|output| output.to_txout().ok())
+            .filter_map(|output| {
+                output
+                    .script_kind()
+                    .as_ref()
+                    .and_then(TransparentAddress::from_script_kind)
+            })
+            .collect()
+    }
+}
+
 impl zcash_client_backend::data_api::chain::BlockSource for InMemoryBlockSource {
     type Error = std::convert::Infallible;
 
@@ -5131,6 +5896,18 @@ fn resolve_account(db: &Db, network: Network) -> Result<(AccountId, AccountUuid)
         .map_err(|e| map_sqlite_error(&e))?
         .ok_or(StorageError::AccountNotFound)?;
     Ok((deterministic_account_id(network, &account)?, account_uuid))
+}
+
+/// The wallet's single account, or `None` before the wallet creates it.
+fn find_account(db: &Db, network: Network) -> Result<Option<PendingPcztAccount>, StorageError> {
+    match resolve_account(db, network) {
+        Ok((account_id, account_uuid)) => Ok(Some(PendingPcztAccount {
+            account_id,
+            account_uuid,
+        })),
+        Err(StorageError::AccountNotFound) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Resolves `requested` to the backing sqlite [`AccountUuid`], failing with
@@ -5690,6 +6467,51 @@ fn proposal_input_refs<FeeRuleT, NoteRefT>(
                 }))
         })
         .collect()
+}
+
+/// Returns the last height the inputs stay locked through.
+///
+/// Same-owner locking updates the expiry without making the inputs selectable in between.
+fn extend_pczt_lock(
+    db: &mut Db,
+    inputs: &[OutputRef],
+    lock_owner: LockOwner,
+    target_height: zcash_protocol::consensus::BlockHeight,
+    pczt_expiry_height: u32,
+) -> Result<zcash_protocol::consensus::BlockHeight, StorageError> {
+    let lock_expiry_height = expiry_lock_height(pczt_expiry_height);
+    let proposal_lock_expiry_height = target_height + PROPOSAL_INPUT_LOCK_BLOCKS;
+    if lock_expiry_height <= proposal_lock_expiry_height {
+        return Ok(proposal_lock_expiry_height);
+    }
+    db.lock_outputs(inputs, lock_owner, lock_expiry_height)
+        .map(|_| lock_expiry_height)
+        .map_err(|err| {
+            #[allow(
+                clippy::wildcard_enum_match_arm,
+                reason = "the error is non_exhaustive; variants without a typed kind are Other"
+            )]
+            match err {
+                LockError::LockFailure(_) => StorageError::ProposalRejected {
+                    kind: ProposalRejectionKind::InputsLocked,
+                    reason: "another owner holds a selected PCZT input".to_owned(),
+                },
+                LockError::Storage(err) => map_sqlite_error(&err),
+                other => StorageError::ProposalRejected {
+                    kind: ProposalRejectionKind::Other,
+                    reason: format!("extending the PCZT input lock failed: {other:?}"),
+                },
+            }
+        })
+}
+
+/// The last height a lock must cover so a transaction expiring at `expiry_height` can never be
+/// mined after it ends. Upstream locks use inclusive heights, and zero disables expiry.
+fn expiry_lock_height(expiry_height: u32) -> zcash_protocol::consensus::BlockHeight {
+    zcash_protocol::consensus::BlockHeight::from(match expiry_height {
+        0 => u32::MAX,
+        height => height,
+    })
 }
 
 fn release_proposal_inputs_after_failure<T, FeeRuleT, NoteRefT>(
@@ -6339,11 +7161,14 @@ fn ensure_scan_frontier_at_least(
     Ok(())
 }
 
+/// Records `utxos`, then relocks the pending PCZT inputs among them within the same actor
+/// step, so no proposal can select a rediscovered input in between.
 fn put_transparent_utxo_rows(
     db: &mut Db,
+    ledger: &rusqlite::Connection,
     utxos: Vec<crate::wallet::TransparentUtxoRow>,
 ) -> Result<u64, StorageError> {
-    db.transactionally(|wdb| {
+    let recorded_count = db.transactionally(|wdb| {
         let mut recorded_count = 0_u64;
         for utxo in utxos {
             let output = transparent_utxo_row_to_output(utxo)?;
@@ -6351,8 +7176,12 @@ fn put_transparent_utxo_rows(
                 .map_err(|e| map_sqlite_error(&e))?;
             recorded_count = recorded_count.saturating_add(1);
         }
-        Ok(recorded_count)
-    })
+        Ok::<_, StorageError>(recorded_count)
+    })?;
+    if recorded_count > 0 {
+        restore_pending_pczt_locks(db, ledger)?;
+    }
+    Ok(recorded_count)
 }
 
 /// Retirement candidates: outputs recorded at script `?1`, mined at or below `?2`.
@@ -6515,24 +7344,62 @@ impl PreparedScan {
         })
     }
 
-    fn run(self, db: &mut Db) -> Result<crate::wallet::ScanResult, StorageError> {
-        zcash_client_backend::data_api::chain::scan_cached_blocks(
-            &self.params,
-            &self.source,
-            db,
-            self.from_height,
-            &self.from_state,
-            self.limit,
-        )
-        .map_err(|err| map_scan_error(&err))
-        .map(|summary| {
-            let scanned_to_u32 = u32::from(summary.scanned_range().end.saturating_sub(1));
-            crate::wallet::ScanResult {
-                scanned_to_height: BlockHeight::from(scanned_to_u32),
-                block_count: self.block_count,
+    /// The scanner snapshots the transparent receivers at the start of a pass. Repeat
+    /// only when the expanded window includes another recipient paid in these blocks.
+    /// Each repeat therefore covers at least one previously unknown recipient.
+    fn run(
+        self,
+        db: &mut Db,
+        ledger: &rusqlite::Connection,
+    ) -> Result<crate::wallet::ScanResult, StorageError> {
+        let summary = db.transactionally(|wdb| {
+            let mut known_receivers = self
+                .source
+                .has_transparent_outputs()
+                .then(|| list_transparent_receiver_addresses(wdb))
+                .transpose()?;
+            let mut batch_recipients = None;
+            loop {
+                let summary = zcash_client_backend::data_api::chain::scan_cached_blocks(
+                    &self.params,
+                    &self.source,
+                    wdb,
+                    self.from_height,
+                    &self.from_state,
+                    self.limit,
+                )
+                .map_err(|err| map_scan_error(&err))?;
+                let Some(known) = known_receivers.as_mut() else {
+                    return Ok::<_, StorageError>(summary);
+                };
+                let receivers = list_transparent_receiver_addresses(wdb)?;
+                let has_another_recipient = receivers.difference(known).any(|receiver| {
+                    batch_recipients
+                        .get_or_insert_with(|| self.source.list_transparent_recipients())
+                        .contains(receiver)
+                });
+                if !has_another_recipient {
+                    return Ok(summary);
+                }
+                known.extend(receivers);
             }
+        })?;
+        restore_pending_pczt_locks(db, ledger)?;
+        let scanned_to_u32 = u32::from(summary.scanned_range().end.saturating_sub(1));
+        Ok(crate::wallet::ScanResult {
+            scanned_to_height: BlockHeight::from(scanned_to_u32),
+            block_count: self.block_count,
         })
     }
+}
+
+fn list_transparent_receiver_addresses(
+    wallet: &impl WalletRead<Error = SqliteClientError>,
+) -> Result<HashSet<TransparentAddress>, StorageError> {
+    wallet
+        .get_transparent_receiver_accounts()
+        .map(|receivers| receivers.into_keys().collect())
+        .map_err(|err| map_sqlite_error(&err))
 }
 
 fn update_upstream_chain_tip(db: &mut Db, tip_height: BlockHeight) -> Result<(), StorageError> {
@@ -6973,6 +7840,81 @@ mod tests {
         Ok(ledger)
     }
 
+    /// A ledger beside the parts of the `zcash_client_sqlite` tables that record which received
+    /// outputs each stored transaction spends.
+    fn ledger_with_spend_records_in_memory() -> Result<rusqlite::Connection, rusqlite::Error> {
+        let ledger = ledger_in_memory()?;
+        ledger.execute_batch(
+            "CREATE TABLE transactions (id_tx INTEGER PRIMARY KEY, txid BLOB NOT NULL UNIQUE);
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE)",
+        )?;
+        for received in RECEIVED_OUTPUT_TABLES {
+            let ReceivedOutputTable {
+                table,
+                index_column,
+                spends_table,
+                spends_output_column,
+                ..
+            } = received;
+            ledger.execute_batch(&format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, account_id INTEGER DEFAULT 1, \
+                     transaction_id INTEGER NOT NULL, {index_column} INTEGER NOT NULL); \
+                 CREATE TABLE {spends_table} ({spends_output_column} INTEGER NOT NULL, \
+                     transaction_id INTEGER NOT NULL)"
+            ))?;
+        }
+        Ok(ledger)
+    }
+
+    /// Records, as `zcash_client_sqlite` does, that the stored transaction `spending_tx_id`
+    /// spends the wallet's received output `spent`.
+    fn record_wallet_spend(
+        conn: &rusqlite::Connection,
+        spent: &OutputRef,
+        spending_tx_id: TxId,
+    ) -> Result<(), rusqlite::Error> {
+        let ReceivedOutputTable {
+            table,
+            index_column,
+            spends_table,
+            spends_output_column,
+            ..
+        } = RECEIVED_OUTPUT_TABLES
+            .into_iter()
+            .find(|received| received.pool_code == pending_pczt_pool_code(spent.pool()))
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        for tx_id_bytes in [
+            spent.txid().as_ref().as_slice(),
+            spending_tx_id.as_bytes().as_slice(),
+        ] {
+            conn.execute(
+                "INSERT OR IGNORE INTO transactions (txid) VALUES (?1)",
+                [tx_id_bytes],
+            )?;
+        }
+        conn.execute(
+            &format!(
+                "INSERT INTO {table} (transaction_id, {index_column}) \
+                 SELECT id_tx, ?2 FROM transactions WHERE txid = ?1"
+            ),
+            rusqlite::params![
+                spent.txid().as_ref().as_slice(),
+                i64::from(spent.output_index())
+            ],
+        )?;
+        conn.execute(
+            &format!(
+                "INSERT INTO {spends_table} ({spends_output_column}, transaction_id) \
+                 SELECT ?1, id_tx FROM transactions WHERE txid = ?2"
+            ),
+            rusqlite::params![
+                conn.last_insert_rowid(),
+                spending_tx_id.as_bytes().as_slice()
+            ],
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn text_memo_indices_are_ambiguous_across_shielded_pools() -> Result<(), StorageError> {
         let tx_id = TxId::from_bytes([0; 32]);
@@ -7311,8 +8253,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn corrupt_explicit_sapling_parameters_return_typed_error() -> Result<(), std::io::Error> {
+    #[tokio::test(flavor = "current_thread")]
+    async fn corrupt_explicit_sapling_parameters_return_typed_error() -> Result<(), std::io::Error>
+    {
         let directory = tempfile::TempDir::new()?;
         let spend = directory.path().join(zcash_proofs::SAPLING_SPEND_NAME);
         let output = directory.path().join(zcash_proofs::SAPLING_OUTPUT_NAME);
@@ -7324,6 +8267,10 @@ mod tests {
 
         assert!(matches!(
             options.resolve_sapling_prover(),
+            Err(StorageError::ProverUnavailable)
+        ));
+        assert!(matches!(
+            WalletStorage::resolve_sapling_prover(&Sqlite::new(options)).await,
             Err(StorageError::ProverUnavailable)
         ));
         Ok(())
@@ -7659,17 +8606,7 @@ mod tests {
 
     #[test]
     fn pending_pczt_input_rows_round_trip_every_pool() -> Result<(), StorageError> {
-        let conn = rusqlite::Connection::open_in_memory().map_err(|err| map_sqlite_error(&err))?;
-        conn.execute_batch(
-            "CREATE TABLE ext_zally_pending_pczt_inputs (\
-                 lock_owner BLOB NOT NULL,\
-                 pool_code INTEGER NOT NULL,\
-                 tx_id_bytes BLOB NOT NULL,\
-                 output_index INTEGER NOT NULL,\
-                 PRIMARY KEY (lock_owner, pool_code, tx_id_bytes, output_index)\
-             );",
-        )
-        .map_err(|err| map_sqlite_error(&err))?;
+        let conn = ledger_in_memory().map_err(|err| map_sqlite_error(&err))?;
         let lock_owner = LockOwner::new([0x72; 32]);
         let inputs = [
             PoolType::Transparent,
@@ -7688,14 +8625,303 @@ mod tests {
         })
         .collect::<Vec<_>>();
 
-        record_pending_pczt_inputs(&conn, lock_owner, &inputs)?;
+        let lock_expiry_height = zcash_protocol::consensus::BlockHeight::from(150);
+        record_pending_pczt_inputs(
+            &conn,
+            pending_pczt_account(0x51),
+            lock_owner,
+            &inputs,
+            lock_expiry_height,
+        )?;
         assert_eq!(find_pending_pczt_inputs(&conn, lock_owner)?, inputs);
+        assert_eq!(
+            find_pending_pczt_account(&conn, lock_owner)?,
+            Some(pending_pczt_account(0x51))
+        );
+        let unexpired_locks = |tip_height: u32| {
+            find_unexpired_pending_pczt_input_locks(&conn, tip_height.into()).map(|locks| {
+                locks
+                    .into_iter()
+                    .map(|lock| {
+                        (
+                            lock.lock_owner,
+                            lock.input,
+                            u32::from(lock.lock_expiry_height),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            unexpired_locks(149)?,
+            inputs
+                .iter()
+                .map(|input| (lock_owner, *input, 150))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(unexpired_locks(150)?, []);
         delete_pending_pczt_inputs(&conn, lock_owner)?;
         assert_eq!(
             find_pending_pczt_inputs(&conn, lock_owner)?,
             [] as [zcash_client_backend::wallet::OutputRef; 0]
         );
+        assert_eq!(find_pending_pczt_account(&conn, lock_owner)?, None);
         Ok(())
+    }
+
+    #[test]
+    fn a_pending_pczt_owner_without_one_recorded_account_has_none() -> Result<(), StorageError> {
+        let conn = ledger_in_memory().map_err(|err| map_sqlite_error(&err))?;
+        let input = |output_index| {
+            OutputRef::new(
+                zcash_protocol::TxId::from_bytes([0x43; 32]),
+                PoolType::Shielded(ShieldedPool::Ironwood),
+                output_index,
+            )
+        };
+        let disagreeing = LockOwner::new([0x04; 32]);
+        record_pending_pczt_inputs(
+            &conn,
+            pending_pczt_account(0x51),
+            disagreeing,
+            &[input(0)],
+            150.into(),
+        )?;
+        record_pending_pczt_inputs(
+            &conn,
+            pending_pczt_account(0x52),
+            disagreeing,
+            &[input(1)],
+            150.into(),
+        )?;
+        let unrecorded = LockOwner::new([0x05; 32]);
+        conn.execute(
+            "INSERT INTO ext_zally_pending_pczt_inputs \
+                 (lock_owner, pool_code, tx_id_bytes, output_index) \
+             VALUES (?1, ?2, ?3, 0)",
+            rusqlite::params![
+                unrecorded.as_bytes().as_slice(),
+                PENDING_PCZT_POOL_IRONWOOD,
+                [0x43_u8; 32].as_slice()
+            ],
+        )
+        .map_err(|err| map_sqlite_error(&err))?;
+
+        assert_eq!(find_pending_pczt_account(&conn, disagreeing)?, None);
+        assert_eq!(find_pending_pczt_account(&conn, unrecorded)?, None);
+        Ok(())
+    }
+
+    fn pending_pczt_account(byte: u8) -> PendingPcztAccount {
+        PendingPcztAccount {
+            account_id: AccountId::from_uuid(Uuid::from_bytes([byte; 16])),
+            account_uuid: AccountUuid::from_uuid(Uuid::from_bytes([byte.wrapping_add(1); 16])),
+        }
+    }
+
+    #[test]
+    fn unexpired_pending_pczt_locks_list_the_latest_holder_first_and_skip_unrecorded_expiry()
+    -> Result<(), StorageError> {
+        let conn = ledger_in_memory().map_err(|err| map_sqlite_error(&err))?;
+        let input = OutputRef::new(
+            zcash_protocol::TxId::from_bytes([0x41; 32]),
+            PoolType::Shielded(ShieldedPool::Orchard),
+            0,
+        );
+        let earlier_owner = LockOwner::new([0x01; 32]);
+        let later_owner = LockOwner::new([0x02; 32]);
+        let account = pending_pczt_account(0x51);
+        record_pending_pczt_inputs(&conn, account, earlier_owner, &[input], 150.into())?;
+        record_pending_pczt_inputs(&conn, account, later_owner, &[input], u32::MAX.into())?;
+        conn.execute(
+            "INSERT INTO ext_zally_pending_pczt_inputs \
+                 (lock_owner, pool_code, tx_id_bytes, output_index) \
+             VALUES (?1, ?2, ?3, 0)",
+            rusqlite::params![
+                [0x03_u8; 32].as_slice(),
+                PENDING_PCZT_POOL_ORCHARD,
+                [0x41_u8; 32].as_slice()
+            ],
+        )
+        .map_err(|err| map_sqlite_error(&err))?;
+
+        let owners = find_unexpired_pending_pczt_input_locks(&conn, 10.into())?
+            .into_iter()
+            .map(|lock| lock.lock_owner)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            owners,
+            [later_owner, earlier_owner],
+            "the latest expiry comes first, and a row without one is never relocked"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extracted_pczt_inputs_stay_reserved_through_the_transaction_expiry()
+    -> Result<(), StorageError> {
+        let conn = ledger_with_spend_records_in_memory().map_err(|err| map_sqlite_error(&err))?;
+        let sapling_input = |byte: u8| {
+            OutputRef::new(
+                zcash_protocol::TxId::from_bytes([byte; 32]),
+                PoolType::Shielded(ShieldedPool::Sapling),
+                0,
+            )
+        };
+        let expiring_owner = LockOwner::new([0x05; 32]);
+        let never_expiring_owner = LockOwner::new([0x06; 32]);
+        let account = pending_pczt_account(0x51);
+        record_pending_pczt_inputs(
+            &conn,
+            account,
+            expiring_owner,
+            &[sapling_input(0x51)],
+            200.into(),
+        )?;
+        record_pending_pczt_inputs(
+            &conn,
+            account,
+            never_expiring_owner,
+            &[sapling_input(0x52)],
+            200.into(),
+        )?;
+        record_extracted_pczt_inputs(
+            &conn,
+            None,
+            expiring_owner,
+            TxId::from_bytes([0x61; 32]),
+            150,
+        )?;
+        record_extracted_pczt_inputs(
+            &conn,
+            None,
+            never_expiring_owner,
+            TxId::from_bytes([0x62; 32]),
+            0,
+        )?;
+
+        for owner in [expiring_owner, never_expiring_owner] {
+            assert_eq!(
+                find_pending_pczt_inputs(&conn, owner)?,
+                [] as [OutputRef; 0],
+                "abandonment finds no input of an extracted PCZT to release"
+            );
+            delete_pending_pczt_inputs(&conn, owner)?;
+        }
+        let unexpired_locks = |tip_height: u32| {
+            find_unexpired_pending_pczt_input_locks(&conn, tip_height.into()).map(|locks| {
+                locks
+                    .into_iter()
+                    .map(|lock| (lock.lock_owner, u32::from(lock.lock_expiry_height)))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            unexpired_locks(149)?,
+            [(never_expiring_owner, u32::MAX), (expiring_owner, 150)],
+            "each reservation outlives abandonment and ends at its transaction's expiry"
+        );
+        assert_eq!(unexpired_locks(150)?, [(never_expiring_owner, u32::MAX)]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_extraction_after_abandonment_reserves_the_outputs_its_transaction_spends()
+    -> Result<(), StorageError> {
+        let conn = ledger_with_spend_records_in_memory().map_err(|err| map_sqlite_error(&err))?;
+        let account = pending_pczt_account(0x54);
+        conn.execute(
+            "INSERT INTO accounts (id, uuid) VALUES (1, ?1)",
+            [account.account_uuid.expose_uuid().as_bytes().as_slice()],
+        )
+        .map_err(|err| map_sqlite_error(&err))?;
+        let output = |pool, byte: u8, output_index| {
+            OutputRef::new(
+                zcash_protocol::TxId::from_bytes([byte; 32]),
+                pool,
+                output_index,
+            )
+        };
+        let sapling_input = output(PoolType::Shielded(ShieldedPool::Sapling), 0x41, 0);
+        let orchard_input = output(PoolType::Shielded(ShieldedPool::Orchard), 0x41, 1);
+        let transparent_input = output(PoolType::Transparent, 0x42, 0);
+        let unspent_output = output(PoolType::Shielded(ShieldedPool::Sapling), 0x43, 0);
+        let expiring_tx_id = TxId::from_bytes([0x61; 32]);
+        let never_expiring_tx_id = TxId::from_bytes([0x62; 32]);
+        let spendless_tx_id = TxId::from_bytes([0x63; 32]);
+        for (spent, spending_tx_id) in [
+            (sapling_input, expiring_tx_id),
+            (orchard_input, expiring_tx_id),
+            (transparent_input, never_expiring_tx_id),
+        ] {
+            record_wallet_spend(&conn, &spent, spending_tx_id)
+                .map_err(|err| map_sqlite_error(&err))?;
+        }
+        let abandoned_owner = LockOwner::new([0x07; 32]);
+        let never_expiring_owner = LockOwner::new([0x08; 32]);
+        let spendless_owner = LockOwner::new([0x09; 32]);
+        let later_owner = LockOwner::new([0x0a; 32]);
+        for (owner, inputs) in [
+            (abandoned_owner, &[sapling_input, orchard_input][..]),
+            (spendless_owner, &[unspent_output][..]),
+        ] {
+            record_pending_pczt_inputs(&conn, account, owner, inputs, 140.into())?;
+            delete_pending_pczt_inputs(&conn, owner)?;
+        }
+        record_pending_pczt_inputs(&conn, account, later_owner, &[sapling_input], 300.into())?;
+
+        for (owner, tx_id, expiry_height) in [
+            (abandoned_owner, expiring_tx_id, 150),
+            (never_expiring_owner, never_expiring_tx_id, 0),
+            (spendless_owner, spendless_tx_id, 150),
+        ] {
+            record_extracted_pczt_inputs(&conn, Some(account), owner, tx_id, expiry_height)?;
+        }
+        assert_eq!(find_pending_pczt_account(&conn, spendless_owner)?, None);
+        assert_eq!(
+            find_pending_pczt_inputs(&conn, later_owner)?,
+            [sapling_input],
+            "another PCZT keeps its own reservation of an input both select"
+        );
+        for owner in [abandoned_owner, never_expiring_owner] {
+            assert_eq!(find_pending_pczt_account(&conn, owner)?, Some(account));
+            assert_eq!(
+                find_pending_pczt_inputs(&conn, owner)?,
+                [] as [OutputRef; 0],
+                "abandonment finds no input of an extracted PCZT to release"
+            );
+        }
+        let locks = reserved_pczt_inputs(&conn, 149)?;
+        assert_eq!(
+            locks,
+            [
+                (abandoned_owner, sapling_input, 150),
+                (abandoned_owner, orchard_input, 150),
+                (never_expiring_owner, transparent_input, u32::MAX),
+                (later_owner, sapling_input, 300),
+            ],
+            "each extraction reserves exactly the outputs its stored transaction spends, \
+             through the transaction's expiry, under its own lock owner"
+        );
+        Ok(())
+    }
+
+    fn reserved_pczt_inputs(
+        conn: &rusqlite::Connection,
+        tip_height: u32,
+    ) -> Result<Vec<(LockOwner, OutputRef, u32)>, StorageError> {
+        let mut locks = find_unexpired_pending_pczt_input_locks(conn, tip_height.into())?
+            .into_iter()
+            .map(|lock| {
+                (
+                    lock.lock_owner,
+                    lock.input,
+                    u32::from(lock.lock_expiry_height),
+                )
+            })
+            .collect::<Vec<_>>();
+        locks.sort_unstable();
+        Ok(locks)
     }
 
     #[test]

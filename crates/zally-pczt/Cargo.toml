@@ -1,7 +1,7 @@
 [package]
 name = "zally-pczt"
 version = "0.3.0"
-description = "Zally PCZT roles: Creator, Signer, Combiner, Extractor"
+description = "Zally PCZT roles: Creator, Prover, Redactor, Signer, Combiner, Extractor"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -26,6 +26,7 @@ thiserror.workspace = true
 zally-core = { path = "../zally-core", version = "0.3" }
 zally-keys = { path = "../zally-keys", version = "0.3" }
 zcash-payment-disclosure = { path = "../zcash-payment-disclosure", version = "0.3" }
+zcash_client_backend = { workspace = true, features = ["pczt"] }
 zcash_keys = { workspace = true, features = ["orchard", "sapling", "transparent-inputs"] }
 zcash_note_encryption = "0.5.1"
 zcash_protocol.workspace = true

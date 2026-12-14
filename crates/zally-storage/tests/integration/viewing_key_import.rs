@@ -1,16 +1,16 @@
-//! `WalletStorage` imports a UFVK as the wallet's only account without a seed. The imported
-//! account keeps the seed-derived identity, survives rebuilds, and is never confused with or
-//! replaced by a different account.
+//! Imported viewing keys retain their account identity across reopen and rebuild.
 
 use tempfile::TempDir;
-use zally_core::{Network, TreeStateArtifact};
+use zally_core::{AccountId, Network, TreeStateArtifact};
 use zally_keys::{KeyDerivationError, Mnemonic, SeedMaterial, Ufvk, ViewingKeyError, derive_ufvk};
 use zally_storage::{AccountKind, Sqlite, SqliteOptions, StorageError, WalletStorage};
 use zcash_address::unified::{Encoding, Fvk, MetadataItem, Revision, Uitem};
+use zcash_keys::address::UnifiedAddress;
+use zcash_keys::keys::{AddressGenerationError, UnifiedAddressRequest};
 use zcash_protocol::consensus::NetworkType;
+use zip32::DiversifierIndex;
 
-#[path = "fixtures/scan_artifact.rs"]
-mod scan_artifact;
+use crate::scan_artifact;
 
 fn open_storage(temp: &TempDir, name: &str) -> Sqlite {
     Sqlite::new(SqliteOptions::for_network(
@@ -32,6 +32,21 @@ fn ufvk_for(network: Network, seed: &SeedMaterial) -> Result<Ufvk, TestError> {
         network,
         derive_ufvk(network, seed, zip32::AccountId::ZERO)?,
     )?)
+}
+
+/// Issues the next shielded address with the diversifier index the wallet recorded for it.
+async fn issue_shielded_address(
+    storage: &Sqlite,
+    account_id: AccountId,
+) -> Result<(UnifiedAddress, DiversifierIndex), TestError> {
+    let issued = storage.derive_next_address(account_id).await?;
+    let recorded = storage
+        .list_exposed_addresses(account_id)
+        .await?
+        .into_iter()
+        .find(|row| row.unified_address == issued)
+        .ok_or(TestError::UnrecordedAddress)?;
+    Ok((issued, recorded.diversifier_index))
 }
 
 /// A regtest UFVK whose expiry metadata leaves it with only a Revision 2 encoding.
@@ -77,16 +92,29 @@ async fn imported_ufvk_keeps_the_seed_identity_in_a_separate_database() -> Resul
         imported.find_account_for_ufvk(&exported).await?,
         Some(imported_id)
     );
-    assert_eq!(imported.get_account_ufvk(imported_id).await?, exported);
+    let imported_key = imported.get_account_ufvk(imported_id).await?;
+    assert_eq!(imported_key, exported);
+    let seed_key = ufvk_for(Network::regtest(), &seed)?;
     let params = Network::regtest().to_parameters();
-    assert_eq!(
-        imported
-            .derive_next_address(imported_id)
-            .await?
-            .encode(&params),
-        seeded.derive_next_address(seeded_id).await?.encode(&params),
-        "both databases must derive the same receive address from the same key"
-    );
+    for (issued, index) in [
+        issue_shielded_address(&imported, imported_id).await?,
+        issue_shielded_address(&seeded, seeded_id).await?,
+    ] {
+        for (label, key) in [
+            ("original seed", &seed_key),
+            ("seeded account", &exported),
+            ("imported account", &imported_key),
+        ] {
+            let expected = key
+                .as_unified_full_viewing_key()
+                .address(index, UnifiedAddressRequest::SHIELDED)?;
+            assert_eq!(
+                issued.encode(&params),
+                expected.encode(&params),
+                "the {label} key must yield each issued address at its recorded diversifier index"
+            );
+        }
+    }
     drop(imported);
 
     let reopened = open_storage(&temp, "imported.db");
@@ -327,6 +355,10 @@ enum TestError {
     ViewingKey(#[from] ViewingKeyError),
     #[error(transparent)]
     Container(#[from] zcash_address::unified::ParseError),
+    #[error(transparent)]
+    AddressGeneration(#[from] AddressGenerationError),
     #[error("derived UFVK has no Orchard component")]
     MissingOrchard,
+    #[error("the issued address is missing from the exposed address list")]
+    UnrecordedAddress,
 }

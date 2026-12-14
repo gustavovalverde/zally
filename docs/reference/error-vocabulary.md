@@ -225,10 +225,12 @@ Carried by `WalletError::ShieldedSweepRejected`. Every kind is `not_retryable`: 
 | `SerializeFailed` | `not_retryable` | PCZT or transaction bytes could not be serialized. |
 | `NetworkMismatch` | `requires_operator` | A PCZT's network did not match the configured role network. |
 | `NoMatchingKeys` | `not_retryable` | The supplied seed could not authorize any PCZT spend. |
+| `SaplingProofGenerationKeyMissing` | `not_retryable` | The Sapling bundle lacks a proof. Its note material, witnesses, and supplied keys passed verification. Rebuilding it needs the proof-generation key of every spend, including spends with proofs. Supply the key for `spend_index` through an Updater or use a prover that controls the spend. |
 | `NotFinalized` | `requires_operator` | Extraction found a PCZT that still lacked required authorizations or proofs. |
 | `CombineConflict` | `not_retryable` | Combining multiple PCZTs found incompatible contents. |
 | `UpstreamFailed` | Carries `is_retryable` | The upstream `pczt` role rejected the operation. |
-| `ProverUnavailable` | `requires_operator` | Sapling proving parameters are missing from the platform-default location. |
+| `ProverUnavailable` | `requires_operator` | The required Sapling parameters could not be loaded. Check both configured files, or the platform-default directory if no paths were supplied. Wallet proving keeps the inputs reserved. |
+| `SaplingSpendAlreadyProven` | `requires_operator` | A signer copy was requested for a PCZT whose unsigned Sapling spend already has a proof; `spend_index` names the first such spend. Export the copy before proving. |
 
 ## PaymentDisclosureExportError
 

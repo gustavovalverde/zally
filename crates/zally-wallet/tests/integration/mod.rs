@@ -7,6 +7,11 @@
 mod fixtures;
 #[allow(
     dead_code,
+    reason = "Ironwood note fixture helpers are consumed test-by-test; not every test uses every helper"
+)]
+mod ironwood_note_fixtures;
+#[allow(
+    dead_code,
     reason = "reorg fixture helpers are consumed test-by-test; not every test uses every helper"
 )]
 mod reorg_fixtures;
@@ -20,6 +25,7 @@ mod create_then_open_round_trip_in_memory;
 mod derive_address_populates_transparent;
 mod export_payment_disclosure_requires_retained_pczt;
 mod export_viewing_keys_round_trip;
+mod extracted_pczt_inputs_survive_a_rebuild;
 mod get_account_balance_round_trip;
 mod incoming_memo_is_retrieved_on_request;
 mod list_exposed_addresses_round_trip;
@@ -31,11 +37,17 @@ mod observe_emits_scan_progress;
 mod observe_pending_receives;
 mod open_or_create_account_round_trip;
 mod open_without_seal_returns_no_sealed_seed;
+mod pczt_signed_before_a_rebuild_submits_after_it;
+mod pczt_signer_export_round_trip;
+mod pczt_signer_keeps_signed_and_foreign_orchard_actions;
+mod pczt_signer_keeps_signed_and_foreign_sapling_spends;
+mod pczt_signer_keeps_signed_transparent_inputs;
 mod pending_broadcast_across_nu7_is_released;
 mod pending_transparent_inputs_round_trip;
 mod propose_previews_the_send;
 mod propose_rejects_memo_on_transparent;
 mod propose_rejects_network_mismatch;
+mod prove_pczt_unseals_only_for_sapling_spends;
 mod reserve_hold_round_trip;
 mod reserve_rechecks_spendable_notes;
 mod send_binds_its_key_before_submitting;
@@ -67,9 +79,11 @@ mod sync_survives_epoch_rotation;
 mod tex_payment_mined_after_a_rebuild;
 mod to_uri_round_trips_through_propose;
 mod transaction_history_pages_mined_activity;
+mod transparent_recovery_crosses_spent_windows;
 mod transparent_utxo_refresh_decoupled_from_sync;
 mod transparent_utxo_refresh_resumes_after_retries;
 mod transparent_utxo_refresh_retires_unreported_outputs;
+mod ufvk_prove_pczt_holds_or_releases_sapling_inputs;
 mod ufvk_wallet_tracks_without_seed;
 #[cfg(feature = "unsafe_plaintext_seed")]
 mod unsafe_plaintext_seed_warns;

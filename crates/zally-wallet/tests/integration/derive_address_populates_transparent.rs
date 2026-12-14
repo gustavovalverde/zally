@@ -11,12 +11,6 @@ async fn derive_address_populates_transparent() -> Result<(), TestWalletError> {
         account_id,
     } = create_test_wallet().await?;
 
-    // The upstream BIP-44 transparent gap limit defaults to 10 and pre-generates the gap
-    // ahead of the reserved address, so a single
-    // `derive_next_address_with_transparent` on a fresh wallet exhausts the
-    // safe-reservation budget. Further calls require an intervening on-chain output to a
-    // reserved address. The regression we care about is whether the first call returns a
-    // UA whose transparent receiver is populated.
     let ua = wallet
         .derive_next_address_with_transparent(account_id)
         .await?;

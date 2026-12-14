@@ -2,7 +2,7 @@
 
 use zally_core::Network;
 
-/// Error returned by [`crate::Creator`], [`crate::Prover`], [`crate::Signer`],
+/// Error returned by [`crate::Creator`], [`crate::Prover`], [`crate::Redactor`], [`crate::Signer`],
 /// [`crate::Combiner`], or [`crate::Extractor`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -71,13 +71,40 @@ pub enum PcztError {
 
     /// Sapling prover/verifying parameters are not available on disk.
     ///
-    /// `requires_operator`: download the Sapling spend/output parameters into the
+    /// `requires_operator`: fix the Sapling spend/output parameter files the prover was
+    /// configured with, or, when none were configured, download them into the
     /// platform-default `ZcashParams` directory.
     #[error(
-        "Sapling parameters are not available; install sapling-spend.params and \
-         sapling-output.params into the platform-default location"
+        "Sapling parameters are not available; provide valid sapling-spend.params and \
+         sapling-output.params at the configured paths or the platform-default location"
     )]
     ProverUnavailable,
+
+    /// A Sapling spend still awaiting its signature was proven before export, so the signer
+    /// copy cannot carry the witness the signer needs to check the spend's nullifier.
+    ///
+    /// `requires_operator`: export the copy for the signer before proving the PCZT.
+    #[error(
+        "Sapling spend {spend_index} was proven before it was signed; export the signer \
+         copy before proving"
+    )]
+    SaplingSpendAlreadyProven {
+        /// Index of the first such spend in the PCZT's Sapling bundle.
+        spend_index: usize,
+    },
+
+    /// The Sapling bundle has the note material for proving but needs a spend key.
+    /// Even a proven spend needs its key when another proof in the bundle is missing.
+    ///
+    /// `not_retryable`: an Updater must set the key, or the caller must prove with the seed
+    /// that controls the spend.
+    #[error(
+        "Sapling spend {spend_index} lacks the proof-generation key required to prove the bundle"
+    )]
+    SaplingProofGenerationKeyMissing {
+        /// Index of the first such spend in the PCZT's Sapling bundle.
+        spend_index: usize,
+    },
 }
 
 impl PcztError {
@@ -90,9 +117,11 @@ impl PcztError {
             | Self::SerializeFailed { .. }
             | Self::NetworkMismatch { .. }
             | Self::NoMatchingKeys
+            | Self::SaplingProofGenerationKeyMissing { .. }
             | Self::NotFinalized { .. }
             | Self::CombineConflict { .. }
-            | Self::ProverUnavailable => false,
+            | Self::ProverUnavailable
+            | Self::SaplingSpendAlreadyProven { .. } => false,
         }
     }
 }
@@ -111,6 +140,7 @@ mod tests {
                 configured_network: Network::Testnet,
             },
             PcztError::NoMatchingKeys,
+            PcztError::SaplingProofGenerationKeyMissing { spend_index: 0 },
             PcztError::NotFinalized { reason: "x".into() },
             PcztError::CombineConflict { reason: "x".into() },
             PcztError::UpstreamFailed {
@@ -118,6 +148,7 @@ mod tests {
                 is_retryable: false,
             },
             PcztError::ProverUnavailable,
+            PcztError::SaplingSpendAlreadyProven { spend_index: 0 },
         ];
         for e in variants {
             let _ = e.is_retryable();

@@ -1,65 +1,64 @@
-# Runbook: Sweep with PCZT
+# Move funds with an external PCZT signer
 
-## Purpose
+Use this procedure to move a chosen amount to a verified receiver while the wallet retains control of its input locks. Allow for the fee when choosing the amount. Check the remaining balance after confirmation before retiring a wallet.
 
-Move every spendable note out of a Zally wallet to one operator-controlled receiver, signing offline through the PCZT role chain. Use this when retiring an environment, rotating sealing material, or moving an exchange's float between vaults.
+**Use a signer you trust with account viewing authority.** The copy can contain full viewing keys, derivation paths, recipients, amounts, recovery keys, and the commitment-tree positions of the Sapling notes it spends. A full viewing key can reveal past and future payments. Use an authenticated, confidential channel in both directions. Keep PCZTs out of logs.
 
-## Pre-requisites
+## Prepare the transfer
 
-- The operator owns both the *source* wallet (online, watch-only or hot) and the *destination* receiver (UA or transparent address).
-- The destination receiver is recorded in the operator's secret manager and verified out-of-band.
-- The cold signer holds the sealed seed for the source wallet.
-- The PCZT role surface lives in [`zally-pczt`](../../crates/zally-pczt/src/lib.rs).
+1. Sync the source wallet. Verify the destination address and network independently and agree on the amount and maximum fee with the signer.
+2. Arrange for the wallet to be the sole broadcaster. Redaction preserves any existing proofs and signatures. Export the unsigned proposal before proving it. The wallet refuses to export an unsigned Sapling spend that already has a proof.
+3. Keep the original PCZT in protected storage until submission or abandonment. The wallet needs its lock-owner token and proposal metadata. The inputs stay locked through the later of the PCZT's expiry and 100 blocks after its target height. Use the default expiry unless you need a specific height. An explicit expiry of zero keeps the inputs locked indefinitely unless you complete or abandon the proposal or the wallet determines it can never be mined.
 
-## Steps
+A wallet opened from a full viewing key can prove Orchard and Ironwood payments. If any Sapling spend or output needs a proof, the prover rebuilds the entire Sapling bundle's proofs. Check that the original has every Sapling spend's proof-generation key, or arrange for a trusted prover to complete the bundle. Keep the original until submission succeeds or you abandon the proposal.
 
-1. **Online: propose**
-   - Construct a [`ProposalPlan`](../../crates/zally-wallet/src/spend.rs) naming the destination recipient and the amount the operator intends to move.
-   - Call `wallet.propose(plan)` and verify the returned `Proposal`'s fee and expiry height against the operator's policy.
-   - Hand the proposal off to the watch-only side that owns the `Creator`.
-2. **Online: create PCZT**
-   - `Creator::wrap(pczt)` returns `PcztBytes` tagged with the wallet's network.
-   - Transport the bytes to the cold signer (USB stick, QR, hardware wallet bridge: your choice).
-3. **Cold: prove**
-   - On the cold signer, instantiate `Prover::new(network)` and call `prove_with_seed(pczt, &seed)`.
-   - The prover validates the embedded network before touching the seed and creates required Sapling, Orchard, and Ironwood proofs.
-4. **Cold: sign**
-   - On the cold signer, instantiate `Signer::new(network)` and call `sign_with_seed(pczt, &seed)`.
-   - The signer validates the embedded network *before* touching the seed. A mismatched PCZT routes to `PcztError::NetworkMismatch` with no key derivation.
-5. **Cold to online: combine (optional)**
-   - For FROST or multi-sig quorums, gather every signer's `PcztBytes` and call `Combiner::new().combine(pczts)`.
-   - The combiner rejects mixed networks and conflicting inputs and outputs before returning.
-6. **Online: extract and submit**
-   - `Extractor::new().extract(pczt)` yields `ExtractedTransaction { raw_bytes, tx_id, network }`.
-   - Hand `raw_bytes` to a `Submitter` implementation. The default `ZinderSubmitter` is available behind the `zinder` feature; operators with a different chain plane plug in their own implementation.
-   - Persist `tx_id` in the operator's audit log and watch for `WalletEvent::TransactionConfirmed { tx_id, .. }` on the wallet's `observe()` stream.
+If the coordinator will prove a Sapling bundle, set both files with `SqliteOptions::with_sapling_proving_parameters` or install them in the platform-default directory. A missing or corrupt configured file stops proving with `ProverUnavailable`. Repair the file and retry with the original proposal. The inputs stay reserved.
 
-The custody example [`crates/zally-wallet/examples/custody-with-pczt/main.rs`](../../crates/zally-wallet/examples/custody-with-pczt/main.rs) exercises every role and produces the canonical log lines for monitoring.
+## Exchange the proposal and signature
 
-## Verification
+Create a [`ProposalPlan`](../../crates/zally-wallet/src/spend.rs) for the agreed payment. On the wallet host, use [`Redactor`](../../crates/zally-pczt/src/redactor.rs) to make a copy for the signer.
 
-| Signal | Source | Expected |
-|--------|--------|----------|
-| `event = "pczt_roles_constructed"` | custody-with-pczt example | Logs network for every role; mismatches caught here. |
-| `event = "network_guard_rejected_*"` | custody-with-pczt example | Proof the signer rejects misrouted PCZTs before key derivation. |
-| `WalletEvent::TransactionConfirmed` | `Wallet::observe()` | `tx_id` lands at the configured confirmation depth. |
-| `Submitter` returns `SubmitOutcome::Duplicate` | live submitter | Sweep tx was already submitted; do not retry blindly. |
+```rust
+let original = wallet.propose_pczt(plan, None).await?;
+let copy = Redactor::new(wallet.network()).export_for_signer(&original)?;
+```
 
-## Failure modes
+Send only the copy. Carry the network tag with the bytes and check it against the signer's independently configured network. The tag is supplied by the caller when reconstructing `PcztBytes`.
 
-| Error | Meaning | Recovery |
-|-------|---------|----------|
-| `PcztError::NetworkMismatch` | PCZT and signer disagree on network. | Abort; never sign a misrouted PCZT. |
-| `PcztError::NoMatchingKeys` | The cold signer's seed cannot spend the inputs. | Wrong sealed seed; switch to the matching cold signer. |
-| `PcztError::CombineConflict` | Quorum members signed different proposals. | Rebuild from a single canonical proposal. |
-| `PcztError::NotFinalized` | Extractor called before proving or signing completed. | Check the prove, sign, and combine steps ran successfully. |
-| `SubmitterError::NodeUnavailable { is_retryable: true }` | Node down. | Retry; idempotency is preserved by the persisted `tx_id`. |
-| `WalletError::TransactionUnmineable` | The PCZT expired, or was created for a consensus branch the chain has left, such as before NU7 activated. The wallet released its inputs. | Build a new PCZT with `Wallet::propose_pczt`; signing the old one again cannot repair it. If any copy of the old PCZT was extracted and broadcast elsewhere, confirm it was not mined before sending again. |
+On the signing host, verify the recipients, amounts, fee, change, and expiry against the approved transfer. A network check alone cannot establish that the transaction matches the approval. Sign the verified copy and return the response. The signer uses each Sapling recipient to select the account scope, derives the missing proof-generation key locally, and omits it from the response. Conflicting account or scope information stops signing even if a spend already has a signature.
 
-## Operator checklist
+The signer leaves other parties' inputs alone. On retry it preserves existing shielded signatures and verifies the transparent signatures for its own inputs. It replaces an invalid transparent signature. If two copies disagree, stop and check the signing records before combining them.
 
-- [ ] Destination receiver verified out-of-band.
-- [ ] PCZT transport channel hardened (no plain-text email).
-- [ ] Cold-signer audit log captures the `pczt_network` and `configured_network` from the network guard.
-- [ ] `Wallet::observe()` subscribed before the submit step.
-- [ ] Audit log records `tx_id`, `confirmation_height`, and `Submitter` outcome.
+```rust
+let signed_copy = Signer::new(network).sign_with_seed(copy, &seed).await?;
+```
+
+On the wallet host, check the response belongs to this proposal. Combine it with a clone of the original so recovery remains possible if a later step fails. The combiner rejects conflicting transactions and can accept additional fields. Keep using the trusted signer channel.
+
+```rust
+let signed = Combiner::new().combine(vec![original.clone(), signed_copy])?;
+let proven = wallet.prove_pczt(&signed).await?;
+let outcome = wallet.extract_and_submit_pczt(&proven, &submitter).await?;
+```
+
+Record `outcome.tx_id()`. Continue syncing and check for the matching `WalletEvent::TransactionConfirmed` through a subscription opened with `wallet.observe()` before submission. A reorg can reverse a confirmation. Reconcile the destination and the source balance at the required confirmation depth.
+
+If another system broadcasts the payment, use `wallet.extract_pczt(&proven).await?` and retain the transaction ID. A birthday rebuild preserves the reservation through the extracted transaction's expiry. The wallet does not broadcast the payment as part of recovery. Abandoning a copy of the proposal after extraction cannot release its inputs.
+
+## Recover a transfer
+
+After rebuilding the same wallet from its birthday, let it rescan the inputs. Use the original proposal and the signer’s response to finish a still-mineable transfer. The wallet verifies the original account and preserves the signed bytes, including when you retry an earlier extraction. Check whether the payment has already been mined before submitting it. If it cannot associate the proposal with the rebuilt account, check the [upgrade instructions](upgrade-wallet-database.md#outstanding-signing-requests) and reconcile the earlier payment before creating another one.
+
+| Condition | Action |
+| --- | --- |
+| The signer declines or the transfer is cancelled before extraction | Once you know the payment cannot be broadcast elsewhere, call `wallet.abandon_pczt(&original).await?` to release its inputs. |
+| `StorageError::PcztLockOwnerMissing` | The exported copy cannot release the locks. Use the retained original. |
+| `PcztError::NetworkMismatch` or `PcztError::NoMatchingKeys` | Stop and check the network and signing account. Never change a tag to force a match. |
+| `PcztError::UpstreamFailed` while signing a shielded spend | The spend may have inconsistent keys, a missing witness, or incomplete verification fields. Do not sign the copy. Check how it was transferred and export a fresh copy from the retained original. |
+| `WalletError::SpendingKeyUnavailable` during proving | The wallet needs a Sapling spend proof. Keep the original and the signature. Have the authorized prover complete the proof before extraction. |
+| `PcztError::CombineConflict` | Reject the response and verify which proposal the signer authorized. Keep the original until the discrepancy is resolved. |
+| `PcztError::SaplingSpendAlreadyProven` | The PCZT was proven before export. Export the copy from the unproven original, and prove only after combining the response. |
+| `WalletError::BroadcastUnconfirmed` or an interrupted submission | Check the submitted transaction's status and let the wallet reconcile it before attempting another payment. |
+| `WalletError::TransactionUnmineable` | The wallet releases inputs held for an unextracted proposal. A prior extraction keeps its own reservation. If another host could have broadcast it, rule out a mined payment before making a new proposal. |
+
+The [custody example](../../crates/zally-wallet/examples/custody-with-pczt/main.rs) demonstrates input checks. The [round-trip test](../../crates/zally-wallet/tests/integration/pczt_signer_export_round_trip.rs) exercises the exchange with a simulated signer and submitter.

@@ -35,6 +35,7 @@ use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_client_backend::zip321::TransactionRequest;
 use zcash_keys::address::UnifiedAddress;
+use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::ShieldedPool;
 use zip32::DiversifierIndex;
 
@@ -766,12 +767,11 @@ pub trait WalletStorage: Send + Sync + 'static {
         account_id: AccountId,
     ) -> Result<UnifiedAddress, StorageError>;
 
-    /// Generates a Unified Address that also carries a transparent (P2PKH) receiver.
+    /// Generates a Unified Address with all receivers available to the account.
     ///
-    /// Subject to the BIP-44 transparent gap limit: the upstream pre-generates 10 addresses
-    /// ahead of the reservation, so on a fresh wallet only one call succeeds before an
-    /// on-chain transaction must credit one of the reserved transparent addresses. Use
-    /// [`Self::derive_next_address`] for the unbounded shielded-only stream.
+    /// For accounts with a P2PKH key, SQLite selects an unexposed index in the configured
+    /// external window that can derive every requested receiver. The window advances
+    /// with observed use. [`Self::derive_next_address`] omits transparent receivers.
     ///
     /// `not_retryable` on gap-limit exhaustion or unknown account; `retryable` on transient I/O.
     async fn derive_next_address_with_transparent(
@@ -795,11 +795,13 @@ pub trait WalletStorage: Send + Sync + 'static {
     ///
     /// Wraps `WalletWrite::put_received_transparent_utxo` inside `WalletDb::transactionally`.
     /// The operation is idempotent at the upstream wallet database boundary: recording a UTXO
-    /// that already exists returns success without duplicating spendable funds.
+    /// that already exists returns success without duplicating spendable funds. After a
+    /// nonempty write, the SQLite backend restores active PCZT reservations before the next
+    /// storage operation. If that step fails, the rows are already stored and safe to retry.
     ///
     /// `min_scanned_height`, when set, guards the whole batch against a reorg rewind landing
-    /// between the caller's chain read and this write: the guard and the write share one
-    /// transaction, so the write is rejected with [`StorageError::ScanFrontierReceded`] unless
+    /// between the caller's chain read and this write. The guard and the write share one
+    /// storage step. [`StorageError::ScanFrontierReceded`] rejects the write unless
     /// the wallet's `fully_scanned_height` is still at or above `min_scanned_height` at write
     /// time. Pass `None` when the caller holds no scan-frontier floor to protect.
     ///
@@ -815,9 +817,9 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// recorded outputs that the set no longer contains.
     ///
     /// Records every output in `unspent_set` as [`Self::record_transparent_utxos`] does, under
-    /// the same `min_scanned_height` guard, which covers the retirement too. It then retires
-    /// each output recorded at the receiver's script that the set omits, when all of these
-    /// hold:
+    /// the same `min_scanned_height` guard. The SQLite backend restores reservations before
+    /// retiring outputs. The guard covers retirement too. An output at the receiver's script
+    /// that the set omits is retired when all of these hold:
     ///
     /// - its producing transaction is mined at or below `unspent_set.observed_at_height`, so
     ///   the set's epoch could see it. An output known only from the mempool, or mined above
@@ -854,6 +856,25 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// [`StorageKind::Custom`]; first-party implementations override.
     fn kind(&self) -> StorageKind {
         StorageKind::Custom
+    }
+
+    /// Loads the Sapling proving parameters this storage proves and verifies with.
+    ///
+    /// `Wallet::prove_pczt` awaits this only when it creates a Sapling proof. The default reads
+    /// `sapling-spend.params` and `sapling-output.params` from the platform-default parameter
+    /// directory. [`Sqlite`](crate::Sqlite) does the same unless paths were configured through
+    /// `SqliteOptions::with_sapling_proving_parameters`; it then reads only those files and
+    /// never falls back to the default directory. Both check each file's size and `BLAKE2b`
+    /// digest before loading it, and read about 50 MB on every call on the Tokio blocking pool,
+    /// so the caller's runtime thread stays free. An override may load the parameters from any
+    /// source, but must not block the runtime thread that polls it.
+    ///
+    /// `requires_operator`: fails with [`StorageError::ProverUnavailable`] when a file is
+    /// missing, unreadable, or not the expected parameters. `retryable`: fails with
+    /// [`StorageError::BlockingTaskFailed`] when the blocking task is cancelled or panics. The
+    /// wallet reports any failure of this method as `PcztError::ProverUnavailable`.
+    async fn resolve_sapling_prover(&self) -> Result<LocalTxProver, StorageError> {
+        crate::sqlite::resolve_sapling_prover_on_blocking_pool(None).await
     }
 
     /// Scans `request.blocks` into the wallet, persisting decrypted notes and updating the
@@ -1109,6 +1130,10 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// would invalidate those dummy signatures with no recovery path, so this
     /// is the only stage at which the caller can pin a value.
     ///
+    /// The selected inputs stay excluded from other proposals through the later of the
+    /// PCZT's expiry and the original lock window. An explicit expiry of zero keeps them
+    /// excluded until the owner releases the inputs or extraction stores the spend.
+    ///
     /// The returned bytes are not yet authorized; the wallet layer wraps them as
     /// `zally_pczt::PcztBytes` and routes through the `Signer` role before extraction.
     ///
@@ -1124,7 +1149,9 @@ pub trait WalletStorage: Send + Sync + 'static {
     ///
     /// Zally-created PCZTs carry an opaque lock-owner token while the storage backend
     /// retains the matching output references. The operation is idempotent after the
-    /// first successful release. PCZTs created outside this storage backend are rejected.
+    /// first successful release. Extraction transfers the reservation to the transaction,
+    /// so abandoning a copy of the proposal no longer releases those inputs. PCZTs created
+    /// outside this storage backend are rejected.
     ///
     /// `not_retryable` on malformed or foreign PCZTs; `retryable` on transient storage I/O.
     async fn abandon_pczt(&self, pczt_bytes: Vec<u8>) -> Result<(), StorageError>;

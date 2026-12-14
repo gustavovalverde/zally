@@ -43,6 +43,11 @@ const REFUSED_SHIELDING_KEY: &str = "shield-refused";
 pub(crate) const PRE_FUNDING_TIP_HEIGHT: u32 = 110;
 /// Tip at which the funded note has the confirmations a TEX payment's first step needs.
 pub(crate) const SPEND_TIP_HEIGHT: u32 = PRE_FUNDING_TIP_HEIGHT + 20;
+/// Past the ZIP 212 grace window that follows Canopy at height 1, so a PCZT can carry the
+/// Sapling outputs that pad a Sapling spend.
+pub(crate) const SAPLING_PRE_FUNDING_TIP_HEIGHT: u32 = 32_300;
+/// Tip at which the funded Sapling note has the confirmations a payment needs.
+pub(crate) const SAPLING_SPEND_TIP_HEIGHT: u32 = SAPLING_PRE_FUNDING_TIP_HEIGHT + 20;
 /// Recipient of the TEX payments the tests make.
 pub(crate) const TEX_RECIPIENT_HASH: [u8; 20] = [0x5e; 20];
 const TEX_PAYMENT_ZAT: u64 = 50_000;
@@ -279,6 +284,17 @@ pub(crate) async fn funded_chain_on(
         .base
         .chain_handle
         .advance_tip(BlockHeight::from(tip_height));
+    Ok(funded)
+}
+
+/// A [`FundedChain`] whose wallet has synced to [`SAPLING_SPEND_TIP_HEIGHT`], so its Sapling
+/// note funds a payment.
+pub(crate) async fn spendable_sapling_chain() -> Result<FundedChain, FixtureError> {
+    let funded = funded_chain(SAPLING_PRE_FUNDING_TIP_HEIGHT).await?;
+    let base = &funded.base;
+    base.chain_handle
+        .advance_tip(BlockHeight::from(SAPLING_SPEND_TIP_HEIGHT));
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
     Ok(funded)
 }
 

@@ -1,7 +1,8 @@
 //! PCZT roles bound to a `Wallet`.
 //!
 //! `Wallet::propose_pczt` builds an unsigned PCZT against the wallet's live notes.
-//! `Wallet::prove_pczt` creates required zero-knowledge proofs.
+//! `Wallet::prove_pczt` creates required zero-knowledge proofs, unsealing the seed only for
+//! a Sapling spend that lacks its proof-generation key.
 //! `Wallet::sign_pczt` authorizes a PCZT with the sealed seed.
 //! `Wallet::extract_pczt` extracts a finalized PCZT and persists the transaction
 //! in the wallet DB. `Wallet::extract_and_submit_pczt` additionally broadcasts it
@@ -14,7 +15,7 @@
 
 use zally_chain::Submitter;
 use zally_core::{BlockHeight, Network, TxId};
-use zally_pczt::{PcztBytes, Prover, Signer};
+use zally_pczt::{PcztBytes, PcztError, Prover, Signer};
 use zally_storage::ProposalRejectionKind;
 
 use crate::error::WalletError;
@@ -34,6 +35,11 @@ impl Wallet {
     /// [`ExpiryConflictsWithCanonicalCrossing`](ProposalRejectionKind::ExpiryConflictsWithCanonicalCrossing).
     /// The returned bytes carry the wallet's network and must be proven and authorized via
     /// [`Wallet::prove_pczt`] and [`Wallet::sign_pczt`] before submission.
+    ///
+    /// The wallet reserves inputs through the later of the PCZT's expiry and 100 blocks
+    /// after its target height. An explicit expiry of zero keeps the inputs reserved
+    /// indefinitely. Keep the original PCZT so you can complete or [abandon](Self::abandon_pczt)
+    /// it. A verdict that the PCZT can never be mined also releases the inputs.
     ///
     /// `not_retryable` on validation failure or insufficient balance; `retryable` on
     /// transient I/O against the wallet database or on inputs locked by a concurrent
@@ -56,8 +62,9 @@ impl Wallet {
 
     /// Signs `pczt` with the seed unsealed from this wallet's `SeedSealing`.
     ///
-    /// Single-key path: derives the account-zero `UnifiedSpendingKey` and applies Sapling,
-    /// Orchard, and transparent spend authorizations. Returns
+    /// Derives the account-zero `UnifiedSpendingKey` and applies Sapling, Orchard, Ironwood,
+    /// and transparent spend authorizations. Keeps prior shielded signatures for the combiner.
+    /// Returns
     /// [`zally_pczt::PcztError::NoMatchingKeys`] when the wallet's seed cannot authorize any
     /// spend in the PCZT.
     ///
@@ -82,7 +89,22 @@ impl Wallet {
         Ok(authorized)
     }
 
-    /// Creates Sapling, Orchard, and Ironwood proofs for `pczt` using the sealed seed when needed.
+    /// Creates Sapling, Orchard, and Ironwood proofs for `pczt`, unsealing the seed only when
+    /// a Sapling spend needs its proof-generation key.
+    ///
+    /// The wallet first calls [`Prover::prove`] without a seed. Orchard and Ironwood
+    /// proofs require no spending key. If any Sapling spend or output lacks a proof,
+    /// the prover rebuilds the entire Sapling bundle's proofs. Every Sapling spend
+    /// then needs its proof-generation key, even one whose proof is present. The wallet
+    /// verifies the note material, the witnesses of nonzero spends against the anchor,
+    /// and any supplied keys before unsealing its seed to supply missing keys. A fully
+    /// proven Sapling bundle keeps its redactions.
+    ///
+    /// Sapling proofs use the parameters the wallet's storage resolves through
+    /// [`WalletStorage::resolve_sapling_prover`](zally_storage::WalletStorage::resolve_sapling_prover),
+    /// such as the paths configured on `SqliteOptions`. The wallet loads them only when it
+    /// creates a Sapling proof, after the checks above pass, so a PCZT whose Sapling proofs
+    /// are all present, or one with no Sapling spends or outputs, needs no parameters.
     ///
     /// The returned PCZT remains unsigned unless it was already signed. For the local
     /// single-key path, call [`Wallet::prove_pczt`] and [`Wallet::sign_pczt`] before
@@ -94,19 +116,30 @@ impl Wallet {
     /// before any proof is created, and the inputs held for it are released.
     /// The verdict is safe only while this wallet is the PCZT's sole broadcaster.
     ///
-    /// The proving path derives Sapling proof-generation keys from the seed, so a wallet that
-    /// tracks an imported UFVK fails with [`WalletError::SpendingKeyUnavailable`] before
-    /// anything else and keeps the PCZT's inputs held; its external signer creates the proofs.
+    /// If a Sapling spend needs a proof-generation key, a UFVK wallet reports
+    /// [`WalletError::SpendingKeyUnavailable`] and keeps the inputs held. Have a trusted
+    /// prover with the required key complete the proof before extraction.
     ///
-    /// `requires_operator` on missing Sapling proving parameters; `not_retryable` on
-    /// malformed PCZT contents, an unmineable PCZT, or a missing spending key; `retryable` on
-    /// transient sealing I/O.
+    /// `requires_operator` with [`PcztError::ProverUnavailable`] when those parameters are
+    /// missing or invalid, and the inputs stay held; `not_retryable` on malformed PCZT
+    /// contents, an unmineable PCZT, or a missing spending key; `retryable` on transient
+    /// sealing I/O.
     pub async fn prove_pczt(&self, pczt: &PcztBytes) -> Result<PcztBytes, WalletError> {
-        let sealing = self.seed_sealing("prove_pczt")?;
         validate_pczt_network(pczt.network(), self.network())?;
         self.reject_unmineable_pczt(pczt).await?;
-        let seed = sealing.unseal_seed().await.map_err(WalletError::from)?;
-        let pczt_prover = Prover::new(self.network());
+        let storage = &self.inner.storage;
+        let pczt_prover = Prover::new(self.network()).with_sapling_prover(move || async move {
+            storage.resolve_sapling_prover().await.ok()
+        });
+        match pczt_prover.prove(pczt.clone()).await {
+            Err(PcztError::SaplingProofGenerationKeyMissing { .. }) => {}
+            proven => return Ok(proven?),
+        }
+        let seed = self
+            .seed_sealing("prove_pczt")?
+            .unseal_seed()
+            .await
+            .map_err(WalletError::from)?;
         let proven = pczt_prover.prove_with_seed(pczt.clone(), &seed).await?;
         Ok(proven)
     }
@@ -114,8 +147,9 @@ impl Wallet {
     /// Abandons a Zally-created PCZT and releases only the inputs reserved for it.
     ///
     /// Call this when a custody, proving, signing, or facilitator flow will not complete.
-    /// The operation is idempotent after its first successful release. Foreign PCZTs do not
-    /// carry Zally's opaque lock-owner token and are rejected.
+    /// The operation is idempotent. After extraction, abandoning a copy of the proposal
+    /// cannot release inputs reserved for the transaction. Foreign PCZTs lack Zally's
+    /// opaque lock-owner token and are rejected.
     ///
     /// `not_retryable` on malformed or foreign PCZTs; `retryable` on transient storage I/O.
     pub async fn abandon_pczt(&self, pczt: &PcztBytes) -> Result<(), WalletError> {
@@ -152,7 +186,13 @@ impl Wallet {
     /// This boundary is for embedders whose external facilitator or custody system owns
     /// submission. Extraction updates the wallet's sent-transaction state and retains the
     /// finalized PCZT as payment-disclosure source material. The returned transaction ID can
-    /// be compared with the external submitter's response.
+    /// be compared with the external submitter's response. SQLite preserves the reservation
+    /// through the transaction's expiry across a birthday rebuild. The caller still owns
+    /// submission.
+    ///
+    /// After rebuilding the same account, a reserved PCZT signed before the rebuild can
+    /// still be extracted. SQLite checks the signing account and transaction ID before
+    /// updating account references on a private copy. The retained PCZT stays unchanged.
     ///
     /// A PCZT that can never be mined fails with [`WalletError::TransactionUnmineable`]
     /// before its transaction is stored, and the inputs held for it are released.

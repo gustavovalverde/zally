@@ -619,8 +619,8 @@ impl Wallet {
     /// Builds a proposal, signs the transaction(s), and broadcasts via `plan.submitter`.
     ///
     /// Calls `WalletStorage::prepare_payment` to run `propose_transfer` +
-    /// `create_proposed_transactions` against the live `WalletDb` using a `LocalTxProver`
-    /// loaded from the platform-default Sapling params location, then submits the raw
+    /// `create_proposed_transactions` against the live `WalletDb` using the Sapling proving
+    /// parameters selected by storage, then submits the raw
     /// transaction bytes through the supplied `Submitter`. Multi-step proposals (ZIP 320)
     /// submit each step in order; the returned transaction is the last one, which pays the
     /// recipient, and `outcome.signed.fee_zat` is that transaction's fee

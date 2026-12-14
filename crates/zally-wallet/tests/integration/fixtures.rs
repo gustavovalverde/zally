@@ -8,15 +8,17 @@
 //! tracing capture those tests assert lifecycle transitions against.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use parking_lot::Mutex;
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::layer::SubscriberExt as _;
 use zally_core::{BlockHeight, Network};
-use zally_keys::{AgeFileSealing, AgeFileSealingOptions};
+use zally_keys::{AgeFileSealing, AgeFileSealingOptions, SealingError, SeedMaterial, SeedSealing};
 use zally_storage::{Sqlite, SqliteOptions};
-use zally_testkit::{MockChainSource, TempWalletPath};
+use zally_testkit::{InMemorySealing, MockChainSource, TempWalletPath};
 use zally_wallet::{SyncSnapshot, SyncSnapshotStream, Wallet, WalletError, WalletOptions};
 
 /// Result of a [`create_test_wallet`] fixture.
@@ -68,6 +70,54 @@ pub(crate) async fn create_test_wallet_with_options(
         },
         storage,
     ))
+}
+
+/// In-memory [`SeedSealing`] that counts unseal attempts and can refuse them.
+///
+/// Clones share the sealed seed and the counters, so a test keeps one handle after moving
+/// another into a wallet.
+#[derive(Clone)]
+pub(crate) struct CountingSealing {
+    sealing: Arc<InMemorySealing>,
+    unseal_attempt_count: Arc<AtomicUsize>,
+    is_unsealing_refused: Arc<AtomicBool>,
+}
+
+impl CountingSealing {
+    pub(crate) fn new() -> Self {
+        Self {
+            sealing: Arc::new(InMemorySealing::new()),
+            unseal_attempt_count: Arc::new(AtomicUsize::new(0)),
+            is_unsealing_refused: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Number of `unseal_seed` calls so far, refused ones included.
+    pub(crate) fn unseal_attempt_count(&self) -> usize {
+        self.unseal_attempt_count.load(Ordering::SeqCst)
+    }
+
+    /// Fails every later `unseal_seed` call.
+    pub(crate) fn refuse_unsealing(&self) {
+        self.is_unsealing_refused.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl SeedSealing for CountingSealing {
+    async fn seal_seed(&self, seed: &SeedMaterial) -> Result<(), SealingError> {
+        self.sealing.seal_seed(seed).await
+    }
+
+    async fn unseal_seed(&self) -> Result<SeedMaterial, SealingError> {
+        self.unseal_attempt_count.fetch_add(1, Ordering::SeqCst);
+        if self.is_unsealing_refused.load(Ordering::SeqCst) {
+            return Err(SealingError::ReadFailed {
+                reason: "unsealing refused by the test".to_owned(),
+            });
+        }
+        self.sealing.unseal_seed().await
+    }
 }
 
 /// Error type returned by the fixture. Captures every error class a test setup can hit.

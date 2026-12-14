@@ -3,14 +3,23 @@
 //!
 //! Wallet events report entering and leaving the halt.
 
+use std::sync::{Arc, Weak};
 use std::time::Duration;
-use zally_core::{BlockHeight, IdempotencyKey, TxId, Zatoshis};
+
+use parking_lot::Mutex;
+use tokio::sync::watch;
+use zally_chain::{
+    BlockHeightRange, ChainEpoch, ChainEventEnvelopeStream, ChainEventStreamStart, ChainSource,
+    ChainSourceError, CompactBlockStream, ShieldedPool, SubtreeIndex, SubtreeRoot,
+    TransactionStatus, TransparentUtxo,
+};
+use zally_core::{BlockHeight, IdempotencyKey, Network, TreeStateArtifact, TxId, Zatoshis};
 use zally_storage::WalletStorage as _;
-use zally_testkit::MockSubmitter;
+use zally_testkit::{MockChainSource, MockSubmitter};
 
 use zally_wallet::{
-    SendOutcome, ShieldTransparentPlan, SourceHalt, SyncDriverPhase, SyncSnapshot, WalletError,
-    WalletEvent, WalletEventStream,
+    SendOutcome, ShieldTransparentPlan, SourceHalt, SyncDriver, SyncDriverPhase, SyncHandle,
+    SyncSnapshot, WalletError, WalletEvent, WalletEventStream,
 };
 
 use super::reorg_fixtures::{
@@ -58,12 +67,8 @@ fn is_caught_up_at(snapshot: &SyncSnapshot, height: u32) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_source_halts_spends_until_its_tip_moves() -> Result<(), FixtureError> {
     let base = chain_wallet(10).await?;
-    let handle = start_driver(
-        &base.wallet,
-        &base.chain,
-        None,
-        fast_driver_options().with_visible_tip_stall_limit_ms(Some(STALL_LIMIT_MS)),
-    )?;
+    let gate = StallProbeGate::holding_at(Arc::clone(&base.chain), 10);
+    let handle = gate.start_driver(&base)?;
     let mut seen = Vec::new();
     wait_for_driver(&handle, &mut seen, |snapshot| is_caught_up_at(snapshot, 10)).await?;
     assert!(
@@ -74,6 +79,7 @@ async fn a_stalled_source_halts_spends_until_its_tip_moves() -> Result<(), Fixtu
         "a following source must not refuse spends"
     );
 
+    gate.release();
     let halted = wait_for_driver(&handle, &mut seen, |snapshot| is_halted_at(snapshot, 10)).await?;
     assert!(
         halted
@@ -99,6 +105,7 @@ async fn a_stalled_source_halts_spends_until_its_tip_moves() -> Result<(), Fixtu
         "a key that already names a transaction answers with it while new spends are refused"
     );
 
+    gate.hold_at(11);
     if !base
         .chain_handle
         .set_chain_tips(BlockHeight::from(11), BlockHeight::from(11))
@@ -114,7 +121,9 @@ async fn a_stalled_source_halts_spends_until_its_tip_moves() -> Result<(), Fixtu
         "a tip that moved without an event must resume spends"
     );
 
+    gate.release();
     wait_for_driver(&handle, &mut seen, |snapshot| is_halted_at(snapshot, 11)).await?;
+    gate.hold_at(12);
     base.chain_handle.advance_tip(BlockHeight::from(12));
     wait_for_driver(&handle, &mut seen, |snapshot| is_caught_up_at(snapshot, 12)).await?;
     assert!(
@@ -124,8 +133,7 @@ async fn a_stalled_source_halts_spends_until_its_tip_moves() -> Result<(), Fixtu
         ),
         "a chain event must resume spends"
     );
-    handle.close().await?;
-    Ok(())
+    gate.close_driver(handle).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -199,4 +207,143 @@ async fn next_source_halt_event(
     })
     .await
     .map_err(|_elapsed| FixtureError::Fixture("timed out waiting for a source halt event"))?
+}
+
+/// A mock chain source whose epoch reads wait while the driver is caught up at a held height.
+///
+/// Once caught up, the driver's only epoch read is the stall probe, the one read that can
+/// halt it. Holding that read keeps a spend check between the tip moving and the stall limit
+/// passing, however long the test takes to reach it.
+struct StallProbeGate {
+    inner: Arc<MockChainSource>,
+    held_height: watch::Sender<Option<u32>>,
+    driver: Mutex<Weak<SyncHandle>>,
+}
+
+impl StallProbeGate {
+    fn holding_at(inner: Arc<MockChainSource>, height: u32) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            held_height: watch::Sender::new(Some(height)),
+            driver: Mutex::new(Weak::new()),
+        })
+    }
+
+    fn start_driver(self: &Arc<Self>, base: &ChainWallet) -> Result<Arc<SyncHandle>, FixtureError> {
+        let chain_source: Arc<dyn ChainSource> = Arc::clone(self) as Arc<dyn ChainSource>;
+        let handle = Arc::new(
+            SyncDriver::new(
+                base.wallet.clone(),
+                chain_source,
+                fast_driver_options().with_visible_tip_stall_limit_ms(Some(STALL_LIMIT_MS)),
+            )?
+            .sync_continuously(),
+        );
+        *self.driver.lock() = Arc::downgrade(&handle);
+        self.held_height.send_modify(|_| {});
+        Ok(handle)
+    }
+
+    fn hold_at(&self, height: u32) {
+        self.held_height.send_replace(Some(height));
+    }
+
+    fn release(&self) {
+        self.held_height.send_replace(None);
+    }
+
+    async fn close_driver(&self, handle: Arc<SyncHandle>) -> Result<(), FixtureError> {
+        self.release();
+        *self.driver.lock() = Weak::new();
+        let handle = Arc::into_inner(handle)
+            .ok_or(FixtureError::Fixture("the driver handle is still shared"))?;
+        handle.close().await?;
+        Ok(())
+    }
+
+    /// Holds reads from the driver's start until its handle is recorded, so a probe never
+    /// slips past a gate that cannot yet read the driver's phase.
+    fn is_holding_epoch_reads(&self) -> bool {
+        let Some(height) = *self.held_height.borrow() else {
+            return false;
+        };
+        self.driver
+            .lock()
+            .upgrade()
+            .is_none_or(|handle| is_caught_up_at(&handle.status_snapshot(), height))
+    }
+}
+
+#[async_trait::async_trait]
+impl ChainSource for StallProbeGate {
+    fn network(&self) -> Network {
+        self.inner.network()
+    }
+
+    async fn current_epoch(&self) -> Result<ChainEpoch, ChainSourceError> {
+        let mut held_height = self.held_height.subscribe();
+        while self.is_holding_epoch_reads() {
+            if held_height.changed().await.is_err() {
+                break;
+            }
+        }
+        self.inner.current_epoch().await
+    }
+
+    async fn compact_blocks(
+        &self,
+        chain_epoch: ChainEpoch,
+        block_range: BlockHeightRange,
+    ) -> Result<CompactBlockStream, ChainSourceError> {
+        self.inner.compact_blocks(chain_epoch, block_range).await
+    }
+
+    async fn tree_state_at(
+        &self,
+        chain_epoch: ChainEpoch,
+        block_height: BlockHeight,
+    ) -> Result<TreeStateArtifact, ChainSourceError> {
+        self.inner.tree_state_at(chain_epoch, block_height).await
+    }
+
+    async fn subtree_roots(
+        &self,
+        chain_epoch: ChainEpoch,
+        pool: ShieldedPool,
+        start_index: SubtreeIndex,
+        max_count: u32,
+    ) -> Result<Vec<SubtreeRoot>, ChainSourceError> {
+        self.inner
+            .subtree_roots(chain_epoch, pool, start_index, max_count)
+            .await
+    }
+
+    async fn transaction_status(
+        &self,
+        chain_epoch: ChainEpoch,
+        tx_id: TxId,
+    ) -> Result<TransactionStatus, ChainSourceError> {
+        self.inner.transaction_status(chain_epoch, tx_id).await
+    }
+
+    async fn transparent_utxos(
+        &self,
+        chain_epoch: ChainEpoch,
+        script_pub_key_bytes: &[u8],
+    ) -> Result<Vec<TransparentUtxo>, ChainSourceError> {
+        self.inner
+            .transparent_utxos(chain_epoch, script_pub_key_bytes)
+            .await
+    }
+
+    async fn chain_event_envelopes(
+        &self,
+        start: ChainEventStreamStart,
+    ) -> Result<ChainEventEnvelopeStream, ChainSourceError> {
+        self.inner.chain_event_envelopes(start).await
+    }
+
+    async fn reorg_window_blocks(&self) -> Result<u32, ChainSourceError> {
+        self.inner.reorg_window_blocks().await
+    }
 }

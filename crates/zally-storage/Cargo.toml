@@ -12,17 +12,18 @@ categories.workspace = true
 
 [features]
 default = []
-serde = ["dep:serde", "zally-core/serde", "zally-keys/serde"]
+serde = ["zally-core/serde", "zally-keys/serde"]
 
 [dependencies]
 async-trait.workspace = true
 blake2b_simd.workspace = true
 hex.workspace = true
+postcard.workspace = true
 rand.workspace = true
 rusqlite.workspace = true
 # The wallet backend accepts secrecy 0.8 SecretVec in its account APIs.
 secrecy = "0.8"
-serde = { workspace = true, optional = true }
+serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt"] }
 tracing.workspace = true

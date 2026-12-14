@@ -6,8 +6,7 @@ use zally_core::{AccountId, Network};
 use zally_keys::{KeyDerivationError, Mnemonic, SeedMaterial, Ufvk, ViewingKeyError, derive_ufvk};
 use zally_storage::{Sqlite, SqliteOptions, StorageError, WalletStorage};
 
-#[path = "fixtures/scan_artifact.rs"]
-mod scan_artifact;
+use crate::scan_artifact;
 
 fn open_storage(temp: &TempDir) -> Sqlite {
     Sqlite::new(SqliteOptions::for_network(

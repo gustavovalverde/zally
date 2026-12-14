@@ -1,16 +1,12 @@
 //! Custody-with-PCZT cookbook example.
 //!
-//! Demonstrates the [`Creator`], [`Signer`], [`Combiner`], and [`Extractor`] role surface for
-//! cold custody. The example covers:
+//! Demonstrates network and input checks with synthetic PCZT bytes. This example
+//! does not sign a payment or broadcast a transaction.
 //!
-//! 1. The network-mismatch guard that every role enforces *before* touching key material.
-//! 2. The signer's `NoMatchingKeys` and the extractor's `NotFinalized` short-circuits when a
-//!    role is handed a PCZT that its seed cannot authorise or that has not been signed.
-//! 3. The Combiner's empty-input rejection (`CombineConflict`) for the FROST/multi-sig path.
-//!
-//! Operators in production substitute their own `PcztBytes::from_serialized` source: a watch
-//! online wallet builds the unsigned PCZT, the offline cold signer adds spend authorisations,
-//! and the watch-only side combines + extracts the final transaction.
+//! For a real transfer, keep the wallet's original unsigned proposal and send
+//! only [`Redactor::export_for_signer`]'s copy to a signer trusted with viewing
+//! authority. Combine the signed response with the original before proving and
+//! submitting. Keep the original available in case you must abandon the proposal.
 //!
 //! ```sh
 //! cargo run --example custody-with-pczt
@@ -23,7 +19,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zally_core::{BlockHeight, Network};
 use zally_keys::{AgeFileSealing, AgeFileSealingOptions, Mnemonic, SeedMaterial};
-use zally_pczt::{Combiner, Creator, Extractor, PcztBytes, PcztError, Signer};
+use zally_pczt::{Combiner, Creator, Extractor, PcztBytes, PcztError, Redactor, Signer};
 use zally_storage::{Sqlite, SqliteOptions};
 use zally_wallet::{Wallet, WalletError};
 
@@ -39,6 +35,7 @@ async fn main() -> Result<(), ExampleError> {
     bootstrap_wallet(network).await?;
 
     let creator = Creator::new(network);
+    let redactor = Redactor::new(network);
     let signer = Signer::new(network);
     let combiner = Combiner::new();
     let extractor = Extractor::new();
@@ -46,12 +43,14 @@ async fn main() -> Result<(), ExampleError> {
         target: "zally::example",
         event = "pczt_roles_constructed",
         creator_network = ?creator.network(),
+        redactor_network = ?redactor.network(),
         signer_network = ?signer.network(),
         "PCZT role chain ready"
     );
 
     let online_pczt = PcztBytes::from_serialized(vec![0_u8; 32], network);
     demonstrate_network_guard(&signer).await?;
+    demonstrate_export_network_guard(&redactor)?;
     demonstrate_sign_short_circuit(&signer, online_pczt.clone()).await?;
     demonstrate_combiner_rejects_empty(&combiner);
     demonstrate_extractor_short_circuit(&extractor, online_pczt);
@@ -88,6 +87,27 @@ async fn demonstrate_network_guard(signer: &Signer) -> Result<(), ExampleError> 
                 pczt_network = ?pczt_network,
                 configured_network = ?configured_network,
                 "signer refused mainnet PCZT routed to regtest signer"
+            );
+            Ok(())
+        }
+        Err(other) => Err(other.into()),
+        Ok(_) => Err(ExampleError::GuardFailedToReject),
+    }
+}
+
+fn demonstrate_export_network_guard(redactor: &Redactor) -> Result<(), ExampleError> {
+    let mismatched = PcztBytes::from_serialized(vec![0_u8; 32], Network::Mainnet);
+    match redactor.export_for_signer(&mismatched) {
+        Err(PcztError::NetworkMismatch {
+            pczt_network,
+            configured_network,
+        }) => {
+            info!(
+                target: "zally::example",
+                event = "network_guard_rejected_mainnet_pczt_for_regtest_export",
+                pczt_network = ?pczt_network,
+                configured_network = ?configured_network,
+                "redactor refused to export a mainnet PCZT for a regtest signer"
             );
             Ok(())
         }
