@@ -188,6 +188,26 @@ pub(crate) async fn funded_chain_with_gap_limit(
     funded_chain_worth(pre_funding_tip, gap_limit, TRANSPARENT_UTXO_ZAT).await
 }
 
+/// A wallet with one mined Sapling note, funded by a transparent UTXO worth `funding_zat`,
+/// submitting without retrying so every submit error reaches the caller.
+pub(crate) async fn wallet_with_spendable_note(
+    funding_zat: u64,
+) -> Result<ChainWallet, FixtureError> {
+    let funded = funded_chain_worth(
+        PRE_FUNDING_TIP_HEIGHT,
+        TransparentGapLimit::DEFAULT,
+        funding_zat,
+    )
+    .await?;
+    let base = funded.base;
+    base.chain_handle
+        .advance_tip(BlockHeight::from(SPEND_TIP_HEIGHT));
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
+    base.wallet
+        .set_retry_policy(zally_wallet::RetryPolicy::none());
+    Ok(base)
+}
+
 /// Same as [`funded_chain_with_gap_limit`], shielding a transparent UTXO worth `funding_zat`.
 pub(crate) async fn funded_chain_worth(
     pre_funding_tip: u32,
@@ -260,26 +280,6 @@ pub(crate) async fn funded_chain_on(
         .chain_handle
         .advance_tip(BlockHeight::from(tip_height));
     Ok(funded)
-}
-
-/// A wallet with one mined Sapling note, funded by a transparent UTXO worth `funding_zat`,
-/// submitting without retrying so every submit error reaches the caller.
-pub(crate) async fn wallet_with_spendable_note(
-    funding_zat: u64,
-) -> Result<ChainWallet, FixtureError> {
-    let funded = funded_chain_worth(
-        PRE_FUNDING_TIP_HEIGHT,
-        TransparentGapLimit::DEFAULT,
-        funding_zat,
-    )
-    .await?;
-    let base = funded.base;
-    base.chain_handle
-        .advance_tip(BlockHeight::from(SPEND_TIP_HEIGHT));
-    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
-    base.wallet
-        .set_retry_policy(zally_wallet::RetryPolicy::none());
-    Ok(base)
 }
 
 /// Records a transparent UTXO the wallet owns, created by `funding_tx_id` at height 1.
