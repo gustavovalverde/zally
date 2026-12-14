@@ -167,13 +167,13 @@ async fn wallet_unseals_its_seed_once_to_prove_a_sapling_spend() -> Result<(), T
             operation: "prove_pczt"
         })
     ));
-    let unseal_attempts_before = sealing.unseal_attempt_count();
+    let prior_unseal_count = sealing.unseal_attempt_count();
 
     let outcome = wallet.prove_pczt(&pczt).await;
 
     assert_eq!(
         sealing.unseal_attempt_count(),
-        unseal_attempts_before + 1,
+        prior_unseal_count + 1,
         "the Sapling spend's proof-generation key comes from the unsealed seed"
     );
     match outcome {
@@ -220,11 +220,11 @@ async fn proving_a_sapling_output_again_needs_the_proven_spend_key_and_keeps_sig
     );
     Extractor::new().extract(pczt_prover.prove(output_unproven).await?)?;
 
-    let unseal_attempts_before = sealing.unseal_attempt_count();
+    let prior_unseal_count = sealing.unseal_attempt_count();
     let proven_again = wallet.prove_pczt(&output_unproven_without_key).await?;
     assert_eq!(
         sealing.unseal_attempt_count(),
-        unseal_attempts_before + 1,
+        prior_unseal_count + 1,
         "the proven spend's key comes from the unsealed seed"
     );
     Extractor::new().extract(proven_again)?;
@@ -308,7 +308,7 @@ async fn seeded_proving_refuses_a_sapling_spend_that_contradicts_the_account()
             ),
             "seeded proving reports that {case} contradicts the account"
         );
-        let unseal_attempts_before = sealing.unseal_attempt_count();
+        let prior_unseal_count = sealing.unseal_attempt_count();
         assert!(
             matches!(
                 wallet.prove_pczt(&contradicting).await,
@@ -321,7 +321,7 @@ async fn seeded_proving_refuses_a_sapling_spend_that_contradicts_the_account()
         );
         assert_eq!(
             sealing.unseal_attempt_count(),
-            unseal_attempts_before + 1,
+            prior_unseal_count + 1,
             "only the seed shows that {case} contradicts the account"
         );
     }
@@ -348,7 +348,7 @@ async fn proving_reports_a_wrong_spend_key_before_a_missing_key_without_unsealin
         foreign_usk.sapling().expsk().proof_generation_key(),
     )?;
     let pczt_prover = Prover::new(network);
-    let unseal_attempts_before = sealing.unseal_attempt_count();
+    let prior_unseal_count = sealing.unseal_attempt_count();
 
     assert!(
         matches!(
@@ -384,7 +384,7 @@ async fn proving_reports_a_wrong_spend_key_before_a_missing_key_without_unsealin
     );
     assert_eq!(
         sealing.unseal_attempt_count(),
-        unseal_attempts_before,
+        prior_unseal_count,
         "no seed corrects a key the PCZT already carries"
     );
     Ok(())
@@ -406,7 +406,7 @@ async fn proving_reports_a_witness_past_the_anchor_before_a_missing_key_without_
         network,
     )?;
     let pczt_prover = Prover::new(network);
-    let unseal_attempts_before = sealing.unseal_attempt_count();
+    let prior_unseal_count = sealing.unseal_attempt_count();
 
     assert!(
         matches!(
@@ -442,7 +442,7 @@ async fn proving_reports_a_witness_past_the_anchor_before_a_missing_key_without_
     );
     assert_eq!(
         sealing.unseal_attempt_count(),
-        unseal_attempts_before,
+        prior_unseal_count,
         "no seed makes the witness root to the anchor"
     );
     Ok(())
@@ -469,7 +469,7 @@ async fn proving_reports_missing_spend_note_material_before_a_missing_key_withou
             let incomplete = redact_sapling(&unkeyed, |mut sapling| {
                 sapling.redact_spend(spend_index, |mut spend| clear(&mut spend));
             })?;
-            let unseal_attempts_before = sealing.unseal_attempt_count();
+            let prior_unseal_count = sealing.unseal_attempt_count();
 
             assert!(
                 matches!(
@@ -503,7 +503,7 @@ async fn proving_reports_missing_spend_note_material_before_a_missing_key_withou
             );
             assert_eq!(
                 sealing.unseal_attempt_count(),
-                unseal_attempts_before,
+                prior_unseal_count,
                 "no seed restores spend {spend_index}'s {field}"
             );
         }
@@ -517,7 +517,7 @@ async fn proving_reports_missing_spend_note_material_before_a_missing_key_withou
         ),
         "the seed keys the account's spend and leaves the other key's spend without one"
     );
-    let unseal_attempts_before = sealing.unseal_attempt_count();
+    let prior_unseal_count = sealing.unseal_attempt_count();
     assert!(matches!(
         wallet.prove_pczt(&unkeyed).await,
         Err(WalletError::Pczt(PcztError::SaplingProofGenerationKeyMissing { spend_index }))
@@ -525,7 +525,7 @@ async fn proving_reports_missing_spend_note_material_before_a_missing_key_withou
     ));
     assert_eq!(
         sealing.unseal_attempt_count(),
-        unseal_attempts_before + 1,
+        prior_unseal_count + 1,
         "complete note material leaves only keys to supply, so the wallet unseals its seed"
     );
     Ok(())
@@ -560,14 +560,14 @@ async fn seeded_proving_leaves_a_proven_sapling_bundle_without_its_redacted_keys
         proven_and_redacted,
         "a fully proven Sapling bundle gets no proof-generation key back"
     );
-    let unseal_attempts_before = sealing.unseal_attempt_count();
+    let prior_unseal_count = sealing.unseal_attempt_count();
     assert_eq!(
         wallet.prove_pczt(&proven_and_redacted).await?,
         proven_and_redacted
     );
     assert_eq!(
         sealing.unseal_attempt_count(),
-        unseal_attempts_before,
+        prior_unseal_count,
         "a fully proven Sapling bundle needs no seed"
     );
     Ok(())

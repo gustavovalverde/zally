@@ -244,9 +244,9 @@ fn is_witness_rooted_at(spend: &Spend, anchor: &Anchor) -> bool {
         *spend.rseed(),
         spend.witness(),
     ) {
-        (_, Some(note_value), _, _) if note_value.inner() == 0 => true,
-        (Some(recipient), Some(note_value), Some(rseed), Some(witness)) => {
-            let note = Note::from_parts(recipient, note_value, rseed);
+        (_, Some(amount_zat), _, _) if amount_zat.inner() == 0 => true,
+        (Some(recipient), Some(amount_zat), Some(rseed), Some(witness)) => {
+            let note = Note::from_parts(recipient, amount_zat, rseed);
             Anchor::from(witness.root(Node::from_cmu(&note.cmu()))) == *anchor
         }
         _ => false,
