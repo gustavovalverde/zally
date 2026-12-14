@@ -5451,14 +5451,15 @@ fn summarize_payments_proposal<FeeRuleT, NoteRef>(
     }
     let step = steps.first();
     let payments = step.transaction_request();
-    let total_zat = payments
-        .total()
-        .ok()
-        .flatten()
-        .ok_or_else(|| StorageError::ProposalRejected {
-            kind: ProposalRejectionKind::Other,
-            reason: "every payment of the request needs an amount within MAX_MONEY".into(),
-        })?;
+    let total_zat =
+        payments
+            .total()
+            .ok()
+            .flatten()
+            .ok_or_else(|| StorageError::ProposalRejected {
+                kind: ProposalRejectionKind::Other,
+                reason: "every payment of the request needs an amount within MAX_MONEY".into(),
+            })?;
     let target_height: zcash_protocol::consensus::BlockHeight = proposal.min_target_height().into();
     Ok(crate::wallet::ProposalSummary {
         total_zat: Zatoshis::from(total_zat),
