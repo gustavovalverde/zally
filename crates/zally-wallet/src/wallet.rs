@@ -306,9 +306,9 @@ impl Wallet {
 
     /// Exports the ZIP-316 Unified Full Viewing Key of `account_id`.
     ///
-    /// Reads the key stored with the account; the seed stays sealed. The key reveals every
-    /// incoming and outgoing transaction of the account but cannot spend, so hand it only to
-    /// parties allowed to see the account's history. [`Ufvk::encode`] gives the string form.
+    /// Reads the stored key without unsealing the seed. Share it only with parties allowed
+    /// to see received notes, spends, and recoverable outgoing payments. The key cannot
+    /// authorize a spend. [`Ufvk::encode`] gives the string form.
     ///
     /// `requires_operator` on unknown account, on a storage backend that cannot read the key,
     /// or when storage returns a key for another network; `retryable` on transient storage
@@ -331,8 +331,8 @@ impl Wallet {
 
     /// Exports the ZIP-316 Unified Incoming Viewing Key of `account_id`.
     ///
-    /// Derived from the stored UFVK without unsealing the seed. The key reveals every payment
-    /// the account receives, but not what it spends. [`Uivk::encode`] gives the string form.
+    /// Derived from the stored UFVK without unsealing the seed. The key reveals incoming
+    /// payments to external receivers. [`Uivk::encode`] gives the string form.
     ///
     /// Fails as [`Wallet::export_ufvk`] does, and with `not_retryable`
     /// [`WalletError::ViewingKey`] when the derived key has no ZIP-316 encoding.

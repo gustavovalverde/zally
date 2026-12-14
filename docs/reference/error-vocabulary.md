@@ -25,7 +25,7 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `ViewingKey` | Mirrors `ViewingKeyError` | A viewing key could not be encoded or derived during `Wallet::export_ufvk` or `Wallet::export_uivk`. |
 | `NoSealedSeed` | `not_retryable` | `Wallet::open` or `Wallet::open_or_create_account` had no sealed seed. |
 | `AccountAlreadyExists` | `not_retryable` | `Wallet::create` found an existing account. |
-| `AccountNotFound` | `not_retryable` | The sealed seed does not match any storage account. |
+| `AccountNotFound` | `requires_operator` | No account in wallet storage matches the supplied identifier or seed. |
 | `NetworkMismatch` | `requires_operator` | Two configured boundaries disagree on network. |
 | `ChainSource(ChainSourceError)` | Mirrors `ChainSourceError` | A chain-read operation failed. |
 | `Submitter(SubmitterError)` | Mirrors `SubmitterError` | Transaction broadcast failed. |

@@ -40,11 +40,10 @@ pub enum WalletError {
     #[error("an account already exists at this wallet location")]
     AccountAlreadyExists,
 
-    /// The unsealed seed does not match any account in storage.
+    /// No account in storage matches the supplied account identifier or seed.
     ///
-    /// Posture: [`FailurePosture::RequiresOperator`]: a seed and storage mismatch needs
-    /// investigation before any call can succeed.
-    #[error("no account in storage matches the unsealed seed")]
+    /// [`FailurePosture::RequiresOperator`]. Check that the identifier or seed belongs to this wallet.
+    #[error("no matching account in wallet storage")]
     AccountNotFound,
 
     /// The storage's network does not match the wallet's requested network.
@@ -499,7 +498,7 @@ mod tests {
             WalletError::Sealing(SealingError::NoSealedSeed),
             WalletError::Storage(StorageError::NotOpened),
             WalletError::KeyDerivation(KeyDerivationError::DerivationFailed { reason: "x".into() }),
-            WalletError::ViewingKey(ViewingKeyError::NotRepresentable { reason: "x".into() }),
+            WalletError::ViewingKey(ViewingKeyError::NotRepresentable),
             WalletError::NoSealedSeed,
             WalletError::AccountAlreadyExists,
             WalletError::AccountNotFound,

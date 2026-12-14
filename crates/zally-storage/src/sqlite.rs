@@ -1338,17 +1338,15 @@ impl WalletStorage for Sqlite {
     async fn get_account_ufvk(&self, account_id: AccountId) -> Result<Ufvk, StorageError> {
         let network = self.options.network;
         self.with_db(move |db| {
-            let account_uuid = resolve_account_uuid(db, network, account_id)?;
-            let account = WalletRead::get_account(db, account_uuid)
+            let ufvk = db
+                .get_unified_full_viewing_keys()
                 .map_err(|e| map_sqlite_error(&e))?
+                .into_values()
+                .next()
                 .ok_or(StorageError::AccountNotFound)?;
-            let ufvk =
-                account
-                    .ufvk()
-                    .cloned()
-                    .ok_or_else(|| StorageError::KeyDerivationFailed {
-                        reason: "account has no unified full viewing key".to_owned(),
-                    })?;
+            if account_id_from_ufvk(network, &ufvk)? != account_id {
+                return Err(StorageError::AccountNotFound);
+            }
             Ufvk::new(network, ufvk).map_err(|err| StorageError::KeyDerivationFailed {
                 reason: err.to_string(),
             })

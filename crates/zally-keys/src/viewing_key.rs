@@ -1,14 +1,14 @@
 //! Network-tagged ZIP-316 unified viewing keys.
 
 use zally_core::{FailurePosture, Network};
-use zcash_keys::encoding::{UnifiedDecodingError, UnifiedEncodingError};
+use zcash_keys::encoding::UnifiedDecodingError;
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedIncomingViewingKey};
 
 /// A ZIP-316 Unified Full Viewing Key bound to the network it encodes for.
 ///
-/// A UFVK reveals every incoming and outgoing transaction of its account, so treat it as
-/// sensitive. It never authorizes a spend. `Debug` prints only the network, and there is no
-/// `Display`: [`Ufvk::encode`] is the only way to obtain the key text.
+/// Treat a UFVK as sensitive. It can identify received notes and spends, and recover
+/// outgoing payments when the sender retained recovery information. It cannot authorize
+/// a spend. Use [`Ufvk::encode`] for the key text. `Debug` prints only the network.
 #[derive(Clone)]
 pub struct Ufvk {
     network: Network,
@@ -25,7 +25,7 @@ impl Ufvk {
     pub fn new(network: Network, key: UnifiedFullViewingKey) -> Result<Self, ViewingKeyError> {
         let encoding = key
             .encode(&network.to_parameters())
-            .map_err(|err| not_representable(&err))?;
+            .map_err(|_| ViewingKeyError::NotRepresentable)?;
         Ok(Self {
             network,
             key,
@@ -87,9 +87,9 @@ impl std::fmt::Debug for Ufvk {
 
 /// A ZIP-316 Unified Incoming Viewing Key bound to the network it encodes for.
 ///
-/// A UIVK reveals every payment its account receives, but not what the account spends.
-/// `Debug` prints only the network, and there is no `Display`: [`Uivk::encode`] is the only
-/// way to obtain the key text.
+/// A UIVK reveals incoming payments to the account's external receivers. It cannot track
+/// shielded spends or authorize payments. Use [`Uivk::encode`] for the key text.
+/// `Debug` prints only the network.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Uivk {
     network: Network,
@@ -100,7 +100,7 @@ impl Uivk {
     fn new(network: Network, key: &UnifiedIncomingViewingKey) -> Result<Self, ViewingKeyError> {
         let encoding = key
             .encode(&network.to_parameters())
-            .map_err(|err| not_representable(&err))?;
+            .map_err(|_| ViewingKeyError::NotRepresentable)?;
         Ok(Self { network, encoding })
     }
 
@@ -147,11 +147,8 @@ pub enum ViewingKeyError {
     /// The string is not a valid ZIP-316 viewing key of the requested kind.
     ///
     /// Posture: [`FailurePosture::NotRetryable`]; the caller must supply a different string.
-    #[error("viewing key is not a valid ZIP-316 encoding: {reason}")]
-    Malformed {
-        /// Parser diagnostic, without the key text.
-        reason: String,
-    },
+    #[error("invalid ZIP-316 viewing key or key kind")]
+    Malformed,
 
     /// The string encodes a viewing key for a network other than `requested`.
     ///
@@ -166,11 +163,8 @@ pub enum ViewingKeyError {
     /// The key has no ZIP-316 encoding at any supported revision.
     ///
     /// Posture: [`FailurePosture::NotRetryable`]; encoding is deterministic.
-    #[error("viewing key has no ZIP-316 encoding: {reason}")]
-    NotRepresentable {
-        /// Encoder diagnostic, without key material.
-        reason: String,
-    },
+    #[error("viewing key has no supported ZIP-316 encoding")]
+    NotRepresentable,
 }
 
 impl ViewingKeyError {
@@ -178,9 +172,9 @@ impl ViewingKeyError {
     #[must_use]
     pub const fn posture(&self) -> FailurePosture {
         match self {
-            Self::Malformed { .. }
-            | Self::NetworkMismatch { .. }
-            | Self::NotRepresentable { .. } => FailurePosture::NotRetryable,
+            Self::Malformed | Self::NetworkMismatch { .. } | Self::NotRepresentable => {
+                FailurePosture::NotRetryable
+            }
         }
     }
 
@@ -191,19 +185,11 @@ impl ViewingKeyError {
     }
 }
 
-fn not_representable(err: &UnifiedEncodingError) -> ViewingKeyError {
-    ViewingKeyError::NotRepresentable {
-        reason: err.to_string(),
-    }
-}
-
 fn decoding_error(requested: Network, err: &UnifiedDecodingError) -> ViewingKeyError {
     if let UnifiedDecodingError::NetworkMismatch { .. } = err {
         ViewingKeyError::NetworkMismatch { requested }
     } else {
-        ViewingKeyError::Malformed {
-            reason: err.to_string(),
-        }
+        ViewingKeyError::Malformed
     }
 }
 
@@ -220,6 +206,8 @@ mod tests {
         Derivation(#[from] KeyDerivationError),
         #[error(transparent)]
         ViewingKey(#[from] ViewingKeyError),
+        #[error("decoder accepted an invalid viewing key")]
+        AcceptedInvalidKey,
     }
 
     fn seeded_ufvk(network: Network) -> Result<Ufvk, TestError> {
@@ -300,11 +288,9 @@ mod tests {
             garbage.map(|_| ()),
         ] {
             let Err(err) = outcome else {
-                return Err(TestError::ViewingKey(ViewingKeyError::Malformed {
-                    reason: "decode accepted an invalid UFVK or UIVK".to_owned(),
-                }));
+                return Err(TestError::AcceptedInvalidKey);
             };
-            assert!(matches!(err, ViewingKeyError::Malformed { .. }));
+            assert!(matches!(err, ViewingKeyError::Malformed));
             assert!(!err.is_retryable());
         }
         Ok(())
