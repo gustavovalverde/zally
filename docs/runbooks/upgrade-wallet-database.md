@@ -6,6 +6,12 @@ A Zally release that moves to a newer `zcash_client_sqlite` migrates the wallet 
 
 Moving from a release on `zcash_client_sqlite 0.22.0-rc.4` to one on `0.23.0` applies 18 wallet migrations. Most of them return `CannotRevert` when asked to roll back, and Zally has no rollback path.
 
+## Outstanding signing requests
+
+Before upgrading from Zally 0.3.0, reconcile every PCZT sent to an external signer. In that release, the input lock ends 100 blocks after the proposal's target height. A PCZT can remain mineable beyond that height. Upgrading cannot recover its expiry from the old reservation record.
+
+Keep a single broadcaster. Check whether each payment has already been submitted, and finish it before selecting those inputs again. Abandon a proposal only after accounting for every copy that could still be signed or broadcast. See [the external signing runbook](sweep-with-pczt.md).
+
 ## Steps
 
 1. Stop every process that opens the wallet database.

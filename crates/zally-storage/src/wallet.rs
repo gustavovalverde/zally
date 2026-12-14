@@ -1109,11 +1109,9 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// would invalidate those dummy signatures with no recovery path, so this
     /// is the only stage at which the caller can pin a value.
     ///
-    /// The selected inputs stay excluded from other proposals until no block can include
-    /// the PCZT. An expiry height of zero never expires, so a request that would produce
-    /// one fails with [`StorageError::ProposalRejected`] of kind
-    /// [`ProposalRejectionKind::Other`](crate::ProposalRejectionKind::Other) and holds no
-    /// inputs.
+    /// The selected inputs stay excluded from other proposals through the later of the
+    /// PCZT's expiry and the original lock window. An explicit expiry of zero keeps them
+    /// excluded until the owner releases the inputs or extraction stores the spend.
     ///
     /// The returned bytes are not yet authorized; the wallet layer wraps them as
     /// `zally_pczt::PcztBytes` and routes through the `Signer` role before extraction.

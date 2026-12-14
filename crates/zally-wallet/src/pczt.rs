@@ -36,12 +36,10 @@ impl Wallet {
     /// The returned bytes carry the wallet's network and must be proven and authorized via
     /// [`Wallet::prove_pczt`] and [`Wallet::sign_pczt`] before submission.
     ///
-    /// Other proposals cannot select the PCZT's inputs while any block can still include it,
-    /// and for at least 100 blocks past its target height. Abandoning the PCZT, or a role
-    /// judging it unmineable, releases them sooner. A target expiry height of zero would let
-    /// the PCZT be mined at any later height, so it fails with
-    /// [`WalletError::ProposalRejected`] of kind [`Other`](ProposalRejectionKind::Other) and
-    /// holds no inputs.
+    /// The wallet reserves inputs through the later of the PCZT's expiry and 100 blocks
+    /// after its target height. An explicit expiry of zero keeps the inputs reserved
+    /// indefinitely. Keep the original PCZT so you can complete or [abandon](Self::abandon_pczt)
+    /// it. A verdict that the PCZT can never be mined also releases the inputs.
     ///
     /// `not_retryable` on validation failure or insufficient balance; `retryable` on
     /// transient I/O against the wallet database or on inputs locked by a concurrent

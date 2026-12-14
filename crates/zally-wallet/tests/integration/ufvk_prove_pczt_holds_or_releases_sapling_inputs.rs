@@ -19,7 +19,7 @@ use zally_chain::UnmineableReason;
 use zally_core::{AccountId, BlockHeight, Network, PaymentRecipient};
 use zally_keys::SeedMaterial;
 use zally_pczt::{PcztBytes, PcztError, Prover};
-use zally_storage::{ProposalRejectionKind, Sqlite, SqliteOptions};
+use zally_storage::{Sqlite, SqliteOptions};
 use zally_testkit::TempWalletPath;
 use zally_wallet::{ProposalPlan, Wallet, WalletError};
 use zcash_keys::keys::UnifiedSpendingKey;
@@ -267,12 +267,12 @@ async fn a_pczt_keeps_its_inputs_locked_for_as_long_as_it_can_be_mined() -> Resu
 
     advance_to(base, &wallets, PROPOSAL_LOCK_EXPIRY_HEIGHT - 1).await?;
     assert!(
-        short_expiry.holds_its_note().await?,
+        short_expiry.is_note_held().await?,
         "a PCZT that expires inside the proposal's lock window keeps the whole window"
     );
     advance_to(base, &wallets, PROPOSAL_LOCK_EXPIRY_HEIGHT).await?;
     assert!(
-        !short_expiry.holds_its_note().await?,
+        !short_expiry.is_note_held().await?,
         "the proposal's lock window ends on schedule for a PCZT that expired inside it"
     );
     for (pending, label) in [
@@ -280,67 +280,54 @@ async fn a_pczt_keeps_its_inputs_locked_for_as_long_as_it_can_be_mined() -> Resu
         (&long_expiry, "caller-chosen"),
     ] {
         assert!(
-            pending.holds_its_note().await?,
+            pending.is_note_held().await?,
             "a PCZT with a {label} expiry still holds its note after the proposal's lock window"
         );
     }
 
     advance_to(base, &wallets, NU7_DEFAULT_EXPIRY_HEIGHT - 1).await?;
     assert!(
-        default_expiry.holds_its_note().await?,
+        default_expiry.is_note_held().await?,
         "the default-expiry PCZT can still be mined in the next block"
     );
     advance_to(base, &wallets, NU7_DEFAULT_EXPIRY_HEIGHT).await?;
     assert!(
-        !default_expiry.holds_its_note().await?,
+        !default_expiry.is_note_held().await?,
         "the default-expiry PCZT's note is released once no block can include the PCZT"
     );
     assert!(
-        long_expiry.holds_its_note().await?,
+        long_expiry.is_note_held().await?,
         "the caller-chosen expiry outlasts the default one"
     );
 
     advance_to(base, &wallets, LONG_EXPIRY_HEIGHT - 1).await?;
     assert!(
-        long_expiry.holds_its_note().await?,
+        long_expiry.is_note_held().await?,
         "the caller-chosen-expiry PCZT can still be mined in the next block"
     );
     advance_to(base, &wallets, LONG_EXPIRY_HEIGHT).await?;
     assert!(
-        !long_expiry.holds_its_note().await?,
+        !long_expiry.is_note_held().await?,
         "the caller-chosen-expiry PCZT's note is released once no block can include the PCZT"
     );
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pczt_that_would_never_expire_is_refused_without_holding_its_inputs()
--> Result<(), TestError> {
+async fn a_pczt_with_no_expiry_keeps_its_inputs_until_explicit_release() -> Result<(), TestError> {
     let funded = spendable_sapling_chain().await?;
-    let UfvkWallet {
-        _temp,
-        wallet,
-        account_id,
-    } = ufvk_wallet(&funded).await?;
-    let payment = self_payment(&wallet, account_id).await?;
-
-    let refused = wallet
+    let monitor = ufvk_wallet(&funded).await?;
+    let wallet = &monitor.wallet;
+    let payment = self_payment(wallet, monitor.account_id).await?;
+    let pczt = wallet
         .propose_pczt(payment.clone(), Some(BlockHeight::from(0)))
-        .await;
-    assert!(
-        matches!(
-            refused,
-            Err(WalletError::ProposalRejected {
-                kind: ProposalRejectionKind::Other,
-                ..
-            })
-        ),
-        "{refused:?}"
-    );
-    assert!(
-        !holds_its_note(&wallet, &payment).await?,
-        "the refused PCZT leaves the wallet's only note selectable"
-    );
+        .await?;
+    assert_eq!(*pczt.parse()?.global().expiry_height(), 0);
+
+    advance_to(&funded.base, &[wallet], LONG_EXPIRY_HEIGHT + 1).await?;
+    assert!(is_note_held(wallet, &payment).await?);
+    wallet.abandon_pczt(&pczt).await?;
+    assert!(!is_note_held(wallet, &payment).await?);
     Ok(())
 }
 
@@ -351,8 +338,8 @@ struct PendingPczt {
 }
 
 impl PendingPczt {
-    async fn holds_its_note(&self) -> Result<bool, TestError> {
-        holds_its_note(&self.ufvk.wallet, &self.payment).await
+    async fn is_note_held(&self) -> Result<bool, TestError> {
+        is_note_held(&self.ufvk.wallet, &self.payment).await
     }
 }
 
@@ -386,13 +373,12 @@ async fn advance_to(
     Ok(())
 }
 
-/// Whether a PCZT holds the wallet's only note, judged by proposing the same payment again.
-///
-/// A proposal that succeeds locks the note itself, so a wallet that reports `false` holds the
-/// note for the new PCZT afterward.
-async fn holds_its_note(wallet: &Wallet, payment: &ProposalPlan) -> Result<bool, TestError> {
+async fn is_note_held(wallet: &Wallet, payment: &ProposalPlan) -> Result<bool, TestError> {
     match wallet.propose_pczt(payment.clone(), None).await {
-        Ok(_) => Ok(false),
+        Ok(competing) => {
+            wallet.abandon_pczt(&competing).await?;
+            Ok(false)
+        }
         Err(WalletError::InsufficientBalance { .. }) => Ok(true),
         Err(other) => Err(other.into()),
     }
