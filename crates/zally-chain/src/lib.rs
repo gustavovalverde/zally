@@ -1,11 +1,14 @@
 //! Zally chain-read and broadcast plane.
 //!
 //! Defines the [`ChainSource`] and [`Submitter`] trait surfaces consumed by
-//! [`zally_wallet`](https://docs.rs/zally-wallet). A `ZinderChainSource` plus
-//! `ZinderSubmitter` implementation is available behind the `zinder` cargo feature;
-//! `zally_testkit::MockChainSource` and `MockSubmitter` cover unit-test wiring.
+//! [`zally_wallet`](https://docs.rs/zally-wallet), plus the optional [`MempoolSource`] read
+//! plane for unmined transactions. A `ZinderChainSource` plus `ZinderSubmitter`
+//! implementation is available behind the `zinder` cargo feature; `ZinderChainSource` also
+//! implements `MempoolSource`. `zally_testkit::MockChainSource` and `MockSubmitter` cover
+//! unit-test wiring.
 
 mod error;
+mod mempool_source;
 mod source;
 mod submitter;
 mod transaction;
@@ -19,6 +22,11 @@ pub use error::{ChainSourceError, SubmitterError};
 /// posture type from `zally_chain` without taking a direct `zally_core` dependency.
 pub use zally_core::FailurePosture;
 
+pub use mempool_source::{
+    MempoolEvent, MempoolEventCursor, MempoolEventEnvelope, MempoolEventEnvelopeStream,
+    MempoolEventStreamStart, MempoolEvictionReason, MempoolSnapshotPage, MempoolSnapshotRequest,
+    MempoolSource, MempoolTransaction,
+};
 pub use source::{
     BlockHeightRange, BlockId, ChainEpoch, ChainEpochCommitted, ChainEpochId, ChainEvent,
     ChainEventCursor, ChainEventCursorRecovery, ChainEventEnvelope, ChainEventEnvelopeStream,

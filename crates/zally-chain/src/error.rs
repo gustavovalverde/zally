@@ -30,9 +30,9 @@ pub(crate) fn posture_for_indexer(policy: IndexerRetryPolicy) -> FailurePosture 
     )]
     match policy {
         IndexerRetryPolicy::RetryWithBackoff => FailurePosture::Retryable,
-        IndexerRetryPolicy::RefreshChainEpoch | IndexerRetryPolicy::RestartFromEarliestRetained => {
-            FailurePosture::Restartable
-        }
+        IndexerRetryPolicy::RefreshChainEpoch
+        | IndexerRetryPolicy::RestartFromEarliestRetained
+        | IndexerRetryPolicy::RefreshMempoolSnapshot => FailurePosture::Restartable,
         IndexerRetryPolicy::OperatorActionRequired => FailurePosture::RequiresOperator,
         IndexerRetryPolicy::ClientError => FailurePosture::NotRetryable,
         _ => FailurePosture::RequiresOperator,
@@ -298,6 +298,34 @@ pub enum ChainSourceError {
         /// What is wrong with the bytes.
         source: crate::TransactionParseError,
     },
+
+    /// The source no longer retains a mempool snapshot page cursor or mempool-event cursor.
+    ///
+    /// Posture: [`FailurePosture::Restartable`]. Discard every page of the current snapshot walk
+    /// and the event cursor, read a fresh snapshot from its first page, then subscribe from that
+    /// snapshot's event stream start.
+    #[error("mempool cursor expired; read a fresh mempool snapshot")]
+    MempoolCursorExpired,
+
+    /// The source does not recognize a mempool cursor: it was issued by another store or is
+    /// corrupt.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`] for the request that carried it. Discard the
+    /// cursor and read a fresh snapshot from its first page.
+    #[error("mempool cursor is not recognized by the source; read a fresh mempool snapshot")]
+    MempoolCursorInvalid,
+
+    /// A mempool snapshot page violated the snapshot walk contract.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]. The source answered outside its contract:
+    /// a page above the requested size, a walk whose events resume cursor changed, a continuation
+    /// without progress, or a source tip other than the
+    /// epoch's visible tip.
+    #[error("malformed mempool snapshot page: {reason}")]
+    MalformedMempoolSnapshot {
+        /// Contract violation.
+        reason: String,
+    },
 }
 
 impl ChainSourceError {
@@ -306,12 +334,13 @@ impl ChainSourceError {
     pub fn posture(&self) -> FailurePosture {
         match self {
             Self::Unavailable { .. } | Self::BlockingTaskFailed { .. } => FailurePosture::Retryable,
-            Self::ChainEpochPinUnavailable | Self::ChainEventCursorExpired { .. } => {
-                FailurePosture::Restartable
-            }
+            Self::ChainEpochPinUnavailable
+            | Self::ChainEventCursorExpired { .. }
+            | Self::MempoolCursorExpired => FailurePosture::Restartable,
             Self::BlockHeightBelowFloor { .. }
             | Self::BlockHeightAboveVisibleTip { .. }
-            | Self::ChainEventCursorInvalid => FailurePosture::NotRetryable,
+            | Self::ChainEventCursorInvalid
+            | Self::MempoolCursorInvalid => FailurePosture::NotRetryable,
             Self::NetworkMismatch { .. }
             | Self::CapabilitiesUnavailable { .. }
             | Self::ContractRevisionUnsupported { .. }
@@ -320,6 +349,7 @@ impl ChainSourceError {
             | Self::CompactBlockStreamOrder { .. }
             | Self::MalformedSubtreeRootPage { .. }
             | Self::MalformedTransparentUtxoSet { .. }
+            | Self::MalformedMempoolSnapshot { .. }
             | Self::TreeStateAnchorHeightMismatch { .. }
             | Self::ShieldedPoolUnsupported { .. }
             | Self::TransactionAbsenceUnprovable { .. }
@@ -472,6 +502,18 @@ mod tests {
             (
                 ChainSourceError::ChainEventCursorInvalid,
                 FailurePosture::NotRetryable,
+            ),
+            (
+                ChainSourceError::MempoolCursorExpired,
+                FailurePosture::Restartable,
+            ),
+            (
+                ChainSourceError::MempoolCursorInvalid,
+                FailurePosture::NotRetryable,
+            ),
+            (
+                ChainSourceError::MalformedMempoolSnapshot { reason: "x".into() },
+                FailurePosture::RequiresOperator,
             ),
             (
                 ChainSourceError::CapabilitiesUnavailable {
@@ -643,6 +685,10 @@ mod tests {
         );
         assert_eq!(
             posture_for_indexer(IndexerRetryPolicy::RestartFromEarliestRetained),
+            FailurePosture::Restartable,
+        );
+        assert_eq!(
+            posture_for_indexer(IndexerRetryPolicy::RefreshMempoolSnapshot),
             FailurePosture::Restartable,
         );
         assert_eq!(

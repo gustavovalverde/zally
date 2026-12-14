@@ -128,6 +128,14 @@ A name must survive a change of its implementation.
 | `ChainEventCursor` | `zally-chain` | Opaque cursor for resuming chain-event streams without exposing backend internals. |
 | `ChainEventStreamStart` | `zally-chain` | Explicit chain-event subscription start position (`AfterCursor` \| `EarliestRetained` \| `LiveTail`). |
 | `ChainEventEnvelope` | `zally-chain` | Cursor-bound chain event consumed by sync drivers. |
+| `MempoolSource` | `zally-chain` | Optional trait over `ChainSource` for reading the source's mempool: bounded snapshot pages and cursor-bound mempool events. `ZinderChainSource` implements it. |
+| `MempoolSnapshotRequest` | `zally-chain` | One page request of a mempool snapshot walk: the page bound and, on a continued walk, the source's opaque page cursor. `Debug` omits the cursor. |
+| `MempoolSnapshotPage` | `zally-chain` | One bounded snapshot page: the serving `ChainEpoch`, the snapshot age, its transactions, the next page request, and the event stream start every page of the walk shares. |
+| `MempoolTransaction` | `zally-chain` | Network-tagged unmined transaction: the source-reported `TxId`, the serialized bytes, and `observed_at_height`, the source's visible tip when it first saw the transaction. `Debug` omits the bytes. |
+| `MempoolEventCursor` | `zally-chain` | Network-tagged, opaque mempool-event cursor, independent of `ChainEventCursor`. `Debug` omits the bytes. |
+| `MempoolEventStreamStart` | `zally-chain` | Explicit mempool-event subscription start position (`AfterCursor` \| `EarliestRetained`). |
+| `MempoolEventEnvelope` | `zally-chain` | Cursor-bound `MempoolEvent` (`Added` \| `Invalidated` \| `Mined`). |
+| `MempoolEvictionReason` | `zally-chain` | Why a transaction left the mempool unmined: `Conflict`, `Expired`, `LowFee`, `NodeRejected`, or `Unknown`. |
 | `Submitter` | `zally-chain` | Trait for transaction broadcast. |
 | `TransactionParseError` | `zally-chain` | Typed rejection of malformed serialized transaction bytes at the chain-plane boundary. |
 | `TransactionHeader` | `zally-chain` | Version, consensus branch, and expiry height of a serialized transaction or a PCZT. `check_mineable` says whether any block after a given tip can still include it. |
@@ -261,6 +269,8 @@ Account transaction history made this additive change:
 
 - Added `list_transaction_history` with a default implementation that fails with `StorageError::OperationUnsupported`, so existing implementations keep compiling and never answer with a silently empty history.
 
+`MempoolSource` is a separate trait, so existing `ChainSource` implementations compile unchanged, and the new `ChainSourceError` variants (`MempoolCursorExpired`, `MempoolCursorInvalid`, and `MalformedMempoolSnapshot`) extend a `#[non_exhaustive]` enum.
+
 The minimum source reorg window made this breaking change to `ChainSource`, a public trait:
 
 - Added `reorg_window_blocks`, the depth of the deepest reorg the source follows.
@@ -328,6 +338,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **CHAIN-5**: A chain-event subscription states its start position explicitly through `ChainEventStreamStart` (`AfterCursor` | `EarliestRetained` | `LiveTail`); there is no implicit empty-cursor default.
 - **CHAIN-6**: `parse_transaction_expiry_height` parses a serialized transaction through the same librustzcash family as the chain plane and returns its `BlockHeight` without pulling a storage backend into the caller.
 - **CHAIN-7**: `parse_transaction_header` returns a transaction's `TransactionHeader`, and `TransactionHeader::from_pczt_global` builds one from a PCZT's global fields. `TransactionHeader::check_mineable(network, tip_height)` judges the block after the tip with `BranchId::for_height` and `TxVersion::valid_in_branch`: it rejects a transaction that expired, that commits to a consensus branch the chain has left, or whose version the branch no longer accepts. A transaction committed to a branch that activates later is not rejected.
+- **CHAIN-8**: `MempoolSource` optionally supplies paged snapshots and resumable events. Start the stream at the snapshot's event cursor, deduplicate replays, and take a fresh snapshot when the cursor expires. On clean stream closure, resume after the last applied cursor. The adapter rejects cross-network cursors before connecting. Events carry the source network and are advisory, including `Mined`. Canonical sync decides when to credit a payment. See [ADR-0012](../adrs/0012-mempool-read-boundary.md).
 - **CHAIN-9**: `ChainSource::mined_transaction(epoch, tx_id)` returns a `MinedTransaction` with the exact bytes of a transaction mined in a canonical block the epoch makes visible, and that block's height and hash. It returns `None` for a transaction in no such block, including one only in the mempool; a source that cannot prove that absence fails with `ChainSourceError::TransactionAbsenceUnprovable` instead. A source that keeps no bytes for a mined transaction fails with `ChainSourceError::TransactionBytesUnavailable`; `ZinderChainSource` keeps them only when the Zinder ingest `raw_blob_policy` retains transactions. Bytes that do not parse, that carry trailing bytes, or that encode another transaction fail with `ChainSourceError::MalformedTransaction`. Asking reveals interest in the transaction to the source's operator, so only an explicit caller request asks (SYNC-15). The source does not retry.
 
 ### Sync and scanning (SYNC)

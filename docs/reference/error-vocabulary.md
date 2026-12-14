@@ -64,17 +64,20 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `BlockHeightBelowFloor` | `not_retryable` | Requested height is below the source's earliest available block. |
 | `BlockHeightAboveVisibleTip` | `not_retryable` | Requested height is above the epoch's visible tip; acquire a new `ChainEpoch`. |
 | `NetworkMismatch` | `requires_operator` | The source serves a different network than the caller asked for. |
-| `CapabilitiesUnavailable` | `requires_operator` | The endpoint does not advertise every capability required for event-driven native sync. |
+| `CapabilitiesUnavailable` | `requires_operator` | The endpoint does not advertise every capability the call requires: those of event-driven native sync, or the mempool snapshot or mempool-event capability of a `MempoolSource` read. |
 | `ContractRevisionUnsupported` | `requires_operator` | The endpoint contract revision is older than the linked `zinder-client` requires (revision 8 for `zinder-client` 0.29.0). |
 | `ChainEpochPinUnavailable` | `restartable` | The pinned epoch expired; restart the wallet sync against a fresh epoch. |
 | `ChainEventCursorExpired` | `restartable` | Reconcile the wallet against a fresh epoch, then subscribe from the earliest retained event. |
 | `ChainEventCursorInvalid` | `not_retryable` | The source did not issue the resume cursor; discard it and subscribe from the earliest retained event. |
+| `MempoolCursorExpired` | `restartable` | The source no longer retains the mempool snapshot page cursor or mempool-event cursor; discard the walk and the event cursor and read a fresh mempool snapshot. |
+| `MempoolCursorInvalid` | `not_retryable` | The source did not issue the mempool cursor; discard it and read a fresh mempool snapshot. |
 | `TransactionAbsenceUnprovable` | `requires_operator` | The source missed a transaction but cannot prove it absent, because its history starts after genesis (`first_available_height`) or its server predates typed absence answers. The transaction stays unjudged; point the wallet at a source that retains complete history. |
 | `MalformedCompactBlock` | `requires_operator` | The source returned bytes that did not decode; investigate the upstream version. |
 | `CompactBlockStreamOrder` | `requires_operator` | A compact-block range was incomplete, duplicated, or out of order. |
 | `TreeStateAnchorHeightMismatch` | `requires_operator` | A tree-state artifact did not match the exact requested anchor height. |
 | `MalformedSubtreeRootPage` | `requires_operator` | A subtree-root page exceeded its requested count or violated index or height ordering. |
 | `MalformedTransparentUtxoSet` | `requires_operator` | A UTXO set contained a future-height output, duplicate outpoint, or receiver mismatch. |
+| `MalformedMempoolSnapshot` | `requires_operator` | The endpoint rejected a malformed snapshot response, or a page carried more transactions than requested, changed its event start within one walk, returned an empty or unchanged continuation cursor, continued without transactions, or named a source tip other than its epoch's visible tip. |
 | `BlockingTaskFailed` | `retryable` | A `spawn_blocking` task panicked or was cancelled. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root query path on this chain source. |
 | `Indexer(IndexerError)` | Mirrors `IndexerError::retry_policy` | Lossless pass-through of a `zinder-client` error. |
