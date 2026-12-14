@@ -3,7 +3,7 @@
 //!
 //! Until then, the inputs stay locked against other proposals for at least as long as the
 //! PCZT can be mined, whether its expiry is the NU7 default or one the caller chose, and a
-//! PCZT that would never expire is refused.
+//! PCZT that never expires holds them until it is abandoned.
 //!
 //! The UFVK wallet tracks the funded account of a seeded wallet on the same mock chain. Its
 //! only note is the internal-scope Sapling note the seeded wallet shielded into, so a PCZT it
