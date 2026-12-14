@@ -16,12 +16,12 @@ use zcash_client_sqlite::AccountUuid;
 
 use crate::error::StorageError;
 
-const PROPOSAL_METADATA_KEY: &str = "zcash_client_backend:proposal_info";
+const PROPOSAL_ACCOUNT_KEY: &str = "zcash_client_backend:proposal_info";
 const OUTPUT_RECIPIENT_KEY: &str = "zcash_client_backend:output_info";
 
 /// Layout of `zcash_client_backend`'s `ProposalInfo<AccountUuid>`.
 #[derive(Debug, Deserialize, Serialize)]
-struct ProposalMetadata {
+struct ProposalAccountBinding {
     from_account: AccountUuid,
     target_height: u32,
 }
@@ -70,11 +70,11 @@ pub(super) fn rebind_pczt_account(
     let proposal = pczt
         .global()
         .proprietary()
-        .get(PROPOSAL_METADATA_KEY)
-        .and_then(|encoded| decode_exact::<ProposalMetadata>(encoded))
+        .get(PROPOSAL_ACCOUNT_KEY)
+        .and_then(|encoded| decode_exact::<ProposalAccountBinding>(encoded))
         .filter(|proposal| proposal.from_account == recorded)
         .ok_or_else(|| unbindable("its funding account is not the one its owner recorded"))?;
-    let rebound_proposal = encode(&ProposalMetadata {
+    let rebound_proposal = encode(&ProposalAccountBinding {
         from_account: rebuilt,
         target_height: proposal.target_height,
     })?;
@@ -145,7 +145,7 @@ impl ReboundRecipients {
     /// the account.
     fn apply(self, pczt: pczt::Pczt, proposal: Vec<u8>) -> Result<pczt::Pczt, StorageError> {
         let mut updater = Updater::new(pczt).update_global_with(|mut global| {
-            global.set_proprietary(PROPOSAL_METADATA_KEY.to_owned(), proposal);
+            global.set_proprietary(PROPOSAL_ACCOUNT_KEY.to_owned(), proposal);
         });
         if !self.sapling.is_empty() {
             updater = updater
@@ -246,8 +246,8 @@ fn decode_exact<T: DeserializeOwned + Serialize>(encoded: &[u8]) -> Option<T> {
     (reencoded == encoded).then_some(decoded)
 }
 
-fn encode<T: Serialize>(metadata: &T) -> Result<Vec<u8>, StorageError> {
-    postcard::to_allocvec(metadata)
+fn encode<T: Serialize>(binding: &T) -> Result<Vec<u8>, StorageError> {
+    postcard::to_allocvec(binding)
         .map_err(|err| unbindable(format!("its account metadata did not encode: {err}")))
 }
 
@@ -353,7 +353,7 @@ mod tests {
         let proposal = proposal_bytes(from_account)?;
         let mut tagged = Updater::new(finalized)
             .update_global_with(|mut global| {
-                global.set_proprietary(PROPOSAL_METADATA_KEY.to_owned(), proposal);
+                global.set_proprietary(PROPOSAL_ACCOUNT_KEY.to_owned(), proposal);
                 global.set_proprietary(OWNER_KEY.to_owned(), vec![0x42; 32]);
             })
             .finish();
@@ -492,14 +492,14 @@ mod tests {
     }
 
     fn proposal_bytes(from_account: AccountUuid) -> Result<Vec<u8>, StorageError> {
-        encode(&ProposalMetadata {
+        encode(&ProposalAccountBinding {
             from_account,
             target_height: TARGET_HEIGHT,
         })
     }
 
     #[test]
-    fn metadata_encodings_match_the_upstream_layout() -> Result<(), StorageError> {
+    fn account_encodings_match_the_upstream_layout() -> Result<(), StorageError> {
         let mut proposal = vec![0x11; 16];
         proposal.extend([0xac, 0x02]);
         assert_eq!(proposal_bytes(account(0x11))?, proposal);
@@ -515,7 +515,7 @@ mod tests {
     #[test]
     fn rebinding_changes_only_the_funding_account() -> Result<(), StorageError> {
         let original = pczt_with_global(&[
-            (PROPOSAL_METADATA_KEY, proposal_bytes(account(0x11))?),
+            (PROPOSAL_ACCOUNT_KEY, proposal_bytes(account(0x11))?),
             (OWNER_KEY, vec![0x42; 32]),
         ])?;
 
@@ -523,7 +523,7 @@ mod tests {
 
         let proprietary = rebound.global().proprietary();
         assert_eq!(
-            proprietary.get(PROPOSAL_METADATA_KEY),
+            proprietary.get(PROPOSAL_ACCOUNT_KEY),
             Some(&proposal_bytes(account(0x22))?)
         );
         assert_eq!(proprietary.get(OWNER_KEY), Some(&vec![0x42; 32]));
@@ -586,15 +586,15 @@ mod tests {
     }
 
     #[test]
-    fn rebinding_refuses_metadata_it_cannot_verify() -> Result<(), StorageError> {
+    fn rebinding_refuses_a_proposal_it_cannot_verify() -> Result<(), StorageError> {
         let mut trailing = proposal_bytes(account(0x11))?;
         trailing.push(0);
         let mut overlong_height = vec![0x11; 16];
         overlong_height.extend([0xac, 0x82, 0x00]);
         for global in [
-            vec![(PROPOSAL_METADATA_KEY, proposal_bytes(account(0x33))?)],
-            vec![(PROPOSAL_METADATA_KEY, trailing)],
-            vec![(PROPOSAL_METADATA_KEY, overlong_height)],
+            vec![(PROPOSAL_ACCOUNT_KEY, proposal_bytes(account(0x33))?)],
+            vec![(PROPOSAL_ACCOUNT_KEY, trailing)],
+            vec![(PROPOSAL_ACCOUNT_KEY, overlong_height)],
             vec![(OWNER_KEY, vec![0x42; 32])],
         ] {
             let outcome =
