@@ -41,6 +41,8 @@ const PAYMENT_ZAT: u64 = 50_000;
 const PAYMENT_HEIGHT: u32 = 20;
 /// Tip of the recipient's chain once the payment has two blocks above it.
 const RECIPIENT_TIP_HEIGHT: u32 = PAYMENT_HEIGHT + 2;
+/// Memo lookup timeout of the wallet whose source never answers the lookup.
+const STALLED_LOOKUP_TIMEOUT_MS: u64 = 250;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_received_memo_is_retrieved_only_on_request_and_survives_a_reopen()
@@ -194,7 +196,8 @@ async fn a_memo_lookup_refuses_a_receive_or_bytes_it_cannot_match_and_stores_not
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_memo_lookup_refuses_a_receive_its_compact_block_misplaced_and_stores_nothing()
 -> Result<(), FixtureError> {
-    let paid = PaidRecipient::paid_with(CompactOutputOrder::Reversed).await?;
+    let paid =
+        PaidRecipient::paid_with(CompactOutputOrder::Reversed, WalletOptions::default()).await?;
     let base = &paid.recipient;
     assert_ne!(
         paid.receive.output_index, paid.paid_output_index,
@@ -277,7 +280,11 @@ async fn a_memo_lookup_stores_nothing_when_the_source_holds_the_receive_in_anoth
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_memo_lookup_timeout_leaves_the_receive_available_for_retry() -> Result<(), FixtureError>
 {
-    let paid = PaidRecipient::new().await?;
+    let paid = PaidRecipient::paid_with(
+        CompactOutputOrder::AsMined,
+        WalletOptions::default().with_source_lookup_timeout_ms(STALLED_LOOKUP_TIMEOUT_MS),
+    )
+    .await?;
     let base = &paid.recipient;
     paid.serve_payment_bytes(paid.payment_bytes.clone());
     let stalled = LookupChain {
@@ -380,10 +387,13 @@ impl CompactOutputOrder {
 
 impl PaidRecipient {
     async fn new() -> Result<Self, FixtureError> {
-        Self::paid_with(CompactOutputOrder::AsMined).await
+        Self::paid_with(CompactOutputOrder::AsMined, WalletOptions::default()).await
     }
 
-    async fn paid_with(order: CompactOutputOrder) -> Result<Self, FixtureError> {
+    async fn paid_with(
+        order: CompactOutputOrder,
+        options: WalletOptions,
+    ) -> Result<Self, FixtureError> {
         let sender = funded_chain(PRE_FUNDING_TIP_HEIGHT).await?;
         let sender_base = &sender.base;
         sender_base
@@ -391,11 +401,7 @@ impl PaidRecipient {
             .advance_tip(BlockHeight::from(SPEND_TIP_HEIGHT));
         sync_to_tip(&sender_base.wallet, sender_base.chain.as_ref()).await?;
 
-        let recipient = chain_wallet_with_options(
-            PAYMENT_HEIGHT - 1,
-            WalletOptions::default().with_source_lookup_timeout_ms(250),
-        )
-        .await?;
+        let recipient = chain_wallet_with_options(PAYMENT_HEIGHT - 1, options).await?;
         let sapling_receiver = sapling_receiver_of(&recipient).await?;
         let network = recipient.network;
         let submitter = transaction_id_submitter(network);
