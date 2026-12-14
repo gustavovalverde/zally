@@ -44,7 +44,9 @@ impl Redactor {
     ///
     /// Each Sapling spend that still needs a signature keeps its witness, which the
     /// signer needs to check the spend's nullifier. [`crate::Signer`] derives the
-    /// matching proof-generation key from its own seed and does not return it.
+    /// matching proof-generation key from its own seed and does not return it. A signed
+    /// Sapling spend keeps its signature but not its witness, and the signer leaves it
+    /// unchanged.
     ///
     /// **Only share with a signer trusted with viewing authority.** The copy can
     /// include full viewing keys, derivation paths, spend randomizers, recipients,

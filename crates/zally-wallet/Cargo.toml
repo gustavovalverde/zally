@@ -53,7 +53,7 @@ zip321.workspace = true
 async-trait.workspace = true
 incrementalmerkletree.workspace = true
 orchard.workspace = true
-pczt = { workspace = true, features = ["zcp-builder"] }
+pczt = { workspace = true, features = ["io-finalizer", "zcp-builder"] }
 rand.workspace = true
 sapling.workspace = true
 secp256k1.workspace = true

@@ -6,9 +6,9 @@
 //! gap limit; matched inputs are signed by deriving the corresponding `secp256k1::SecretKey`
 //! and calling `Signer::sign_transparent`.
 //!
-//! A Sapling spend the account owns but that lacks a proof-generation key receives the owning
-//! scope's key so the upstream signer can check its nullifier. The key is removed again before
-//! the PCZT is returned.
+//! A Sapling spend that already carries a signature keeps it. An unsigned Sapling spend the
+//! account controls but that lacks a proof-generation key receives the owning scope's key so the
+//! upstream signer can check its nullifier. The key is removed again before the PCZT is returned.
 
 use pczt::Pczt;
 use pczt::roles::{
@@ -27,7 +27,7 @@ use zcash_transparent::keys::{AccountPrivKey, NonHardenedChildIndex};
 
 use crate::bytes::PcztBytes;
 use crate::error::PcztError;
-use crate::sapling_keys::owned_proof_generation_key;
+use crate::sapling_keys::{account_proof_generation_key, is_account_spend};
 
 /// Maximum number of non-hardened child indices to enumerate per scope when matching
 /// transparent inputs to wallet-owned keys.
@@ -67,10 +67,18 @@ impl Signer {
     /// the gap limit. Returns [`PcztError::NoMatchingKeys`] when the seed cannot authorize
     /// any spend in the PCZT.
     ///
-    /// A Sapling spend is signed only after its nullifier checks out against the account's
-    /// keys, which needs the spend's witness. A spend without a proof-generation key, such as
-    /// one in a [`crate::Redactor`] copy, is checked with the account's key, and the returned
-    /// PCZT omits that key again.
+    /// A Sapling spend that already carries a signature keeps it unchanged, so a partially
+    /// signed PCZT combines with the other signers' responses. Signing does not check an
+    /// existing signature; extraction does. Spends of another key are left for their own
+    /// signer. A dummy spend is never signed here: its own key signs it when the PCZT's
+    /// inputs and outputs are finalized, before export.
+    ///
+    /// An unsigned Sapling spend the account controls is signed only after its nullifier checks
+    /// out against the account's keys, which needs the spend's witness. A spend without a
+    /// proof-generation key, such as one in a [`crate::Redactor`] copy, is checked with the
+    /// account's key, and the returned PCZT omits that key again. An account spend that fails
+    /// the check returns [`PcztError::UpstreamFailed`] (`not_retryable`) instead of being
+    /// skipped.
     #[allow(
         clippy::unused_async,
         clippy::unused_async_trait_impl,
@@ -86,7 +94,6 @@ impl Signer {
         validate_network(&pczt, self.network)?;
 
         let parsed = pczt.parse()?;
-        let sapling_count = parsed.sapling().spends().len();
         let orchard_count = parsed.orchard().actions().len();
         let ironwood_count = parsed.ironwood().actions().len();
         let transparent_scripts: Vec<Vec<u8>> = parsed
@@ -105,16 +112,14 @@ impl Signer {
             },
         )?;
 
-        let (parsed, sapling_keys) =
-            add_owned_sapling_proof_generation_keys(parsed, usk.sapling())?;
+        let (parsed, sapling_spends) = key_account_sapling_spends(parsed, usk.sapling())?;
         let mut upstream =
             UpstreamSigner::new(parsed).map_err(|err| PcztError::UpstreamFailed {
                 reason: format!("pczt signer init failed: {err:?}"),
                 is_retryable: false,
             })?;
 
-        let sapling_total =
-            sign_sapling_spends(&mut upstream, &usk, sapling_count, &sapling_keys.unowned)?;
+        let sapling_total = sign_sapling_spends(&mut upstream, &usk, &sapling_spends)?;
         let orchard_total = sign_orchard_spends(&mut upstream, &usk, orchard_count)?;
         let ironwood_total = sign_ironwood_spends(&mut upstream, &usk, ironwood_count)?;
         let transparent_total =
@@ -125,46 +130,52 @@ impl Signer {
         }
 
         let signed_pczt =
-            remove_sapling_proof_generation_keys(upstream.finish(), &sapling_keys.added);
+            remove_sapling_proof_generation_keys(upstream.finish(), &sapling_spends.keyed);
         PcztBytes::from_pczt(signed_pczt, self.network)
     }
 }
 
-/// Indices of the Sapling spends that lacked a proof-generation key when signing began.
+/// The account's Sapling spends, by index in the PCZT's Sapling bundle.
 #[derive(Default)]
-struct SaplingSpendKeys {
-    /// Spends given the account's key, which the signed PCZT must not carry.
-    added: Vec<usize>,
-    /// Spends of notes that belong to another key.
-    unowned: Vec<usize>,
+struct AccountSaplingSpends {
+    /// Number of spends that carried a signature before signing began, which stays unchanged.
+    signed_count: usize,
+    /// Spends awaiting the account's signature.
+    unsigned: Vec<usize>,
+    /// Unsigned spends given the account's key, which the signed PCZT must not carry.
+    keyed: Vec<usize>,
 }
 
-/// Sets the owning account scope's proof-generation key on each Sapling spend that lacks one, so
-/// the upstream signer can check the spend's nullifier.
-fn add_owned_sapling_proof_generation_keys(
+/// Finds the Sapling spends the account controls and sets the owning scope's proof-generation
+/// key on each unsigned one that lacks a key, so the upstream signer can check its nullifier.
+fn key_account_sapling_spends(
     pczt: Pczt,
     sapling_key: &ExtendedSpendingKey,
-) -> Result<(Pczt, SaplingSpendKeys), PcztError> {
-    let mut spend_keys = SaplingSpendKeys::default();
+) -> Result<(Pczt, AccountSaplingSpends), PcztError> {
+    let mut account_spends = AccountSaplingSpends::default();
     let keyed = Updater::new(pczt)
         .update_sapling_with(|mut updater| {
-            let owned_keys = updater
-                .bundle()
-                .spends()
-                .iter()
-                .enumerate()
-                .filter(|(_, spend)| spend.proof_generation_key().is_none())
-                .map(|(index, spend)| (index, owned_proof_generation_key(spend, sapling_key)))
-                .collect::<Vec<_>>();
-            for (index, owned_key) in owned_keys {
-                let Some(proof_generation_key) = owned_key else {
-                    spend_keys.unowned.push(index);
+            let mut missing_keys = Vec::new();
+            for (index, spend) in updater.bundle().spends().iter().enumerate() {
+                if !is_account_spend(spend, sapling_key) {
                     continue;
-                };
+                }
+                if spend.spend_auth_sig().is_some() {
+                    account_spends.signed_count += 1;
+                    continue;
+                }
+                account_spends.unsigned.push(index);
+                if spend.proof_generation_key().is_none()
+                    && let Some(key) = account_proof_generation_key(spend, sapling_key)
+                {
+                    missing_keys.push((index, key));
+                }
+            }
+            for (index, proof_generation_key) in missing_keys {
                 updater.update_spend_with(index, |mut spend| {
                     spend.set_proof_generation_key(proof_generation_key)
                 })?;
-                spend_keys.added.push(index);
+                account_spends.keyed.push(index);
             }
             Ok(())
         })
@@ -173,7 +184,7 @@ fn add_owned_sapling_proof_generation_keys(
             is_retryable: false,
         })?
         .finish();
-    Ok((keyed, spend_keys))
+    Ok((keyed, account_spends))
 }
 
 fn remove_sapling_proof_generation_keys(pczt: Pczt, keyed_spends: &[usize]) -> Pczt {
@@ -186,29 +197,25 @@ fn remove_sapling_proof_generation_keys(pczt: Pczt, keyed_spends: &[usize]) -> P
         .finish()
 }
 
+/// Signs each unsigned account spend and returns how many account spends the PCZT authorizes.
+///
+/// Every upstream failure, including a spend whose note or key does not match the account, is
+/// an error: an account spend is never skipped.
 fn sign_sapling_spends(
     signer: &mut UpstreamSigner,
     usk: &UnifiedSpendingKey,
-    spend_count: usize,
-    unowned_spends: &[usize],
+    account_spends: &AccountSaplingSpends,
 ) -> Result<usize, PcztError> {
-    let ask = usk.sapling().expsk().ask().clone();
-    let mut authorized = 0_usize;
-    for index in (0..spend_count).filter(|index| !unowned_spends.contains(index)) {
-        match signer.sign_sapling(UnwrapErr(SysRng), index, &ask) {
-            Ok(()) => authorized += 1,
-            Err(UpstreamSignerError::SaplingSign(
-                sapling::pczt::SignerError::WrongSpendAuthorizingKey,
-            )) => {}
-            Err(err) => {
-                return Err(PcztError::UpstreamFailed {
-                    reason: format!("sapling spend {index} sign failed: {err:?}"),
-                    is_retryable: false,
-                });
-            }
-        }
+    let ask = usk.sapling().expsk().ask();
+    for &index in &account_spends.unsigned {
+        signer
+            .sign_sapling(UnwrapErr(SysRng), index, ask)
+            .map_err(|err| PcztError::UpstreamFailed {
+                reason: format!("sapling spend {index} sign failed: {err:?}"),
+                is_retryable: false,
+            })?;
     }
-    Ok(authorized)
+    Ok(account_spends.unsigned.len() + account_spends.signed_count)
 }
 
 fn sign_orchard_spends(
