@@ -11,9 +11,10 @@
 //! depends on the seed, so each case measures the window and lays the history out relative to
 //! it. The chain serves every receive and spend in compact form, and the source reports each
 //! receiver's real unspent set: none for a spent address, the outstanding output for the
-//! last. Each case checks the transparent balance, the history entry, and that a shielding
-//! spends the outstanding output. The cases differ in the gap limit, how far the used run
-//! reaches, and whether one scan batch or one batch per window delivers the history.
+//! last. Each case checks the transparent balance, that the history lists every receive and
+//! spend exactly once, and that a shielding spends the outstanding output. The cases differ in
+//! the gap limit, how far the used run reaches, and whether one scan batch or one batch per
+//! window delivers the history.
 
 use std::sync::Arc;
 
@@ -117,6 +118,32 @@ impl HistoryPlan {
 
     const fn tip_height(self) -> u32 {
         self.outstanding_height() + CONFIRMATION_MARGIN
+    }
+
+    /// `(tx_id, mined_height, delta_zat)` of every transaction the run takes part in, sorted by
+    /// transaction ID.
+    fn expected_history(self) -> Vec<(TxId, u32, i64)> {
+        let received = i64::try_from(RECEIVED_ZAT).unwrap_or(i64::MAX);
+        let mut expected: Vec<(TxId, u32, i64)> = (0..self.used_address_count)
+            .flat_map(|index| {
+                let receive_height = Self::receive_height(index);
+                [
+                    (tagged_tx_id(RECEIVE_TAG, index), receive_height, received),
+                    (
+                        tagged_tx_id(SPEND_TAG, index),
+                        receive_height + 1,
+                        -received,
+                    ),
+                ]
+            })
+            .chain(std::iter::once((
+                tagged_tx_id(RECEIVE_TAG, self.used_address_count),
+                self.outstanding_height(),
+                i64::try_from(OUTSTANDING_ZAT).unwrap_or(i64::MAX),
+            )))
+            .collect();
+        expected.sort_unstable_by_key(|(tx_id, _, _)| *tx_id.as_bytes());
+        expected
     }
 
     /// Tip after each scan batch the schedule delivers.
@@ -458,17 +485,17 @@ async fn assert_recovers_outstanding_output(layout: RecoveryLayout) -> Result<()
             TransactionHistoryRequest::first_page(TransactionHistoryRequest::MAX_ENTRY_COUNT),
         )
         .await?;
-    let outstanding_entry = history
+    let mut listed_history: Vec<(TxId, u32, i64)> = history
         .entries
         .iter()
-        .find(|entry| entry.tx_id == recovery.outstanding_tx_id);
-    assert!(
-        outstanding_entry.is_some_and(|entry| {
-            entry.delta_zat == i64::try_from(OUTSTANDING_ZAT).unwrap_or(i64::MAX)
-                && entry.mined_height.as_u32() == plan.outstanding_height()
-        }),
-        "history lists the outstanding receive: {outstanding_entry:?}; {} entries; {evidence}",
-        history.entries.len()
+        .map(|entry| (entry.tx_id, entry.mined_height.as_u32(), entry.delta_zat))
+        .collect();
+    listed_history.sort_unstable_by_key(|(tx_id, _, _)| *tx_id.as_bytes());
+    assert_eq!(
+        listed_history,
+        plan.expected_history(),
+        "history lists every receive and spend of the run and the outstanding receive, each \
+         once; {evidence}"
     );
 
     base.chain_handle

@@ -67,7 +67,7 @@ use zcash_protocol::consensus::{NetworkUpgrade, Parameters as _};
 use zcash_protocol::memo::Memo;
 use zcash_protocol::value::{BalanceError, Zatoshis as UpstreamZatoshis};
 use zcash_protocol::{PoolType, ShieldedPool};
-use zcash_transparent::address::Script;
+use zcash_transparent::address::{Script, TransparentAddress};
 use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
 
 use crate::error::StorageError;
@@ -5082,6 +5082,25 @@ struct InMemoryBlockSource {
     blocks: Vec<UpstreamCompactBlock>,
 }
 
+impl InMemoryBlockSource {
+    /// The addresses the blocks' transparent outputs pay, decoded as the compact scanner
+    /// decodes them.
+    fn list_transparent_recipients(&self) -> HashSet<TransparentAddress> {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.vtx)
+            .flat_map(|transaction| &transaction.vout)
+            .filter_map(|output| output.to_txout().ok())
+            .filter_map(|output| {
+                output
+                    .script_kind()
+                    .as_ref()
+                    .and_then(TransparentAddress::from_script_kind)
+            })
+            .collect()
+    }
+}
+
 impl zcash_client_backend::data_api::chain::BlockSource for InMemoryBlockSource {
     type Error = std::convert::Infallible;
 
@@ -6745,22 +6764,40 @@ impl PreparedScan {
         })
     }
 
-    /// Relocks the pending PCZT inputs the scan rediscovers within the same actor step, so
-    /// no proposal can select one in between.
+    /// The scanner snapshots the transparent receivers at the start of a pass. Repeat
+    /// only when the expanded window includes another recipient paid in these blocks.
+    /// Each repeat therefore covers at least one previously unknown recipient.
     fn run(
         self,
         db: &mut Db,
         ledger: &rusqlite::Connection,
     ) -> Result<crate::wallet::ScanResult, StorageError> {
-        let summary = zcash_client_backend::data_api::chain::scan_cached_blocks(
-            &self.params,
-            &self.source,
-            db,
-            self.from_height,
-            &self.from_state,
-            self.limit,
-        )
-        .map_err(|err| map_scan_error(&err))?;
+        let summary = db.transactionally(|wdb| {
+            let mut known_receivers = list_transparent_receiver_addresses(wdb)?;
+            let mut batch_recipients = None;
+            loop {
+                let summary = zcash_client_backend::data_api::chain::scan_cached_blocks(
+                    &self.params,
+                    &self.source,
+                    wdb,
+                    self.from_height,
+                    &self.from_state,
+                    self.limit,
+                )
+                .map_err(|err| map_scan_error(&err))?;
+                let receivers = list_transparent_receiver_addresses(wdb)?;
+                let mut added_receivers = receivers.difference(&known_receivers).peekable();
+                let has_newly_known_recipient = added_receivers.peek().is_some() && {
+                    let recipients = batch_recipients
+                        .get_or_insert_with(|| self.source.list_transparent_recipients());
+                    added_receivers.any(|receiver| recipients.contains(receiver))
+                };
+                if !has_newly_known_recipient {
+                    return Ok::<_, StorageError>(summary);
+                }
+                known_receivers.extend(receivers);
+            }
+        })?;
         restore_pending_pczt_locks(db, ledger)?;
         let scanned_to_u32 = u32::from(summary.scanned_range().end.saturating_sub(1));
         Ok(crate::wallet::ScanResult {
@@ -6768,6 +6805,23 @@ impl PreparedScan {
             block_count: self.block_count,
         })
     }
+}
+
+/// Every transparent address the scanner attributes to the wallet.
+fn list_transparent_receiver_addresses<W>(
+    wallet: &W,
+) -> Result<HashSet<TransparentAddress>, StorageError>
+where
+    W: WalletRead,
+    W::Error: std::fmt::Display,
+{
+    wallet
+        .get_transparent_receiver_accounts()
+        .map(|receivers| receivers.into_keys().collect())
+        .map_err(|err| StorageError::SqliteFailed {
+            reason: format!("get_transparent_receiver_accounts failed: {err}"),
+            posture: FailurePosture::NotRetryable,
+        })
 }
 
 fn update_upstream_chain_tip(db: &mut Db, tip_height: BlockHeight) -> Result<(), StorageError> {
