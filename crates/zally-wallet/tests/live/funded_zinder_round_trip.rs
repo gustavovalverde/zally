@@ -1,5 +1,7 @@
 //! Funded Zinder-backed wallet round trip.
 
+mod cross_wallet_batch_and_sweep;
+
 use std::env;
 use std::process::Command;
 use std::sync::Arc;
