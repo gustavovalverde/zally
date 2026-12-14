@@ -318,27 +318,21 @@ Optional amount overrides:
 
 ### Cross-wallet batch and sweep
 
-A second funded test proves that a payment reaches an independent wallet and comes back.
-It creates two disposable wallets. The sender funds and shields Ironwood as in the proof
-above. It then pays one ZIP-321 request in a single transaction: 70,000 zatoshis with a text
-memo to the second wallet, and 20,000 zatoshis to its own address. A retry with the same
-idempotency key returns the same transaction and fee.
+Use this test to check receipt discovery, memo retrieval, and a return payment between
+two disposable wallets. The sender shields its funds into Ironwood and pays two recipients
+in one ZIP-321 transaction. The second wallet gets 70,000 zatoshis and a text memo. The
+sender pays 20,000 zatoshis to its own address. The test checks the sender's balance
+change against the external payment and the reported fee.
 
-After the payment is mined, the second wallet:
+After mining, the second wallet retrieves the memo with
+`Wallet::sync_shielded_receive_memo`. It sweeps its spendable balance back to the sender
+and checks that the amount and fee match the quote. The test retries the batch before
+mining and the sweep after mining. Each retry must return the original transaction and fee.
 
-1. Finds the payment as a spendable receipt from another wallet.
-2. Retrieves its memo through `Wallet::sync_shielded_receive_memo`.
-3. Quotes a sweep of the receiving pool and sends exactly that quote to a sender address.
-4. Retries the sweep after it is mined, and gets the same transaction and the quoted fee.
-
-The test checks the sender's balance change against the payment and the reported fee. It
-also checks the sender's sweep receipt against the quote.
-
-The memo lookup asks the chain source for the mined transaction's full bytes. Your native
-`WalletQuery` endpoint must keep raw bytes for mined transactions. Otherwise the test fails
-with `ChainSourceError::TransactionBytesUnavailable`. The test also has every requirement of
-the funded proof above. Each run spends one mature coinbase of the public test seed and mines
-130 blocks.
+In addition to the funded test requirements above, the native `WalletQuery` endpoint must
+retain mined transaction bytes. Otherwise the memo lookup fails with
+`ChainSourceError::TransactionBytesUnavailable`. Each run spends one mature coinbase of the
+public test seed and mines 130 blocks.
 
 Run it only against a disposable Regtest node and Zinder deployment. Never point it at an
 endpoint that serves production wallets. `scripts/verify-zinder-wallet.sh` and the lifecycle
@@ -350,7 +344,7 @@ ZALLY_TEST_LIVE=1 \
   ZINDER_ENDPOINT=http://127.0.0.1:9102 \
   ZALLY_TEST_NODE_JSON_RPC_ADDR=http://127.0.0.1:29232/ \
   cargo nextest run --locked --profile=ci-live -p zally-wallet --features zinder \
-    --run-ignored=only -E 'test(batch_payment_to_second_wallet_is_swept_back)'
+    --run-ignored=only -E 'test(batch_payment_to_second_wallet_is_swept_back)' --no-tests=fail
 ```
 
 ### Port allocation

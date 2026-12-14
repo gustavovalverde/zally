@@ -46,8 +46,6 @@ async fn batch_payment_to_second_wallet_is_swept_back() -> Result<(), TestError>
     Ok(())
 }
 
-/// Pays the payee and the sender's own address in one ZIP-321 transaction, retries the
-/// send with the same key, and checks the sender's side once it is mined.
 async fn send_batch(
     sender: &mut FundedZinderRoundTrip,
     payee: &mut Payee,
@@ -115,8 +113,6 @@ async fn send_batch(
     Ok(batch.tx_id())
 }
 
-/// Finds the payee's receipt of the batch as a spendable third-party transfer and retrieves
-/// its memo from the chain source.
 async fn read_payee_receipt(
     wallet: &Wallet,
     account_id: AccountId,
@@ -146,8 +142,6 @@ async fn read_payee_receipt(
     Ok(receipt)
 }
 
-/// Sweeps the payee's received pool to the sender for the approved quote, then retries the
-/// sweep after it is mined.
 async fn sweep_back(
     sender: &mut FundedZinderRoundTrip,
     payee: &mut Payee,
@@ -201,19 +195,18 @@ async fn sweep_back(
 }
 
 struct Payee {
-    /// Keeps the payee wallet's files on disk for the test's lifetime.
-    _wallet_path: TempWalletPath,
     wallet: Wallet,
     account_id: AccountId,
     sync_handle: SyncHandle,
     sync_snapshots: SyncSnapshotStream,
+    _wallet_path: TempWalletPath,
 }
 
 impl Payee {
     async fn open(chain: &ZinderChainSource, network: Network) -> Result<Self, TestError> {
-        let tip = chain.current_epoch().await?.settled_tip().height;
-        let (wallet_path, wallet, account_id, _mnemonic, _birthday) =
-            create_wallet_at_tip(chain, network, tip).await?;
+        let tip_height = chain.current_epoch().await?.settled_tip().height;
+        let (wallet_path, wallet, account_id, _, _) =
+            create_wallet_at_tip(chain, network, tip_height).await?;
         let sync_handle = SyncDriver::new(
             wallet.clone(),
             Arc::new(chain.clone()),
@@ -222,11 +215,11 @@ impl Payee {
         .sync_continuously();
         let sync_snapshots = sync_handle.observe_status();
         Ok(Self {
-            _wallet_path: wallet_path,
             wallet,
             account_id,
             sync_handle,
             sync_snapshots,
+            _wallet_path: wallet_path,
         })
     }
 }
@@ -238,9 +231,9 @@ async fn mine_and_sync(
     sender
         .miner
         .generate_blocks(SHIELDED_SPEND_CONFIRMATION_BLOCKS)?;
-    let tip = sender.miner.visible_tip_height()?;
-    wait_until_at_tip_at_or_above(&mut sender.sync_snapshots, tip).await?;
-    wait_until_at_tip_at_or_above(&mut payee.sync_snapshots, tip).await
+    let tip_height = sender.miner.visible_tip_height()?;
+    wait_until_at_tip_at_or_above(&mut sender.sync_snapshots, tip_height).await?;
+    wait_until_at_tip_at_or_above(&mut payee.sync_snapshots, tip_height).await
 }
 
 async fn receive_of(
