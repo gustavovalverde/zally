@@ -223,9 +223,9 @@ async fn recover(layout: RecoveryLayout) -> Result<Recovery, FixtureError> {
             .refresh_transparent_utxos(base.chain.as_ref())
             .await?
             .receivers_visited;
-        let settled = refresh_receiver_counts.last() == Some(&visited);
+        let is_settled = refresh_receiver_counts.last() == Some(&visited);
         refresh_receiver_counts.push(visited);
-        if settled {
+        if is_settled {
             break;
         }
     }
