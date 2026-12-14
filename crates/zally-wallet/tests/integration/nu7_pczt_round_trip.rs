@@ -4,9 +4,8 @@
 //! The wallet runs on a synthetic Regtest chain where every upgrade through NU7 activates at
 //! height 1. It shields a recorded transparent UTXO into an Ironwood note, observes that
 //! transaction in a compact block, and then creates (storage `create_pczt`), proves
-//! (`Prover`), signs (`Signer`), and extracts (`Extractor` and storage
-//! `extract_and_store_pczt`, the wallet's extraction path) a payment PCZT spending the note.
-//! Neither extraction path needs Sapling parameter files for a PCZT without Sapling data.
+//! (`Prover`), signs (`Signer`), and extracts (storage `extract_and_store_pczt`, the
+//! wallet's extraction path) a payment PCZT spending the note.
 //!
 //! A seed-free wallet tracking the same account's exported UFVK creates the PCZT, refuses to
 //! prove or sign it while keeping its note held, and submits it once an external signer that
@@ -24,7 +23,7 @@ use zally_core::{
     TxId, Zatoshis,
 };
 use zally_keys::{SealingError, SeedMaterial, SeedSealing as _};
-use zally_pczt::{Extractor, PcztBytes, PcztError, Prover, Signer};
+use zally_pczt::{PcztBytes, PcztError, Prover, Signer};
 use zally_storage::{
     ProposalPaymentRequest, ScanRequest, ShieldTransparentRequest, Sqlite, SqliteOptions,
     StorageError, TransparentUtxoRow, WalletStorage,
@@ -358,7 +357,7 @@ async fn pczt_at_nu7_round_trips_through_prover_signer_and_extractor() -> Result
     ] {
         std::fs::remove_file(temp.path().join(parameter_name))?;
     }
-    let extracted_by_role = Extractor::new().extract(signed.clone())?;
+    let extracted_by_role = zally_pczt::Extractor::new().extract(signed.clone())?;
     let extracted = storage.extract_and_store_pczt(signed.into_bytes()).await?;
 
     let transaction = Transaction::read(extracted.raw_bytes.as_slice(), BranchId::Nu7)?;
