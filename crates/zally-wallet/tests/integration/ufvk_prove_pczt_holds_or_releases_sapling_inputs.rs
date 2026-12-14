@@ -3,7 +3,9 @@
 //!
 //! Until then, the inputs stay locked against other proposals for at least as long as the
 //! PCZT can be mined, whether its expiry is the NU7 default or one the caller chose, and a
-//! PCZT that never expires holds them until it is abandoned.
+//! PCZT that never expires holds them until it is abandoned. A rebuild from the birthday
+//! keeps each lock: the rescan finds the note reserved until the same height, and releasing
+//! the PCZT leaves nothing for a later rebuild to restore.
 //!
 //! The UFVK wallet tracks the funded account of a seeded wallet on the same mock chain. Its
 //! only note is the internal-scope Sapling note the seeded wallet shielded into, so a PCZT it
@@ -50,8 +52,19 @@ struct UfvkWallet {
 }
 
 async fn ufvk_wallet(funded: &FundedChain) -> Result<UfvkWallet, TestError> {
+    open_ufvk_wallet(
+        funded,
+        TempWalletPath::create().map_err(FixtureError::from)?,
+    )
+    .await
+}
+
+/// Opens, or reopens, the UFVK wallet stored at `temp` and syncs it to the tip.
+async fn open_ufvk_wallet(
+    funded: &FundedChain,
+    temp: TempWalletPath,
+) -> Result<UfvkWallet, TestError> {
     let base = &funded.base;
-    let temp = TempWalletPath::create().map_err(FixtureError::from)?;
     let (wallet, account_id) = Wallet::ufvk_builder(
         base.network,
         base.wallet.export_ufvk(base.account_id).await?,
@@ -65,6 +78,26 @@ async fn ufvk_wallet(funded: &FundedChain) -> Result<UfvkWallet, TestError> {
         wallet,
         account_id,
     })
+}
+
+/// Rebuilds the wallet from its birthday and rescans to the tip, checking that the rescan
+/// finds the wallet's only note again, whether or not a PCZT holds it.
+async fn rebuild_and_rescan(base: &ChainWallet, monitor: &UfvkWallet) -> Result<(), TestError> {
+    monitor
+        .wallet
+        .reset_to_birthday(base.chain.as_ref())
+        .await?;
+    sync_to_tip(&monitor.wallet, base.chain.as_ref()).await?;
+    assert_eq!(
+        monitor
+            .wallet
+            .list_shielded_receives(monitor.account_id)
+            .await?
+            .len(),
+        1,
+        "the rescan finds the wallet's only note"
+    );
+    Ok(())
 }
 
 async fn self_payment(wallet: &Wallet, account_id: AccountId) -> Result<ProposalPlan, TestError> {
@@ -331,10 +364,150 @@ async fn a_pczt_with_no_expiry_keeps_its_inputs_until_explicit_release() -> Resu
     Ok(())
 }
 
-/// A UFVK wallet whose only note funds a PCZT, and the payment that PCZT makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuilt_wallet_keeps_a_pczts_inputs_held_until_no_block_can_include_it()
+-> Result<(), TestError> {
+    let funded = spendable_sapling_chain().await?;
+    let base = &funded.base;
+    let pending = pending_pczt(&funded, None, NU7_DEFAULT_EXPIRY_HEIGHT).await?;
+
+    rebuild_and_rescan(base, &pending.ufvk).await?;
+    assert!(
+        pending.is_note_held().await?,
+        "the rescan finds the note still reserved for the pending PCZT"
+    );
+
+    let PendingPczt {
+        ufvk,
+        payment,
+        pczt,
+    } = pending;
+    ufvk.wallet.reset_to_birthday(base.chain.as_ref()).await?;
+    ufvk.wallet.reset_to_birthday(base.chain.as_ref()).await?;
+    let UfvkWallet {
+        _temp: temp,
+        wallet,
+        ..
+    } = ufvk;
+    drop(wallet);
+    let pending = PendingPczt {
+        ufvk: open_ufvk_wallet(&funded, temp).await?,
+        payment,
+        pczt,
+    };
+    assert!(
+        pending.is_note_held().await?,
+        "a rebuild before the rescan finds the note, and a reopen, keep the reservation"
+    );
+
+    advance_to(base, &[&pending.ufvk.wallet], NU7_DEFAULT_EXPIRY_HEIGHT - 1).await?;
+    assert!(
+        pending.is_note_held().await?,
+        "the next block can still include the PCZT"
+    );
+    advance_to(base, &[&pending.ufvk.wallet], NU7_DEFAULT_EXPIRY_HEIGHT).await?;
+    assert!(
+        !pending.is_note_held().await?,
+        "the reservation ends once no block can include the PCZT"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_keeps_each_pczt_lock_until_the_height_it_would_have_ended()
+-> Result<(), TestError> {
+    let funded = spendable_sapling_chain().await?;
+    let base = &funded.base;
+    let short_expiry = pending_pczt(&funded, Some(EXPIRY_HEIGHT), EXPIRY_HEIGHT).await?;
+    let long_expiry = pending_pczt(&funded, Some(LONG_EXPIRY_HEIGHT), LONG_EXPIRY_HEIGHT).await?;
+    let no_expiry = pending_pczt(&funded, Some(0), 0).await?;
+    let wallets = [
+        &short_expiry.ufvk.wallet,
+        &long_expiry.ufvk.wallet,
+        &no_expiry.ufvk.wallet,
+    ];
+
+    advance_to(base, &wallets, PROPOSAL_LOCK_EXPIRY_HEIGHT - 1).await?;
+    for pending in [&short_expiry, &long_expiry, &no_expiry] {
+        rebuild_and_rescan(base, &pending.ufvk).await?;
+    }
+    assert!(
+        short_expiry.is_note_held().await?,
+        "a PCZT that expired inside the proposal's lock window keeps the rest of the window"
+    );
+    advance_to(base, &wallets, PROPOSAL_LOCK_EXPIRY_HEIGHT).await?;
+    assert!(
+        !short_expiry.is_note_held().await?,
+        "the proposal's lock window still ends on schedule"
+    );
+
+    advance_to(base, &wallets, LONG_EXPIRY_HEIGHT - 1).await?;
+    for pending in [&long_expiry, &no_expiry] {
+        rebuild_and_rescan(base, &pending.ufvk).await?;
+    }
+    assert!(
+        long_expiry.is_note_held().await?,
+        "the caller-chosen-expiry PCZT can still be mined in the next block"
+    );
+    advance_to(base, &wallets, LONG_EXPIRY_HEIGHT).await?;
+    assert!(
+        !long_expiry.is_note_held().await?,
+        "the caller-chosen expiry still ends the reservation"
+    );
+    assert!(
+        no_expiry.is_note_held().await?,
+        "a PCZT that never expires keeps its note across rebuilds"
+    );
+
+    no_expiry.ufvk.wallet.abandon_pczt(&no_expiry.pczt).await?;
+    assert!(!no_expiry.is_note_held().await?);
+    rebuild_and_rescan(base, &no_expiry.ufvk).await?;
+    assert!(
+        !no_expiry.is_note_held().await?,
+        "an abandoned PCZT leaves no reservation for a later rebuild to restore"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_restores_only_the_lock_of_the_pczt_that_selected_the_note_last()
+-> Result<(), TestError> {
+    let funded = spendable_sapling_chain().await?;
+    let base = &funded.base;
+    let monitor = ufvk_wallet(&funded).await?;
+    let wallet = &monitor.wallet;
+    let payment = self_payment(wallet, monitor.account_id).await?;
+    let superseded = wallet
+        .propose_pczt(payment.clone(), Some(BlockHeight::from(EXPIRY_HEIGHT)))
+        .await?;
+    advance_to(base, &[wallet], PROPOSAL_LOCK_EXPIRY_HEIGHT).await?;
+    let holder = wallet.propose_pczt(payment.clone(), None).await?;
+
+    rebuild_and_rescan(base, &monitor).await?;
+    assert!(
+        is_note_held(wallet, &payment).await?,
+        "the note stays reserved for the PCZT that selected it after the first lock ended"
+    );
+    wallet.abandon_pczt(&superseded).await?;
+    assert!(
+        is_note_held(wallet, &payment).await?,
+        "abandoning the superseded PCZT leaves the holder's reservation in place"
+    );
+    wallet.abandon_pczt(&holder).await?;
+    assert!(!is_note_held(wallet, &payment).await?);
+    rebuild_and_rescan(base, &monitor).await?;
+    assert!(
+        !is_note_held(wallet, &payment).await?,
+        "a released note stays free after a later rebuild"
+    );
+    Ok(())
+}
+
+/// A UFVK wallet whose only note funds a PCZT, the payment that PCZT makes, and the PCZT.
 struct PendingPczt {
     ufvk: UfvkWallet,
     payment: ProposalPlan,
+    pczt: PcztBytes,
 }
 
 impl PendingPczt {
@@ -357,7 +530,11 @@ async fn pending_pczt(
         .propose_pczt(payment.clone(), target_expiry_height.map(BlockHeight::from))
         .await?;
     assert_eq!(*pczt.parse()?.global().expiry_height(), expiry_height);
-    Ok(PendingPczt { ufvk, payment })
+    Ok(PendingPczt {
+        ufvk,
+        payment,
+        pczt,
+    })
 }
 
 /// Advances the mock chain to `tip_height` and syncs every wallet to it.
