@@ -132,14 +132,14 @@ impl Signer {
                 is_retryable: false,
             })?;
 
-        let sapling_total = sign_sapling_spends(&mut upstream, &usk, &sapling_spends)?;
-        let orchard_total =
+        let sapling_count = sign_sapling_spends(&mut upstream, &usk, &sapling_spends)?;
+        let orchard_count =
             sign_pool_actions(&mut upstream, ValuePool::Orchard, &ask, &orchard_actions)?;
-        let ironwood_total =
+        let ironwood_count =
             sign_pool_actions(&mut upstream, ValuePool::Ironwood, &ask, &ironwood_actions)?;
-        let transparent_total =
+        let transparent_count =
             sign_transparent_spends(&mut upstream, usk.transparent(), &transparent_scripts)?;
-        if sapling_total == 0 && orchard_total == 0 && ironwood_total == 0 && transparent_total == 0
+        if sapling_count == 0 && orchard_count == 0 && ironwood_count == 0 && transparent_count == 0
         {
             return Err(PcztError::NoMatchingKeys);
         }

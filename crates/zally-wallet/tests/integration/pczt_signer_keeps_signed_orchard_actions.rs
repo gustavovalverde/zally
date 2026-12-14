@@ -46,7 +46,7 @@ const CHANGE_ZAT: u64 = ACCOUNT_FIRST_ZAT + FOREIGN_ZAT + ACCOUNT_SECOND_ZAT
 async fn each_signer_keeps_the_orchard_signatures_already_in_the_pczt() -> Result<(), TestError> {
     let network = Network::regtest();
     let parties = Parties::new(network)?;
-    let (original, actions) = shared_orchard_pczt(network, &parties)?;
+    let (original, actions) = two_party_orchard_pczt(network, &parties)?;
     let signer = Signer::new(network);
     let finalized = orchard_signatures(&original)?;
     assert!(
@@ -114,7 +114,7 @@ async fn each_signer_keeps_the_orchard_signatures_already_in_the_pczt() -> Resul
 async fn an_unsigned_account_action_is_signed_beside_a_kept_signature() -> Result<(), TestError> {
     let network = Network::regtest();
     let parties = Parties::new(network)?;
-    let (original, actions) = shared_orchard_pczt(network, &parties)?;
+    let (original, actions) = two_party_orchard_pczt(network, &parties)?;
     let signer = Signer::new(network);
     let signed_once = signer
         .sign_with_seed(original.clone(), &parties.account.seed)
@@ -203,24 +203,24 @@ impl Parties {
 }
 
 /// Bundle indices of the shared PCZT's actions, which the builder shuffles.
-struct SharedActions {
+struct OrchardActionIndices {
     account_first: usize,
     foreign: usize,
     account_second: usize,
     dummies: Vec<usize>,
 }
 
-impl SharedActions {
+impl OrchardActionIndices {
     fn account(&self) -> [usize; 2] {
         [self.account_first, self.account_second]
     }
 }
 
 /// An IO-finalized PCZT spending two account notes and the foreign party's note.
-fn shared_orchard_pczt(
+fn two_party_orchard_pczt(
     network: Network,
     parties: &Parties,
-) -> Result<(PcztBytes, SharedActions), TestError> {
+) -> Result<(PcztBytes, OrchardActionIndices), TestError> {
     let spends = vec![
         (
             parties.account.viewing_key.clone(),
@@ -241,7 +241,7 @@ fn shared_orchard_pczt(
         (parties.bystander.address(), BYSTANDER_PAYMENT_ZAT),
         (parties.account.address(), CHANGE_ZAT),
     ];
-    let (anchor, merkle_paths) = shared_witnesses(spends.iter().map(|(_, note)| note))?;
+    let (anchor, merkle_paths) = spend_witnesses(spends.iter().map(|(_, note)| note))?;
     let mut builder = Builder::new(
         network.to_parameters(),
         zcash_protocol::consensus::BlockHeight::from_u32(TARGET_HEIGHT),
@@ -292,7 +292,7 @@ fn shared_orchard_pczt(
     }
     Ok((
         PcztBytes::from_pczt(finalized, network)?,
-        SharedActions {
+        OrchardActionIndices {
             account_first,
             foreign,
             account_second,
@@ -302,7 +302,7 @@ fn shared_orchard_pczt(
 }
 
 /// Appends every note to one commitment tree and returns its root and each note's path.
-fn shared_witnesses<'a>(
+fn spend_witnesses<'a>(
     notes: impl Iterator<Item = &'a Note>,
 ) -> Result<(Anchor, Vec<MerklePath>), TestError> {
     let mut tree = CommitmentTree::<MerkleHashOrchard, 32>::empty();

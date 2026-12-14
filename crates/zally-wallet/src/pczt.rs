@@ -56,8 +56,9 @@ impl Wallet {
 
     /// Signs `pczt` with the seed unsealed from this wallet's `SeedSealing`.
     ///
-    /// Single-key path: derives the account-zero `UnifiedSpendingKey` and applies Sapling,
-    /// Orchard, and transparent spend authorizations. Returns
+    /// Derives the account-zero `UnifiedSpendingKey` and applies Sapling, Orchard, Ironwood,
+    /// and transparent spend authorizations. Keeps prior shielded signatures for the combiner.
+    /// Returns
     /// [`zally_pczt::PcztError::NoMatchingKeys`] when the wallet's seed cannot authorize any
     /// spend in the PCZT.
     ///

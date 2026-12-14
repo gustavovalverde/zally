@@ -118,15 +118,15 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_value_dummy_spend_is_not_an_account_spend() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn a_dummy_spend_uses_its_own_key() -> Result<(), &'static str> {
         let account_key =
             ExtendedSpendingKey::master(&[0x3c; 32]).ok_or("master key derivation failed")?;
         let account_address = account_key
             .to_diversifiable_full_viewing_key()
             .default_address()
             .1;
-        let bundle = bundle_with_a_dummy_spend(account_address)?;
+        let bundle = bundle_with_a_dummy_spend(account_address)
+            .map_err(|_| "dummy bundle construction failed")?;
 
         assert_eq!(bundle.spends().len(), 1);
         for dummy in bundle.spends() {

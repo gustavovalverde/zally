@@ -48,7 +48,7 @@ async fn each_signer_signs_its_own_sapling_spends_and_keeps_earlier_signatures()
     let network = Network::regtest();
     let account = SaplingParty::new(network, 0x3c)?;
     let foreign = SaplingParty::new(network, 0x7e)?;
-    let (original, spends) = shared_sapling_pczt(network, &account, &foreign)?;
+    let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
     let redactor = Redactor::new(network);
     let signer = Signer::new(network);
 
@@ -114,7 +114,7 @@ async fn signing_the_retained_pczt_twice_keeps_its_signatures() -> Result<(), Te
     let network = Network::regtest();
     let account = SaplingParty::new(network, 0x3c)?;
     let foreign = SaplingParty::new(network, 0x7e)?;
-    let (original, _) = shared_sapling_pczt(network, &account, &foreign)?;
+    let (original, _) = two_party_sapling_pczt(network, &account, &foreign)?;
     let signer = Signer::new(network);
 
     let signed_once = signer
@@ -141,7 +141,7 @@ async fn a_foreign_spend_carrying_its_own_key_without_a_witness_is_left_for_its_
     let network = Network::regtest();
     let account = SaplingParty::new(network, 0x3c)?;
     let foreign = SaplingParty::new(network, 0x7e)?;
-    let (original, spends) = shared_sapling_pczt(network, &account, &foreign)?;
+    let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
     let copy = Redactor::new(network).export_for_signer(&original)?;
     let foreign_keyed = with_proof_generation_keys(
         &copy,
@@ -185,7 +185,7 @@ async fn an_account_spend_that_does_not_verify_fails_signing() -> Result<(), Tes
     let account = SaplingParty::new(network, 0x3c)?;
     let foreign = SaplingParty::new(network, 0x7e)?;
     let signer = Signer::new(network);
-    let (original, spends) = shared_sapling_pczt(network, &account, &foreign)?;
+    let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
 
     let (foreign_note_under_account_key, _) = sapling_pczt(
         network,
@@ -282,30 +282,30 @@ impl SaplingParty {
 }
 
 /// Bundle indices of the shared PCZT's Sapling spends, which the builder shuffles.
-struct SharedSpends {
+struct SaplingSpendIndices {
     account_external: usize,
     foreign: usize,
     account_change: usize,
-    account_zero_value: usize,
+    account_zero_zat: usize,
 }
 
-impl SharedSpends {
+impl SaplingSpendIndices {
     fn account(&self) -> [usize; 3] {
         [
             self.account_external,
             self.account_change,
-            self.account_zero_value,
+            self.account_zero_zat,
         ]
     }
 }
 
 /// An IO-finalized PCZT spending an external-scope account note, the foreign party's note, an
 /// internal-scope account note, and a zero-value account note.
-fn shared_sapling_pczt(
+fn two_party_sapling_pczt(
     network: Network,
     account: &SaplingParty,
     foreign: &SaplingParty,
-) -> Result<(PcztBytes, SharedSpends), TestError> {
+) -> Result<(PcztBytes, SaplingSpendIndices), TestError> {
     let account_viewing_key = account.viewing_key();
     let (pczt, positions) = sapling_pczt(
         network,
@@ -332,12 +332,7 @@ fn shared_sapling_pczt(
             (account.change_address(), CHANGE_ZAT),
         ],
     )?;
-    let &[
-        account_external,
-        foreign,
-        account_change,
-        account_zero_value,
-    ] = positions.as_slice()
+    let &[account_external, foreign, account_change, account_zero_zat] = positions.as_slice()
     else {
         return Err(TestError::fixture(
             "the shared PCZT has four Sapling spends",
@@ -345,11 +340,11 @@ fn shared_sapling_pczt(
     };
     Ok((
         pczt,
-        SharedSpends {
+        SaplingSpendIndices {
             account_external,
             foreign,
             account_change,
-            account_zero_value,
+            account_zero_zat,
         },
     ))
 }
@@ -369,7 +364,7 @@ fn sapling_pczt(
     outputs: Vec<(PaymentAddress, u64)>,
 ) -> Result<(PcztBytes, Vec<usize>), TestError> {
     let spend_count = spends.len();
-    let (anchor, merkle_paths) = shared_witnesses(spends.iter().map(|(_, note)| note))?;
+    let (anchor, merkle_paths) = spend_witnesses(spends.iter().map(|(_, note)| note))?;
     let mut builder = Builder::new(
         network.to_parameters(),
         zcash_protocol::consensus::BlockHeight::from_u32(TARGET_HEIGHT),
@@ -416,7 +411,7 @@ fn sapling_pczt(
 }
 
 /// Appends every note to one commitment tree and returns its root and each note's path.
-fn shared_witnesses<'a>(
+fn spend_witnesses<'a>(
     notes: impl Iterator<Item = &'a Note>,
 ) -> Result<(sapling::Anchor, Vec<MerklePath>), TestError> {
     let mut tree = CommitmentTree::<Node, 32>::empty();
@@ -470,7 +465,7 @@ fn with_proof_generation_keys(
 /// which verifies every proof and signature.
 fn prove_and_extract(
     pczt: &PcztBytes,
-    spends: &SharedSpends,
+    spends: &SaplingSpendIndices,
     account: &SaplingParty,
     foreign: &SaplingParty,
 ) -> Result<zcash_primitives::transaction::Transaction, TestError> {
@@ -487,7 +482,7 @@ fn prove_and_extract(
                 account.internal_proof_generation_key()?,
             ),
             (
-                spends.account_zero_value,
+                spends.account_zero_zat,
                 account.external_proof_generation_key(),
             ),
         ],
