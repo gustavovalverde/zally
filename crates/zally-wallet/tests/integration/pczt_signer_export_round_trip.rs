@@ -26,14 +26,8 @@ use super::ironwood_note_fixtures::{
     regtest_with_nu7_at, wallet_with_ironwood_note, zatoshis,
 };
 use super::reorg_fixtures::{
-    FixtureError, FundedChain, funded_chain, parsed_transaction_id, sync_to_tip,
+    FixtureError, FundedChain, parsed_transaction_id, spendable_sapling_chain,
 };
-
-/// Past the ZIP 212 grace window that follows Canopy at height 1, so a PCZT can carry the
-/// Sapling outputs that pad a Sapling spend.
-const SAPLING_PRE_FUNDING_TIP_HEIGHT: u32 = 32_300;
-/// Tip at which the funded Sapling note has the confirmations a payment needs.
-const SAPLING_SPEND_TIP_HEIGHT: u32 = SAPLING_PRE_FUNDING_TIP_HEIGHT + 20;
 
 struct RemoteSignerFixture {
     network: Network,
@@ -82,15 +76,10 @@ async fn wallet_with_spendable_note() -> Result<RemoteSignerFixture, TestError> 
 }
 
 async fn wallet_with_spendable_sapling_note() -> Result<(FundedChain, ProposalPlan), TestError> {
-    let funded = funded_chain(SAPLING_PRE_FUNDING_TIP_HEIGHT)
+    let funded = spendable_sapling_chain()
         .await
         .map_err(|err: FixtureError| TestError::fixture(err.to_string()))?;
     let base = &funded.base;
-    base.chain_handle
-        .advance_tip(BlockHeight::from(SAPLING_SPEND_TIP_HEIGHT));
-    sync_to_tip(&base.wallet, base.chain.as_ref())
-        .await
-        .map_err(|err: FixtureError| TestError::fixture(err.to_string()))?;
     let payment = ProposalPlan::conventional(
         base.account_id,
         PaymentRecipient::UnifiedAddress {

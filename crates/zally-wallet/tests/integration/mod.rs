@@ -80,6 +80,7 @@ mod transaction_history_pages_mined_activity;
 mod transparent_utxo_refresh_decoupled_from_sync;
 mod transparent_utxo_refresh_resumes_after_retries;
 mod transparent_utxo_refresh_retires_unreported_outputs;
+mod ufvk_prove_pczt_holds_or_releases_sapling_inputs;
 mod ufvk_wallet_tracks_without_seed;
 #[cfg(feature = "unsafe_plaintext_seed")]
 mod unsafe_plaintext_seed_warns;
