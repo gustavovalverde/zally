@@ -66,17 +66,17 @@ impl Wallet {
     /// unsealed, and the inputs held for it are released.
     /// The verdict is safe only while this wallet is the PCZT's sole broadcaster.
     ///
-    /// `not_retryable` on no-matching-keys, an unmineable PCZT, or upstream signer error;
-    /// `retryable` on transient sealing I/O.
+    /// A wallet that tracks an imported UFVK fails with
+    /// [`WalletError::SpendingKeyUnavailable`] before anything else, and keeps the PCZT's
+    /// inputs held for the external signer.
+    ///
+    /// `not_retryable` on no-matching-keys, an unmineable PCZT, a missing spending key, or
+    /// upstream signer error; `retryable` on transient sealing I/O.
     pub async fn sign_pczt(&self, pczt: &PcztBytes) -> Result<PcztBytes, WalletError> {
+        let sealing = self.seed_sealing("sign_pczt")?;
         validate_pczt_network(pczt.network(), self.network())?;
         self.reject_unmineable_pczt(pczt).await?;
-        let seed = self
-            .inner
-            .sealing
-            .unseal_seed()
-            .await
-            .map_err(WalletError::from)?;
+        let seed = sealing.unseal_seed().await.map_err(WalletError::from)?;
         let pczt_signer = Signer::new(self.network());
         let authorized = pczt_signer.sign_with_seed(pczt.clone(), &seed).await?;
         Ok(authorized)
@@ -94,17 +94,18 @@ impl Wallet {
     /// before any proof is created, and the inputs held for it are released.
     /// The verdict is safe only while this wallet is the PCZT's sole broadcaster.
     ///
+    /// The proving path derives Sapling proof-generation keys from the seed, so a wallet that
+    /// tracks an imported UFVK fails with [`WalletError::SpendingKeyUnavailable`] before
+    /// anything else and keeps the PCZT's inputs held; its external signer creates the proofs.
+    ///
     /// `requires_operator` on missing Sapling proving parameters; `not_retryable` on
-    /// malformed PCZT contents or an unmineable PCZT; `retryable` on transient sealing I/O.
+    /// malformed PCZT contents, an unmineable PCZT, or a missing spending key; `retryable` on
+    /// transient sealing I/O.
     pub async fn prove_pczt(&self, pczt: &PcztBytes) -> Result<PcztBytes, WalletError> {
+        let sealing = self.seed_sealing("prove_pczt")?;
         validate_pczt_network(pczt.network(), self.network())?;
         self.reject_unmineable_pczt(pczt).await?;
-        let seed = self
-            .inner
-            .sealing
-            .unseal_seed()
-            .await
-            .map_err(WalletError::from)?;
+        let seed = sealing.unseal_seed().await.map_err(WalletError::from)?;
         let pczt_prover = Prover::new(self.network());
         let proven = pczt_prover.prove_with_seed(pczt.clone(), &seed).await?;
         Ok(proven)

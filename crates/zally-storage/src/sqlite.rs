@@ -41,8 +41,8 @@ use zcash_client_backend::data_api::wallet::{
     },
 };
 use zcash_client_backend::data_api::{
-    Account, AccountBirthday, MaxSpendMode, OutputLockStore, TargetValue, WalletCommitmentTrees,
-    WalletRead, WalletWrite,
+    Account, AccountBirthday, AccountPurpose, AccountSource, MaxSpendMode, OutputLockStore,
+    TargetValue, WalletCommitmentTrees, WalletRead, WalletWrite,
 };
 use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, standard};
 use zcash_client_backend::proto::compact_formats::{
@@ -73,7 +73,7 @@ use crate::error::StorageError;
 use crate::wallet::{ChainTips, WalletStorage};
 use crate::zip218::check_zip218_limits;
 use crate::{
-    ProposalRejectionKind, TransactionHistoryAnchor, TransactionHistoryContinuation,
+    AccountKind, ProposalRejectionKind, TransactionHistoryAnchor, TransactionHistoryContinuation,
     TransactionHistoryEntry, TransactionHistoryListing, TransactionHistoryPosition,
 };
 
@@ -419,6 +419,50 @@ impl Sqlite {
         .await
     }
 
+    /// Rebuilds the database with a fresh account for `account_key`, keeping the ledger.
+    ///
+    /// With `ufvk_identity` set, the open database's account must be that imported identity,
+    /// or absent, checked in the same actor step as the rebuild.
+    async fn recreate_with(
+        &self,
+        account_key: AccountKey,
+        ufvk_identity: Option<AccountId>,
+        prior_chain_state: ChainState,
+    ) -> Result<AccountId, StorageError> {
+        self.dispatch(move |state, options| {
+            if let Some(requested_id) = ufvk_identity {
+                let WalletDbState::Opened { db, .. } = state else {
+                    return Err(StorageError::NotOpened);
+                };
+                ensure_rebuild_keeps_ufvk_account(db.as_ref(), options.network, requested_id)?;
+            }
+            let writer_lock = match std::mem::replace(state, WalletDbState::NotOpened) {
+                WalletDbState::Opened { writer_lock, .. } => writer_lock,
+                WalletDbState::NotOpened => lock_database_writer(&options.db_path)?,
+            };
+            let rebuilt = rebuild_database_with_ledger(options, &account_key, prior_chain_state);
+            match open_wallet_db(options) {
+                Ok((db, ledger)) => {
+                    *state = WalletDbState::Opened {
+                        db,
+                        ledger,
+                        writer_lock,
+                    };
+                }
+                Err(reopen_error) => return Err(rebuilt.err().unwrap_or(reopen_error)),
+            }
+            let account_id = rebuilt?;
+            tracing::warn!(
+                target: "zally::storage",
+                event = "wallet_db_recreated",
+                account_id = %account_id.as_uuid(),
+                "wallet database rebuilt with a fresh account; payment ledger kept"
+            );
+            Ok(account_id)
+        })
+        .await
+    }
+
     async fn with_db_and_ledger<F, T>(&self, work: F) -> Result<T, StorageError>
     where
         F: FnOnce(&Db, &rusqlite::Connection) -> Result<T, StorageError> + Send + 'static,
@@ -745,7 +789,7 @@ fn remove_database_sidecars(db_path: &Path) -> Result<(), StorageError> {
 /// every connection to the live file first.
 fn rebuild_database_with_ledger(
     options: &SqliteOptions,
-    secret: &SecretVec<u8>,
+    account_key: &AccountKey,
     prior_chain_state: ChainState,
 ) -> Result<AccountId, StorageError> {
     let rebuild_path = sibling_path(&options.db_path, REBUILD_FILE_SUFFIX);
@@ -764,7 +808,7 @@ fn rebuild_database_with_ledger(
             &mut db,
             options.network,
             &options.account_name,
-            secret,
+            account_key,
             prior_chain_state,
         )?;
         if let Some(high_index) = prior_ephemeral_high_index {
@@ -1304,10 +1348,10 @@ impl WalletStorage for Sqlite {
         let network = self.options.network;
         let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
         let account_name = self.options.account_name.clone();
-        let secret = SecretVec::new(seed.expose_secret().to_vec());
+        let account_key = AccountKey::Seed(SecretVec::new(seed.expose_secret().to_vec()));
 
         self.with_db_mut(move |db| {
-            create_account_on(db, network, &account_name, &secret, prior_chain_state)
+            create_account_on(db, network, &account_name, &account_key, prior_chain_state)
         })
         .await
     }
@@ -1318,34 +1362,9 @@ impl WalletStorage for Sqlite {
         prior_chain_state: TreeStateArtifact,
     ) -> Result<AccountId, StorageError> {
         let prior_chain_state = tree_state_to_upstream(prior_chain_state, self.options.network)?;
-        let secret = SecretVec::new(seed.expose_secret().to_vec());
-
-        self.dispatch(move |state, options| {
-            let writer_lock = match std::mem::replace(state, WalletDbState::NotOpened) {
-                WalletDbState::Opened { writer_lock, .. } => writer_lock,
-                WalletDbState::NotOpened => lock_database_writer(&options.db_path)?,
-            };
-            let rebuilt = rebuild_database_with_ledger(options, &secret, prior_chain_state);
-            match open_wallet_db(options) {
-                Ok((db, ledger)) => {
-                    *state = WalletDbState::Opened {
-                        db,
-                        ledger,
-                        writer_lock,
-                    };
-                }
-                Err(reopen_error) => return Err(rebuilt.err().unwrap_or(reopen_error)),
-            }
-            let account_id = rebuilt?;
-            tracing::warn!(
-                target: "zally::storage",
-                event = "wallet_db_recreated",
-                account_id = %account_id.as_uuid(),
-                "wallet database rebuilt with a fresh account; payment ledger kept"
-            );
-            Ok(account_id)
-        })
-        .await
+        let account_key = AccountKey::Seed(SecretVec::new(seed.expose_secret().to_vec()));
+        self.recreate_with(account_key, None, prior_chain_state)
+            .await
     }
 
     async fn find_account_for_seed(
@@ -1356,14 +1375,50 @@ impl WalletStorage for Sqlite {
         let ufvk = derive_ufvk(network, seed, zip32::AccountId::ZERO)
             .map_err(|e| map_derivation_error(&e))?;
 
-        self.with_db(move |db| {
-            let account = db
-                .get_account_for_ufvk(&ufvk)
-                .map_err(|e| map_sqlite_error(&e))?;
-            account
-                .map(|a| deterministic_account_id(network, &a))
-                .transpose()
+        self.with_db(move |db| find_account_identity(db, network, &ufvk, AccountKind::SeedDerived))
+            .await
+    }
+
+    async fn create_account_for_ufvk(
+        &self,
+        ufvk: &Ufvk,
+        prior_chain_state: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, ufvk.network())?;
+        let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
+        let account_name = self.options.account_name.clone();
+        let account_key = AccountKey::Ufvk(Box::new(ufvk.as_unified_full_viewing_key().clone()));
+
+        self.with_db_mut(move |db| {
+            create_account_on(db, network, &account_name, &account_key, prior_chain_state)
         })
+        .await
+    }
+
+    async fn find_account_for_ufvk(&self, ufvk: &Ufvk) -> Result<Option<AccountId>, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, ufvk.network())?;
+        let key = ufvk.as_unified_full_viewing_key().clone();
+        self.with_db(move |db| find_account_identity(db, network, &key, AccountKind::UfvkImported))
+            .await
+    }
+
+    async fn recreate_with_ufvk_account(
+        &self,
+        ufvk: &Ufvk,
+        prior_chain_state: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError> {
+        let network = self.options.network;
+        ensure_storage_network(network, ufvk.network())?;
+        let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
+        let key = ufvk.as_unified_full_viewing_key().clone();
+        let requested_id = account_id_from_ufvk(network, &key)?;
+        self.recreate_with(
+            AccountKey::Ufvk(Box::new(key)),
+            Some(requested_id),
+            prior_chain_state,
+        )
         .await
     }
 
@@ -4996,32 +5051,135 @@ fn resolve_account_uuid(
     }
 }
 
+/// Key material the wallet's single account is created from.
+enum AccountKey {
+    /// A seed, from which the account is derived at ZIP 32 account 0.
+    Seed(SecretVec<u8>),
+    /// A UFVK, imported without a spending key.
+    Ufvk(Box<UnifiedFullViewingKey>),
+}
+
+/// How `account` holds its keys, read from its upstream account source.
+fn account_kind<A: Account>(account: &A) -> AccountKind {
+    match account.source() {
+        AccountSource::Derived { .. } => AccountKind::SeedDerived,
+        AccountSource::Imported { .. } => AccountKind::UfvkImported,
+    }
+}
+
+fn find_account_identity(
+    db: &Db,
+    network: Network,
+    ufvk: &UnifiedFullViewingKey,
+    requested: AccountKind,
+) -> Result<Option<AccountId>, StorageError> {
+    let requested_id = account_id_from_ufvk(network, ufvk)?;
+    let Some(account) = db
+        .get_account_for_ufvk(ufvk)
+        .map_err(|e| map_sqlite_error(&e))?
+    else {
+        return Ok(None);
+    };
+    // Upstream also matches a single shared component. Only the complete key names this account.
+    if deterministic_account_id(network, &account)? != requested_id {
+        return Ok(None);
+    }
+    let stored = account_kind(&account);
+    if stored != requested {
+        return Err(StorageError::AccountKindMismatch { stored, requested });
+    }
+    Ok(Some(requested_id))
+}
+
+fn ensure_storage_network(storage: Network, requested: Network) -> Result<(), StorageError> {
+    if storage == requested {
+        Ok(())
+    } else {
+        Err(StorageError::NetworkMismatch { storage, requested })
+    }
+}
+
 /// Imports the wallet's single account, anchored at `prior_chain_state`.
 ///
-/// Returns the account's deterministic [`AccountId`]. Shared by
-/// `create_account_for_seed` and `recreate_with_account` so both create the account
-/// identically.
+/// Returns the account's deterministic [`AccountId`]. Shared by the create and rebuild paths
+/// so each creates the account identically. Refuses a database that already holds an
+/// account, because upstream would add a second account beside it, or upgrade it in place
+/// for a matching UFVK.
+///
+/// A UFVK is imported for spending without derivation metadata
+/// (`AccountPurpose::Spending { derivation: None }`): the wallet keeps the note witnesses
+/// an externally signed PCZT needs, and the PCZT carries no invented key path.
 fn create_account_on(
     db: &mut Db,
     network: Network,
     account_name: &str,
-    secret: &SecretVec<u8>,
+    account_key: &AccountKey,
     prior_chain_state: ChainState,
 ) -> Result<AccountId, StorageError> {
+    let has_account = !db
+        .get_account_ids()
+        .map_err(|e| map_sqlite_error(&e))?
+        .is_empty();
+    if has_account {
+        return Err(StorageError::AccountAlreadyExists);
+    }
     let birthday_height = prior_chain_state.block_height() + 1;
     let account_birthday = AccountBirthday::from_parts(prior_chain_state, None);
-    let (account, _usk) = db
-        .import_account_hd(
-            account_name,
-            secret,
-            zip32::AccountId::ZERO,
-            &account_birthday,
-            None,
-        )
-        .map_err(|e| map_sqlite_error(&e))?;
+    let account = match account_key {
+        AccountKey::Seed(secret) => {
+            let (account, _usk) = db
+                .import_account_hd(
+                    account_name,
+                    secret,
+                    zip32::AccountId::ZERO,
+                    &account_birthday,
+                    None,
+                )
+                .map_err(|e| map_sqlite_error(&e))?;
+            account
+        }
+        AccountKey::Ufvk(ufvk) => {
+            account_id_from_ufvk(network, ufvk)?;
+            db.import_account_ufvk(
+                account_name,
+                ufvk,
+                &account_birthday,
+                AccountPurpose::Spending { derivation: None },
+                None,
+            )
+            .map_err(|e| map_sqlite_error(&e))?
+        }
+    };
     db.update_chain_tip(birthday_height)
         .map_err(|e| map_sqlite_error(&e))?;
     deterministic_account_id(network, &account)
+}
+
+/// Refuses a UFVK rebuild of a database whose account is another identity or was derived
+/// from a seed, so a rebuild never replaces a different account.
+fn ensure_rebuild_keeps_ufvk_account(
+    db: &Db,
+    network: Network,
+    requested_id: AccountId,
+) -> Result<(), StorageError> {
+    let account_uuid = match resolve_account(db, network) {
+        Ok((account_id, _)) if account_id != requested_id => {
+            return Err(StorageError::AccountAlreadyExists);
+        }
+        Ok((_, account_uuid)) => account_uuid,
+        Err(StorageError::AccountNotFound) => return Ok(()),
+        Err(other) => return Err(other),
+    };
+    let account = WalletRead::get_account(db, account_uuid)
+        .map_err(|e| map_sqlite_error(&e))?
+        .ok_or(StorageError::AccountNotFound)?;
+    match account_kind(&account) {
+        AccountKind::UfvkImported => Ok(()),
+        stored @ AccountKind::SeedDerived => Err(StorageError::AccountKindMismatch {
+            stored,
+            requested: AccountKind::UfvkImported,
+        }),
+    }
 }
 
 /// The shielded pool for new value with no matching spend to route into.

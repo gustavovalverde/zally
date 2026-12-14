@@ -547,8 +547,8 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// `NonSequentialBlocks` because the wallet's commitment tree progression no longer
     /// matches the chain.
     ///
-    /// Zally holds one account per wallet: a second call returns
-    /// [`StorageError::AccountAlreadyExists`].
+    /// Zally holds one account per wallet: a database that already holds an account, from a
+    /// seed or a UFVK, returns [`StorageError::AccountAlreadyExists`].
     ///
     /// `not_retryable` on `AccountAlreadyExists`. `retryable` on transient I/O.
     /// `requires_operator` on migration mismatch.
@@ -585,13 +585,92 @@ pub trait WalletStorage: Send + Sync + 'static {
 
     /// Looks up the [`AccountId`] for the account whose UFVK matches the seed.
     ///
-    /// Returns `Ok(None)` if no account matches.
+    /// Returns `Ok(None)` if no account matches. A backend that supports
+    /// [`Self::create_account_for_ufvk`] returns [`StorageError::AccountKindMismatch`] when the
+    /// matching account was imported from a UFVK, because the seed must not sign for an
+    /// account the wallet tracks without it.
     ///
-    /// `not_retryable`.
+    /// `not_retryable` on no match; `requires_operator` on an account kind mismatch.
     async fn find_account_for_seed(
         &self,
         seed: &SeedMaterial,
     ) -> Result<Option<AccountId>, StorageError>;
+
+    /// Creates the wallet's first account by importing `ufvk`, anchored at
+    /// `prior_chain_state`, and returns its [`AccountId`].
+    ///
+    /// The account tracks received notes, their spends, and the witnesses a PCZT proposal
+    /// needs, but no spending key: an external signer holds it. The [`AccountId`] is the one a
+    /// seed-derived account with the same UFVK has, so a seed-free wallet and its seeded
+    /// counterpart name the account identically. `prior_chain_state` follows the rules of
+    /// [`Self::create_account_for_seed`].
+    ///
+    /// Every check runs before the database changes. A key for another network fails with
+    /// [`StorageError::NetworkMismatch`], and a key with no ZIP-316 Revision 0 encoding, from
+    /// which the identity derives, fails with [`StorageError::KeyDerivationFailed`]. A database
+    /// that already holds an account fails with [`StorageError::AccountAlreadyExists`], so a
+    /// different account is never replaced or extended.
+    ///
+    /// The default returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `not_retryable` on an existing account or an unrepresentable key. `requires_operator`
+    /// on a network mismatch or a backend that does not implement it. `retryable` on
+    /// transient I/O.
+    async fn create_account_for_ufvk(
+        &self,
+        ufvk: &Ufvk,
+        prior_chain_state: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError> {
+        let _ = (ufvk, prior_chain_state);
+        Err(StorageError::OperationUnsupported {
+            operation: "create_account_for_ufvk",
+        })
+    }
+
+    /// Looks up the [`AccountId`] of the account imported from exactly `ufvk`.
+    ///
+    /// Returns `Ok(None)` when the database holds no account with this identity, including
+    /// one that shares only some of the key's components. A seed-derived account with this
+    /// identity fails with [`StorageError::AccountKindMismatch`], because a seed-free wallet
+    /// must not open an account whose spends the seed signs. A key for another network fails
+    /// with [`StorageError::NetworkMismatch`].
+    ///
+    /// The default returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `requires_operator` on a mismatch or a backend that does not implement it.
+    /// `retryable` on transient I/O.
+    async fn find_account_for_ufvk(&self, ufvk: &Ufvk) -> Result<Option<AccountId>, StorageError> {
+        let _ = ufvk;
+        Err(StorageError::OperationUnsupported {
+            operation: "find_account_for_ufvk",
+        })
+    }
+
+    /// Rebuilds the wallet database with a fresh account imported from `ufvk`, anchored at
+    /// `prior_chain_state`, and keeps the payment ledger.
+    ///
+    /// The UFVK counterpart of [`Self::recreate_with_account`], with the same derived-state
+    /// reset, ledger guarantees, and stable [`AccountId`]. It checks the key's network and
+    /// identity as [`Self::create_account_for_ufvk`] does before it discards anything. An
+    /// open database whose account is another identity fails with
+    /// [`StorageError::AccountAlreadyExists`], and one whose account was derived from a seed
+    /// fails with [`StorageError::AccountKindMismatch`], so neither is replaced.
+    ///
+    /// The default returns [`StorageError::OperationUnsupported`].
+    ///
+    /// `not_retryable` on another account, an unrepresentable key, or storage that is not
+    /// open. `requires_operator` on migration failure, a network or account kind mismatch, or
+    /// a backend that does not implement it. `retryable` on transient I/O.
+    async fn recreate_with_ufvk_account(
+        &self,
+        ufvk: &Ufvk,
+        prior_chain_state: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError> {
+        let _ = (ufvk, prior_chain_state);
+        Err(StorageError::OperationUnsupported {
+            operation: "recreate_with_ufvk_account",
+        })
+    }
 
     /// Returns the stored Unified Full Viewing Key of `account_id`, tagged with
     /// [`Self::network`].
@@ -789,7 +868,8 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// fresh wallet (rather than genesis) to keep cold sync proportional to the operator's
     /// real receive window, and a full rebuild of derived state rescans from it.
     ///
-    /// Wraps `WalletRead::get_wallet_birthday`.
+    /// Wraps `WalletRead::get_wallet_birthday`. Return [`StorageError::AccountNotFound`]
+    /// for an empty database. Wallet creation uses this distinction before sealing a seed.
     ///
     /// `not_retryable` on missing account; `retryable` on transient I/O.
     async fn account_birthday(&self) -> Result<BlockHeight, StorageError>;

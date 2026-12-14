@@ -58,6 +58,8 @@ pub use transaction_history::{
 };
 pub use transparent_utxo_refresh::TransparentUtxoRefreshOutcome;
 pub use unspent_note::UnspentShieldedNote;
-pub use wallet::{ReserveForDispensePlan, Wallet, WalletBuilder};
-pub use zally_storage::{ProposalRejectionKind, ShieldedBlockLimit, TransactionHistoryEntry};
+pub use wallet::{ReserveForDispensePlan, UfvkWalletBuilder, Wallet, WalletBuilder};
+pub use zally_storage::{
+    AccountKind, ProposalRejectionKind, ShieldedBlockLimit, TransactionHistoryEntry,
+};
 pub use zcash_payment_disclosure::PaymentDisclosureProfile;

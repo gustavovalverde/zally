@@ -133,8 +133,10 @@ A name must survive a change of its implementation.
 | `TransactionHeader` | `zally-chain` | Version, consensus branch, and expiry height of a serialized transaction or a PCZT. `check_mineable` says whether any block after a given tip can still include it. |
 | `UnmineableReason` | `zally-chain` | Why a transaction can never be mined: `Expired`, `ConsensusBranchMismatch`, or `VersionNotAccepted`. Carried by `WalletError::TransactionUnmineable`. |
 | `SeedSealing` | `zally-keys` | Trait for at-rest seed encryption. |
-| `Ufvk` | `zally-keys` | ZIP-316 Unified Full Viewing Key bound to its `Network`. Returned by `Wallet::export_ufvk`; `Ufvk::decode` parses a key for a requested network. `Debug` prints only the network, and there is no `Display`. |
+| `Ufvk` | `zally-keys` | ZIP-316 Unified Full Viewing Key bound to its `Network`. Returned by `Wallet::export_ufvk` and accepted by `Wallet::ufvk_builder`; `Ufvk::decode` parses a key for a requested network. `Debug` prints only the network, and there is no `Display`. `Ufvk::as_unified_full_viewing_key` lends the librustzcash key, which also has no `Debug` or `Display`, to storage backends. |
 | `Uivk` | `zally-keys` | ZIP-316 Unified Incoming Viewing Key bound to its `Network`. Returned by `Wallet::export_uivk` and `Ufvk::derive_uivk`; same encoding and redaction rules as `Ufvk`. |
+| `UfvkWalletBuilder` | `zally-wallet` | Builder returned by `Wallet::ufvk_builder(network, ufvk, storage)`. `open_or_create_account(chain, birthday)` opens or imports the account of a UFVK without a seed (CORE-9). |
+| `AccountKind` | `zally-storage`, re-exported by `zally-wallet` | How the wallet's account holds its keys: `SeedDerived` from the sealed seed, or `UfvkImported` from a UFVK with no spending key. Carried by `WalletError::AccountKindMismatch` and `StorageError::AccountKindMismatch`. |
 | `WalletCapabilities` | `zally-wallet` | Runtime descriptor of supported features (ZIP coverage, PCZT version, sealing impl). |
 
 ### Byte order for hash newtypes
@@ -283,13 +285,18 @@ Existing chain and storage implementations can adopt memo retrieval independentl
 
 `Wallet::read_text_memo` reads sent and received outputs. When several shielded pools have an output at the same index, it returns `None`. Use the pool-specific receive methods in SYNC-15 to distinguish those notes.
 
+Seed-free UFVK wallets (CORE-9) added `create_account_for_ufvk`, `find_account_for_ufvk`, and `recreate_with_ufvk_account` to `WalletStorage` with default bodies, so existing implementations still compile. The defaults return `StorageError::OperationUnsupported` (`requires_operator`), and `Wallet::ufvk_builder` then fails before it creates anything. `SealingKind::NoSeed`, `Capability::LocalSpendAuthority`, `AccountKind`, and the new error variants extend `#[non_exhaustive]` enums. Two behaviors of the `Sqlite` backend changed:
+
+- `create_account_for_seed` refuses a database that already holds any account with `StorageError::AccountAlreadyExists`, instead of adding a second account beside it.
+- `find_account_for_seed` returns `StorageError::AccountKindMismatch` when the seed's account was imported from its UFVK.
+
 ## Capability surface
 
 The contract surface Zally publishes, grouped by domain. Each item is a guarantee the public API enforces.
 
 ### Wallet core (CORE)
 
-- **CORE-1**: Generate a fresh wallet (mnemonic plus ZIP-32 derivation) for any network. Single async call.
+- **CORE-1**: Generate a fresh wallet (mnemonic plus ZIP-32 derivation) for any network. Single async call. `WalletBuilder::create` seals the new seed before it writes the account derived from it. Sealing that already holds a seed, or storage that already holds an account from a seed or a UFVK, fails with `WalletError::AccountAlreadyExists` before a mnemonic is generated, so a refused create seals nothing and leaves the existing account usable.
 - **CORE-2**: Open an existing wallet from a sealed seed; fail closed on integrity error.
 - **CORE-3**: One operator identity per process; the wallet has one account per `Wallet::create`.
 - **CORE-4**: UA derivation per ZIP-316; UFVK and UIVK export. `Wallet::export_ufvk(account_id) -> Ufvk` returns the UFVK stored with the account, read through `WalletStorage::get_account_ufvk`, and `Wallet::export_uivk(account_id) -> Uivk` derives the UIVK from it; neither unseals the seed. An identifier that does not name the wallet's account fails with `WalletError::AccountNotFound`, and a stored key from another network fails with `WalletError::NetworkMismatch`. Previously exposed Unified Addresses are queryable in derivation order via `Wallet::list_exposed_addresses` without advancing the diversifier index or consuming BIP-44 transparent gap-limit slots.
@@ -299,12 +306,18 @@ The contract surface Zally publishes, grouped by domain. Each item is a guarante
 
 Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can represent the address, and at Revision 2 otherwise. Addresses that Zally derives always carry a shielded receiver and no metadata, so they encode at Revision 0 (for example, Regtest `uregtest1…`). A recipient may still present a Revision 2 address, whose prefixes differ (for example, `zuregtest1…` or `turegtest1…`). Callers should parse the address and validate its network instead of classifying it by a fixed prefix. `AccountId` values derive from the Revision 0 UFVK encoding and stay stable across upstream encoder changes.
 
+- **CORE-9**: `Wallet::ufvk_builder(network, ufvk, storage).open_or_create_account(&chain, birthday)` opens or imports one account without a seed. Its identity matches the seeded account. The monitor can sync, read balances and receipts, derive addresses, follow reorgs, and reset to its birthday while keeping its payment ledger. It can propose a PCZT for an external signer (PCZT-11). A local operation that requires spending authority returns `WalletError::SpendingKeyUnavailable` before it locks inputs or submits a transaction.
+  - A key, chain source, or database for a different network returns `WalletError::NetworkMismatch`.
+  - The same key under a different authority returns `WalletError::AccountKindMismatch`. Another account returns `WalletError::AccountAlreadyExists`.
+  - Account identity requires a ZIP-316 Revision 0 key encoding. A key that cannot be represented this way returns `StorageError::KeyDerivationFailed`. See [ADR-0008](../adrs/0008-seed-free-ufvk-wallets.md).
+
 ### Key management (KEYS)
 
 - **KEYS-1**: `SeedSealing` trait with `AgeFileSealing` as default.
 - **KEYS-2**: `unsafe_plaintext_seed` opt-in with `WARN`-level log on every open.
 - **KEYS-3**: USK derived from seed at signing time; zeroized after use.
 - **KEYS-4**: UFVK / UIVK export with stable serialization; spending key never serialized through Zally's public API. `Ufvk::encode` and `Uivk::encode` emit ZIP-316 Revision 0 when it can represent the key and Revision 2 otherwise, so a seed-derived key always encodes at Revision 0. `Ufvk::decode` and `Uivk::decode` accept supported revisions for the requested network, and refuse the other key kind. Both keys are sensitive. A UFVK reveals received notes, spends, and recoverable outgoing payments. A UIVK exposes incoming payments to external receivers. Their `Debug` output names only the network, and `ViewingKeyError` never carries key text.
+- **KEYS-5**: A wallet built from a UFVK (CORE-9) holds no seed and no spending key. Its capabilities report `SealingCapability::NoSeed`, the `SealingKind::NoSeed` variant that no `SeedSealing` implementation reports. Zally never logs the imported key or its encoding.
 
 ### Chain source and submission (CHAIN)
 
@@ -362,6 +375,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **PCZT-8**: Successful finalized-PCZT extraction retains the exact PCZT bytes by transaction ID before submission. The retained bytes are privacy-sensitive disclosure source material: they are never logged, identical writes are idempotent, and conflicting bytes fail closed.
 - **PCZT-9**: Every Zally-created PCZT carries an opaque, non-secret librustzcash lock-owner token while Zally retains the exact selected output references in its wallet ledger. `Wallet::abandon_pczt(&pczt)` releases only that artifact's inputs and is idempotent; successful extraction deletes the lifecycle row after upstream transaction storage clears the locks. If an async caller is cancelled before accepting a newly created PCZT, the storage actor performs the same owner-scoped release.
 - **PCZT-10**: `Wallet::prove_pczt`, `Wallet::sign_pczt`, `Wallet::extract_pczt`, and `Wallet::extract_and_submit_pczt` judge the PCZT with CHAIN-7 at the wallet's recorded visible tip before touching the seed or storing a transaction. A PCZT that can never be mined, such as one created before NU7 activated, fails with `WalletError::TransactionUnmineable` after its inputs are released as by `Wallet::abandon_pczt`; signing it again cannot repair it, so the caller recreates it. The verdict is safe only while the wallet is the PCZT's sole broadcaster: a copy extracted and broadcast elsewhere, for example by a facilitator, may already be mined, and recreating its payment would pay twice.
+- **PCZT-11**: A seed-free UFVK wallet (CORE-9) creates PCZTs with `Wallet::propose_pczt` and extracts fully authorized ones with `Wallet::extract_pczt` or `Wallet::extract_and_submit_pczt`. An external signer that holds the spending key creates the proofs and the spend authorizations. `Wallet::prove_pczt` and `Wallet::sign_pczt` refuse with `WalletError::SpendingKeyUnavailable` before PCZT-10 judges the PCZT, so its inputs stay held for the external signer until extraction or `Wallet::abandon_pczt`. The PCZT carries no ZIP-32 derivation path for the imported account, so the signer matches its keys to the spends itself. The signer also creates Sapling proofs, because they need the proof-generation key, which the UFVK does not hold.
 
 ### Payment disclosures (DISCLOSURE)
 
@@ -408,7 +422,7 @@ Which ZIPs Zally implements directly, which it inherits through librustzcash, an
 - **ZIP-302**: Memo encoding (current 512-byte format). Encoded and decoded per spec.
 - **ZIP-311**: Draft1 Sapling payment-disclosure production and verification. The proof algorithms follow the Draft ZIP; the explicitly versioned wire encoding is incubating because the ZIP has not specified one.
 - **ZIP-315**: Wallet best practices. Explicit transparent shielding, trusted vs untrusted TXO accounting, confirmation-depth defaults aligned with the ZIP.
-- **ZIP-316**: Unified Addresses, UFVKs, UIVKs. First-class address type; network-tagged UFVK and UIVK export and decoding (CORE-4, KEYS-4).
+- **ZIP-316**: Unified Addresses, UFVKs, UIVKs. First-class address type; network-tagged UFVK and UIVK export and decoding (CORE-4, KEYS-4); seed-free wallets from an imported UFVK (CORE-9).
 - **ZIP-218**: Per-block shielded limits after NU7. Proposals whose steps exceed a limit are refused before they are built (SPEND-12).
 - **ZIP-317**: Conventional fee mechanism.
 - **ZIP-320**: TEX addresses. Recognised as transparent recipients at the API boundary.

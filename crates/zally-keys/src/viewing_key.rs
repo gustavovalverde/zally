@@ -58,6 +58,14 @@ impl Ufvk {
         self.network
     }
 
+    /// Returns the librustzcash key, for storage backends that track this UFVK's account.
+    ///
+    /// The returned key has neither `Debug` nor `Display`. Never log its encoding.
+    #[must_use]
+    pub const fn as_unified_full_viewing_key(&self) -> &UnifiedFullViewingKey {
+        &self.key
+    }
+
     /// Derives the Unified Incoming Viewing Key of this UFVK's external scope.
     ///
     /// # Errors

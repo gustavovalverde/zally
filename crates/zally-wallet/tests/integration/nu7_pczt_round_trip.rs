@@ -7,6 +7,10 @@
 //! (`Prover`), signs (`Signer`), and extracts (storage `extract_and_store_pczt`, the
 //! wallet's extraction path) a payment PCZT spending the note.
 //!
+//! A seed-free wallet tracking the same account's exported UFVK creates the PCZT, refuses to
+//! prove or sign it while keeping its note held, and submits it once an external signer that
+//! holds the seed has proved and signed it.
+//!
 //! On a chain where NU7 activates after the PCZT is created, the PCZT is bound to the NU6.3
 //! branch, and the wallet refuses it once NU7 is the next block, releasing the note it held.
 
@@ -24,7 +28,7 @@ use zally_storage::{
     ProposalPaymentRequest, ScanRequest, ShieldTransparentRequest, Sqlite, SqliteOptions,
     StorageError, TransparentUtxoRow, WalletStorage,
 };
-use zally_testkit::{InMemorySealing, MockSubmitter};
+use zally_testkit::{InMemorySealing, MockChainSource, MockSubmitter};
 use zally_wallet::{ProposalPlan, RetryPolicy, Wallet, WalletError};
 use zcash_client_backend::proto::compact_formats::CompactOrchardAction;
 use zcash_primitives::transaction::builder::default_tx_expiry_delta;
@@ -117,11 +121,7 @@ fn empty_tree_state(network: Network, height: u32) -> TreeStateArtifact {
     }
 }
 
-async fn open_wallet(
-    network: Network,
-    temp: &TempDir,
-    seed: &SeedMaterial,
-) -> Result<(Sqlite, zally_core::AccountId), TestError> {
+async fn open_storage(network: Network, temp: &TempDir) -> Result<Sqlite, TestError> {
     let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
     let spend_path = temp.path().join(zcash_proofs::SAPLING_SPEND_NAME);
     let output_path = temp.path().join(zcash_proofs::SAPLING_OUTPUT_NAME);
@@ -132,9 +132,11 @@ async fn open_wallet(
             .with_sapling_proving_parameters(spend_path, output_path),
     );
     storage.open_or_create().await?;
-    let account_id = storage
-        .create_account_for_seed(seed, empty_tree_state(network, 0))
-        .await?;
+    Ok(storage)
+}
+
+/// Scans the empty chain up to [`EMPTY_CHAIN_TIP_HEIGHT`].
+async fn scan_empty_chain(storage: &Sqlite, network: Network) -> Result<(), TestError> {
     storage
         .update_chain_tip(BlockHeight::from(EMPTY_CHAIN_TIP_HEIGHT))
         .await?;
@@ -149,6 +151,19 @@ async fn open_wallet(
             ))
             .await?;
     }
+    Ok(())
+}
+
+async fn open_wallet(
+    network: Network,
+    temp: &TempDir,
+    seed: &SeedMaterial,
+) -> Result<(Sqlite, zally_core::AccountId), TestError> {
+    let storage = open_storage(network, temp).await?;
+    let account_id = storage
+        .create_account_for_seed(seed, empty_tree_state(network, 0))
+        .await?;
+    scan_empty_chain(&storage, network).await?;
     Ok((storage, account_id))
 }
 
@@ -259,9 +274,25 @@ async fn wallet_with_ironwood_note(
     seed: &SeedMaterial,
 ) -> Result<IronwoodNoteWallet, TestError> {
     let (storage, account_id) = open_wallet(network, temp, seed).await?;
-
     let shielding = shield_into_ironwood(&storage, account_id, seed).await?;
-    let compact = compact_shielding(&shielding)?;
+    let (tip_tree_state, ironwood_tree_size) =
+        scan_ironwood_note(&storage, network, &shielding).await?;
+    Ok(IronwoodNoteWallet {
+        storage,
+        account_id,
+        tip_tree_state,
+        ironwood_tree_size,
+    })
+}
+
+/// Scans the block at [`NOTE_MINED_HEIGHT`] that mines `shielding`, and the empty blocks up
+/// to [`PCZT_CHAIN_TIP_HEIGHT`]. Returns the tree state at that tip and the Ironwood tree size.
+async fn scan_ironwood_note(
+    storage: &Sqlite,
+    network: Network,
+    shielding: &Transaction,
+) -> Result<(TreeStateArtifact, u32), TestError> {
+    let compact = compact_shielding(shielding)?;
     let ironwood_tree_size = u32::try_from(compact.ironwood_actions.len())
         .map_err(|_| TestError::fixture("action count overflows u32"))?;
     storage
@@ -279,7 +310,7 @@ async fn wallet_with_ironwood_note(
             empty_tree_state(network, EMPTY_CHAIN_TIP_HEIGHT),
         ))
         .await?;
-    let ironwood_frontier = ironwood_frontier_bytes(&shielding)?;
+    let ironwood_frontier = ironwood_frontier_bytes(shielding)?;
     let mut anchor_state = empty_tree_state(network, ANCHOR_HEIGHT);
     anchor_state.ironwood_final_state_bytes = ironwood_frontier.clone();
     storage
@@ -291,12 +322,7 @@ async fn wallet_with_ironwood_note(
         .await?;
     let mut tip_tree_state = empty_tree_state(network, PCZT_CHAIN_TIP_HEIGHT);
     tip_tree_state.ironwood_final_state_bytes = ironwood_frontier;
-    Ok(IronwoodNoteWallet {
-        storage,
-        account_id,
-        tip_tree_state,
-        ironwood_tree_size,
-    })
+    Ok((tip_tree_state, ironwood_tree_size))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -536,4 +562,79 @@ fn nu7_transaction_id(raw_tx: &[u8]) -> TxId {
     Transaction::read(raw_tx, BranchId::Nu7).map_or(TxId::from_bytes([0; 32]), |transaction| {
         TxId::from_bytes(*transaction.txid().as_ref())
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ufvk_wallet_submits_a_pczt_its_external_signer_proved_and_signed()
+-> Result<(), TestError> {
+    let network = regtest_with_nu7_at(1);
+    let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+        .map_err(|err| TestError::fixture(err.to_string()))?;
+    let seeded_temp = TempDir::new()?;
+    let (seeded, account_id) = open_wallet(network, &seeded_temp, &seed).await?;
+    let shielding = shield_into_ironwood(&seeded, account_id, &seed).await?;
+    let ufvk = seeded.get_account_ufvk(account_id).await?;
+
+    let replica_temp = TempDir::new()?;
+    let storage = open_storage(network, &replica_temp).await?;
+    storage
+        .create_account_for_ufvk(&ufvk, empty_tree_state(network, 0))
+        .await?;
+    scan_empty_chain(&storage, network).await?;
+    scan_ironwood_note(&storage, network, &shielding).await?;
+    let tip = BlockHeight::from(PCZT_CHAIN_TIP_HEIGHT);
+    storage.record_chain_tips(tip, tip).await?;
+    let (wallet, opened_id) = Wallet::ufvk_builder(network, ufvk, storage.clone())
+        .open_or_create_account(&MockChainSource::new(network), BlockHeight::from(1))
+        .await?;
+    assert_eq!(opened_id, account_id);
+    let payment = ProposalPlan::conventional(
+        account_id,
+        PaymentRecipient::UnifiedAddress {
+            encoded: wallet
+                .derive_next_address(account_id)
+                .await?
+                .encode(&network.to_parameters()),
+            network,
+        },
+        zatoshis(PAYMENT_ZAT)?,
+        None,
+    );
+
+    let created = wallet.propose_pczt(payment.clone(), None).await?;
+    for refused in [
+        wallet.prove_pczt(&created).await,
+        wallet.sign_pczt(&created).await,
+    ] {
+        assert!(
+            matches!(refused, Err(WalletError::SpendingKeyUnavailable { .. })),
+            "{refused:?}"
+        );
+    }
+    assert!(
+        wallet.propose_pczt(payment, None).await.is_err(),
+        "a refused PCZT keeps holding the wallet's only note for the external signer"
+    );
+
+    let proved = Prover::new(network).prove_with_seed(created, &seed).await?;
+    let signed = Signer::new(network).sign_with_seed(proved, &seed).await?;
+    let submitter = MockSubmitter::accepting(network).with_tx_id_derivation(nu7_transaction_id);
+    let outcome = wallet.extract_and_submit_pczt(&signed, &submitter).await?;
+    assert_eq!(
+        submitter
+            .handle()
+            .submitted_bytes()
+            .first()
+            .map(|raw| nu7_transaction_id(raw)),
+        Some(outcome.tx_id())
+    );
+    assert!(
+        wallet
+            .list_unspent_shielded_notes(account_id)
+            .await?
+            .iter()
+            .all(|note| note.tx_id != TxId::from_bytes(*shielding.txid().as_ref())),
+        "the seed-free wallet records its own spend of the note"
+    );
+    Ok(())
 }

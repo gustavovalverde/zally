@@ -24,8 +24,10 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `KeyDerivation` | Mirrors `KeyDerivationError` | Key derivation failed. |
 | `ViewingKey` | Mirrors `ViewingKeyError` | A viewing key could not be encoded or derived during `Wallet::export_ufvk` or `Wallet::export_uivk`. |
 | `NoSealedSeed` | `not_retryable` | `Wallet::open` or `Wallet::open_or_create_account` had no sealed seed. |
-| `AccountAlreadyExists` | `not_retryable` | `Wallet::create` found an existing account. |
+| `AccountAlreadyExists` | `not_retryable` | `Wallet::create` found an existing account, or a UFVK wallet builder found storage that holds another account. The wallet never replaces or extends it. |
 | `AccountNotFound` | `requires_operator` | No account in wallet storage matches the supplied identifier or seed. |
+| `AccountKindMismatch` | `requires_operator` | The storage's account holds its keys another way than the builder expects: a UFVK builder found the account derived from a seed, or a seeded builder found the account imported from its UFVK. `stored` and `requested` are `AccountKind` values. Open the storage with the matching builder. |
+| `SpendingKeyUnavailable` | `not_retryable` | A seed-free UFVK wallet was asked for a call that needs the spending key; `operation` names it. Nothing was submitted, no idempotency key was bound, and no inputs were selected or released. Spend through `propose_pczt`, an external signer, and `extract_and_submit_pczt` instead (PCZT-11). |
 | `NetworkMismatch` | `requires_operator` | Two configured boundaries disagree on network. |
 | `ChainSource(ChainSourceError)` | Mirrors `ChainSourceError` | A chain-read operation failed. |
 | `Submitter(SubmitterError)` | Mirrors `SubmitterError` | Transaction broadcast failed. |
@@ -120,9 +122,11 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 | `DatabaseLocked` | `requires_operator` | Another storage handle, in this process or another, holds the wallet database open for writing; a database admits one writer (CORE-7). Stop the other writer, or share one handle by cloning it. |
 | `SqliteFailed` | Carries `is_retryable` | SQLite returned an implementation error. |
 | `AccountNotFound` | `not_retryable` | The requested account was absent from storage. |
-| `AccountAlreadyExists` | `not_retryable` | The wallet already has its single supported account. |
+| `AccountAlreadyExists` | `not_retryable` | The wallet already has its single supported account, including when a different account would replace it. |
+| `AccountKindMismatch` | `requires_operator` | The stored account was created another way than the call requests: from a seed when a UFVK was supplied, or from a UFVK when a seed was supplied. |
+| `NetworkMismatch` | `requires_operator` | A UFVK passed to storage encodes for another network than the storage's. |
 | `BlockingTaskFailed` | `retryable` | A blocking storage task was cancelled or panicked. |
-| `KeyDerivationFailed` | `not_retryable` | Deterministic key derivation failed inside storage. |
+| `KeyDerivationFailed` | `not_retryable` | Deterministic key derivation failed inside storage, including for a UFVK with no ZIP-316 Revision 0 encoding, from which the account identity derives. |
 | `ProverUnavailable` | `requires_operator` | Sapling proving parameters are missing from the configured paths or the platform-default location. |
 | `IdempotencyKeyConflict` | `not_retryable` | A send idempotency key already maps to a different transaction that can still be mined. A key whose transaction was recorded as unmineable is rebound instead. |
 | `FinalizedPcztConflict` | `not_retryable` | A transaction ID is already bound to different finalized PCZT bytes. |

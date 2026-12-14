@@ -90,14 +90,18 @@ impl Wallet {
     /// The sealed seed is unsealed only after the source PCZT is found and the recipient network
     /// matches this wallet. Disclosure bytes and retained PCZT contents are never logged.
     ///
+    /// A wallet that tracks an imported UFVK holds no spend-authorizing key and fails with
+    /// [`WalletError::SpendingKeyUnavailable`] before any lookup.
+    ///
     /// `not_retryable` when source material is absent, the selected payment is unsupported or
-    /// ambiguous, or retained proof inputs are invalid. `requires_operator` on missing proving
+    /// ambiguous, retained proof inputs are invalid, or the spending key is missing. `requires_operator` on missing proving
     /// parameters, storage integrity failures, or network mismatch. `retryable` only when the
     /// underlying storage or sealing boundary reports a transient failure.
     pub async fn export_payment_disclosure(
         &self,
         plan: ExportPaymentDisclosurePlan,
     ) -> Result<PaymentDisclosure, WalletError> {
+        let sealing = self.seed_sealing("export_payment_disclosure")?;
         if plan.recipient.network() != self.network() {
             return Err(WalletError::NetworkMismatch {
                 storage: self.network(),
@@ -128,7 +132,7 @@ impl Wallet {
             .ok_or(WalletError::PaymentDisclosureSourceMissing {
                 transaction_id: plan.transaction_id,
             })?;
-        let seed = self.inner.sealing.unseal_seed().await?;
+        let seed = sealing.unseal_seed().await?;
         let finalized_pczt = PcztBytes::from_serialized(finalized_pczt_bytes, self.network());
         let portable = zally_pczt::export_payment_disclosure(
             &finalized_pczt,

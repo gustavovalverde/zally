@@ -1,8 +1,8 @@
 //! Errors returned by [`WalletStorage`](crate::WalletStorage) operations.
 
-use zally_core::{BlockHeight, FailurePosture, TxId, Zatoshis};
+use zally_core::{BlockHeight, FailurePosture, Network, TxId, Zatoshis};
 
-use crate::ProposalRejectionKind;
+use crate::{AccountKind, ProposalRejectionKind};
 
 /// Error returned by [`WalletStorage`](crate::WalletStorage) operations.
 ///
@@ -388,6 +388,30 @@ pub enum StorageError {
     /// [`FailurePosture::NotRetryable`]. Use the network of the wallet that listed the note.
     #[error("shielded receive belongs to another network")]
     ShieldedReceiveNetworkMismatch,
+
+    /// The wallet's account holds its keys differently from what the call needs, such as a
+    /// seed opening an account imported from a UFVK.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; open the database with the authority
+    /// it was created with, or give the other authority its own database.
+    #[error("the wallet's account is {stored:?}, not {requested:?}")]
+    AccountKindMismatch {
+        /// How the stored account holds its keys.
+        stored: AccountKind,
+        /// How the caller expected it to.
+        requested: AccountKind,
+    },
+
+    /// A key or artifact is for a network other than the one this storage was opened for.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; configuration mismatch.
+    #[error("network mismatch: storage={storage:?}, requested={requested:?}")]
+    NetworkMismatch {
+        /// Network this storage was opened for.
+        storage: Network,
+        /// Network of the supplied key or artifact.
+        requested: Network,
+    },
 }
 
 impl StorageError {
@@ -416,6 +440,8 @@ impl StorageError {
             | Self::ShieldedReceiveNotFound { .. } => FailurePosture::NotRetryable,
             Self::MigrationFailed { .. }
             | Self::OperationUnsupported { .. }
+            | Self::AccountKindMismatch { .. }
+            | Self::NetworkMismatch { .. }
             | Self::DatabaseLocked { .. }
             | Self::ProverUnavailable
             | Self::ShieldedPoolUnsupported { .. }
@@ -459,6 +485,14 @@ mod tests {
             },
             StorageError::AccountNotFound,
             StorageError::AccountAlreadyExists,
+            StorageError::AccountKindMismatch {
+                stored: AccountKind::SeedDerived,
+                requested: AccountKind::UfvkImported,
+            },
+            StorageError::NetworkMismatch {
+                storage: Network::Mainnet,
+                requested: Network::Testnet,
+            },
             StorageError::ScanArtifactInvalid {
                 field: "compact_transaction.fee_zat",
                 reason: "x".into(),

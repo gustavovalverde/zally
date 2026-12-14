@@ -13,6 +13,7 @@ mod reorg_fixtures;
 
 mod capabilities_reports;
 mod circuit_breaker_opens_after_threshold;
+mod create_refuses_storage_with_an_account;
 mod create_then_create_returns_already_exists;
 mod create_then_open_round_trip;
 mod create_then_open_round_trip_in_memory;
@@ -62,5 +63,6 @@ mod transaction_history_pages_mined_activity;
 mod transparent_utxo_refresh_decoupled_from_sync;
 mod transparent_utxo_refresh_resumes_after_retries;
 mod transparent_utxo_refresh_retires_unreported_outputs;
+mod ufvk_wallet_tracks_without_seed;
 #[cfg(feature = "unsafe_plaintext_seed")]
 mod unsafe_plaintext_seed_warns;

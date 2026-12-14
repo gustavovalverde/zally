@@ -4,7 +4,7 @@ use zally_chain::{ChainSourceError, FailurePosture, SubmitterError, UnmineableRe
 use zally_core::{BlockHeight, Network, TxId, Zatoshis};
 use zally_keys::{KeyDerivationError, SealingError, ViewingKeyError};
 use zally_pczt::{PaymentDisclosureExportError, PcztError};
-use zally_storage::{ProposalRejectionKind, StorageError};
+use zally_storage::{AccountKind, ProposalRejectionKind, StorageError};
 
 /// Error returned by [`crate::Wallet`] operations.
 #[derive(Debug, thiserror::Error)]
@@ -447,6 +447,32 @@ pub enum WalletError {
         /// Height the receive was recorded at.
         mined_height: BlockHeight,
     },
+
+    /// The wallet's account holds its keys differently from how the wallet was opened, such
+    /// as a seeded builder on storage whose account was imported from a UFVK.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]: open the database with the authority it
+    /// was created with, or give the other authority its own database.
+    #[error("the wallet's account is {stored:?}, not {requested:?}")]
+    AccountKindMismatch {
+        /// How the stored account holds its keys.
+        stored: AccountKind,
+        /// How the wallet was opened.
+        requested: AccountKind,
+    },
+
+    /// The wallet tracks an imported UFVK and holds no spending key, so it cannot run
+    /// `operation`, which signs or otherwise needs that key. Refused before any input is
+    /// selected, locked, released, recorded, or submitted.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]: the same call fails the same way. Propose a
+    /// PCZT with `Wallet::propose_pczt`, complete it with the external signer that holds
+    /// the key, then call `Wallet::extract_and_submit_pczt`.
+    #[error("{operation} needs the spending key, which this UFVK wallet does not hold")]
+    SpendingKeyUnavailable {
+        /// Name of the refused `Wallet` method.
+        operation: &'static str,
+    },
 }
 
 impl WalletError {
@@ -475,11 +501,13 @@ impl WalletError {
             Self::NetworkMismatch { .. }
             | Self::NoSealedSeed
             | Self::AccountNotFound
+            | Self::AccountKindMismatch { .. }
             | Self::SubmittedTransactionIdMismatch { .. }
             | Self::TargetExpiryMismatch { .. }
             | Self::SourceReorgWindowTooShallow { .. }
             | Self::SyncDriverFailed { .. } => FailurePosture::RequiresOperator,
             Self::AccountAlreadyExists
+            | Self::SpendingKeyUnavailable { .. }
             | Self::MemoOnTransparentRecipient
             | Self::ShieldedInputsOnTexRecipient
             | Self::InsufficientBalance { .. }
@@ -527,6 +555,12 @@ impl From<StorageError> for WalletError {
         match err {
             StorageError::AccountNotFound => Self::AccountNotFound,
             StorageError::AccountAlreadyExists => Self::AccountAlreadyExists,
+            StorageError::AccountKindMismatch { stored, requested } => {
+                Self::AccountKindMismatch { stored, requested }
+            }
+            StorageError::NetworkMismatch { storage, requested } => {
+                Self::NetworkMismatch { storage, requested }
+            }
             StorageError::InsufficientFunds {
                 required_zat,
                 available_zat,
@@ -702,6 +736,20 @@ mod tests {
             WalletError::Storage(StorageError::ShieldedReceiveTransactionMismatch { .. })
         ));
         assert_eq!(mismatch.posture(), FailurePosture::RequiresOperator);
+    }
+
+    #[test]
+    fn ufvk_wallet_refusals_are_not_retryable() {
+        let mismatch = WalletError::AccountKindMismatch {
+            stored: AccountKind::SeedDerived,
+            requested: AccountKind::UfvkImported,
+        };
+        assert_eq!(mismatch.posture(), FailurePosture::RequiresOperator);
+        let missing_key = WalletError::SpendingKeyUnavailable {
+            operation: "send_payment",
+        };
+        assert_eq!(missing_key.posture(), FailurePosture::NotRetryable);
+        assert!(!missing_key.is_retryable());
     }
 
     #[test]

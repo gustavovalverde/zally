@@ -1,6 +1,7 @@
 //! Zally wallet storage trait and `SQLite` implementation.
 
 mod account_balance_row;
+mod account_kind;
 mod error;
 mod exposed_address_row;
 mod hold_row;
@@ -15,6 +16,7 @@ mod wallet;
 mod zip218;
 
 pub use account_balance_row::AccountBalanceRow;
+pub use account_kind::AccountKind;
 pub use error::StorageError;
 pub use exposed_address_row::ExposedAddressRow;
 pub use hold_row::{HeldNote, HoldRow};

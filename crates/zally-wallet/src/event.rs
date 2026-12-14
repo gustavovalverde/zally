@@ -21,7 +21,8 @@ use zally_core::{AccountId, BlockHeight, HoldId, IdempotencyKey, TxId};
 /// replacement chain mines it, or [`WalletEvent::PendingBroadcastUnmineable`] once it can
 /// never be mined.
 ///
-/// [`WalletEvent::DerivedStateReset`] marks a wallet database rebuild from seed and birthday.
+/// [`WalletEvent::DerivedStateReset`] marks a wallet database rebuild from the account key and
+/// birthday.
 /// [`WalletEvent::TransparentUtxoRefreshFaulted`] marks a faulted transparent-UTXO refresh
 /// attempt. [`WalletEvent::PendingBroadcastUnmineable`] names a broadcast to recreate, and
 /// [`WalletEvent::HoldDispenseUnmineable`] names each dispense hold it had finalized.
@@ -123,7 +124,8 @@ pub enum WalletEvent {
         /// Shielded pool the note was created on.
         pool: ShieldedPool,
     },
-    /// The wallet rebuilt its derived chain state from the seed and the account birthday.
+    /// The wallet rebuilt its derived chain state from the account key, a seed or an imported
+    /// UFVK, and the account birthday.
     /// Chain state rebuilds by rescan; the payment ledger, including idempotency records
     /// and holds, survives.
     DerivedStateReset {

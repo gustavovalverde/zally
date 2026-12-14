@@ -388,8 +388,12 @@ impl Wallet {
     /// [`crate::WalletOptions::queued_broadcast_confirmation_ms`] fails the call with
     /// [`WalletError::BroadcastUnconfirmed`] and the key stays bound.
     ///
-    /// `not_retryable` on validation failure, insufficient balance, or missing prover
-    /// params; `retryable` on transient submitter failures and on
+    /// A wallet that tracks an imported UFVK fails with
+    /// [`WalletError::SpendingKeyUnavailable`] before it checks the plan, binds the key, or
+    /// selects an input.
+    ///
+    /// `not_retryable` on validation failure, insufficient balance, missing prover params, or
+    /// a missing spending key; `retryable` on transient submitter failures and on
     /// [`WalletError::BroadcastUnconfirmed`].
     #[allow(
         clippy::too_many_lines,
@@ -399,6 +403,7 @@ impl Wallet {
         &self,
         plan: SendPaymentPlan<'_>,
     ) -> Result<SendOutcome, WalletError> {
+        let sealing = self.seed_sealing("send_payment")?;
         validate_recipient_network(&plan.recipient, self.network())?;
         validate_memo_against_recipient(plan.memo.as_ref(), &plan.recipient)?;
         validate_non_zero(plan.amount_zat)?;
@@ -425,12 +430,7 @@ impl Wallet {
         let prepared = if let Some(target) = plan.target_expiry_height {
             self.prepare_send_with_target_expiry(&plan, target).await?
         } else {
-            let seed = self
-                .inner
-                .sealing
-                .unseal_seed()
-                .await
-                .map_err(WalletError::from)?;
+            let seed = sealing.unseal_seed().await.map_err(WalletError::from)?;
             let recipient_encoded = plan.recipient.encoded().to_owned();
             let memo_bytes = plan.memo.as_ref().map(memo_to_wire_bytes);
             self.inner
@@ -571,13 +571,17 @@ impl Wallet {
     /// As for [`Wallet::send_payment`], a node that keeps the shielding queued for
     /// verification fails the call with [`WalletError::BroadcastUnconfirmed`].
     ///
-    /// `not_retryable` on insufficient transparent funds or missing prover params;
-    /// `retryable` on transient submitter failures and on
+    /// A wallet that tracks an imported UFVK fails with
+    /// [`WalletError::SpendingKeyUnavailable`] before it binds the key or selects an input.
+    ///
+    /// `not_retryable` on insufficient transparent funds, missing prover params, or a missing
+    /// spending key; `retryable` on transient submitter failures and on
     /// [`WalletError::BroadcastUnconfirmed`].
     pub async fn shield_transparent_funds(
         &self,
         plan: ShieldTransparentPlan<'_>,
     ) -> Result<SendOutcome, WalletError> {
+        let sealing = self.seed_sealing("shield_transparent_funds")?;
         validate_non_zero(plan.shielding_threshold_zat)?;
         if plan.submitter.network() != self.network() {
             return Err(WalletError::NetworkMismatch {
@@ -603,12 +607,7 @@ impl Wallet {
         }
         self.ensure_source_following()?;
 
-        let seed = self
-            .inner
-            .sealing
-            .unseal_seed()
-            .await
-            .map_err(WalletError::from)?;
+        let seed = sealing.unseal_seed().await.map_err(WalletError::from)?;
         let mut shielding_request = resolve_shielding_request(&plan)?;
         if let Some(source_tip_height) = self.source_visible_tip_height() {
             shielding_request = shielding_request.with_source_tip_height(source_tip_height);
