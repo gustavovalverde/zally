@@ -167,6 +167,15 @@ async fn updates_track_added_invalidated_and_mined_transactions() -> Result<(), 
     assert!(idle.is_err(), "an idle observation yields nothing");
     add(&base, &late);
     assert_added(next_update(&mut updates).await?, &late)?;
+    base.chain_handle
+        .invalidate_mempool_transaction(late.tx_id, MempoolEvictionReason::Unknown);
+    assert_removed(
+        next_update(&mut updates).await?,
+        &late,
+        PendingReceiveRemoval::Invalidated {
+            reason: MempoolEvictionReason::Unknown,
+        },
+    )?;
     assert_eq!(MinedState::read(&base).await?, mined_before);
     Ok(())
 }
@@ -330,26 +339,44 @@ async fn unverifiable_transactions_end_the_observation() -> Result<(), TestError
         &[Output::new(ShieldedPool::Orchard, Payee::Account, 50_000)],
     )?;
     for (transaction, expected_defect) in unverifiable_transactions(base.network, &payment) {
-        let source = Arc::new(MockChainSource::new(base.network));
-        source.handle().advance_tip(BlockHeight::from(TIP_HEIGHT));
-        source.handle().add_mempool_transaction(transaction.clone());
-        let mut updates = base
-            .wallet
-            .observe_pending_receives(base.account_id, source)
-            .await?;
-        let error = next_error(&mut updates).await?;
-        match (&error, expected_defect) {
-            (WalletError::MempoolTransactionUnverified { tx_id, defect }, Some(expected)) => {
-                assert_eq!(*tx_id, transaction.tx_id());
-                assert_eq!(*defect, expected);
+        for is_live_event in [false, true] {
+            let source = Arc::new(MockChainSource::new(base.network));
+            source.handle().advance_tip(BlockHeight::from(TIP_HEIGHT));
+            let handle = source.handle();
+            if !is_live_event {
+                handle.add_mempool_transaction(transaction.clone());
             }
-            (WalletError::ChainSource(ChainSourceError::NetworkMismatch { .. }), None) => {}
-            _ => return Err(TestError::Unexpected(error)),
+            let mut updates = base
+                .wallet
+                .observe_pending_receives(base.account_id, source)
+                .await?;
+            if is_live_event {
+                assert_eq!(
+                    expect_snapshot(next_update(&mut updates).await?)?,
+                    Vec::new()
+                );
+                handle.add_mempool_transaction(transaction.clone());
+            }
+            let error = next_error(&mut updates).await?;
+            match (&error, expected_defect) {
+                (WalletError::MempoolTransactionUnverified { tx_id, defect }, Some(expected)) => {
+                    assert_eq!(*tx_id, transaction.tx_id());
+                    assert_eq!(*defect, expected);
+                }
+                (
+                    WalletError::NetworkMismatch {
+                        storage,
+                        requested: Network::Testnet,
+                    },
+                    None,
+                ) if *storage == base.network => {}
+                _ => return Err(TestError::Unexpected(error)),
+            }
+            assert!(
+                updates.next().await.is_none(),
+                "the observation ends after an error"
+            );
         }
-        assert!(
-            updates.next().await.is_none(),
-            "the observation ends after an error"
-        );
     }
     Ok(())
 }
@@ -420,7 +447,7 @@ async fn observation_requires_a_known_account_on_the_wallet_network() -> Result<
     assert!(
         matches!(
             error,
-            WalletError::ChainSource(ChainSourceError::NetworkMismatch { .. })
+            WalletError::NetworkMismatch { storage, requested: Network::Testnet } if storage == base.network
         ),
         "{error}"
     );

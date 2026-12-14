@@ -381,11 +381,10 @@ impl IncomingDecryption {
         if observed_network == self.network {
             Ok(())
         } else {
-            Err(ChainSourceError::NetworkMismatch {
-                chain_source_network: observed_network,
-                requested_network: self.network,
-            }
-            .into())
+            Err(WalletError::NetworkMismatch {
+                storage: self.network,
+                requested: observed_network,
+            })
         }
     }
 
@@ -515,6 +514,16 @@ impl RecoveryBudget {
         error: ChainSourceError,
         read_label: &'static str,
     ) -> Result<Recovery, WalletError> {
+        if let ChainSourceError::NetworkMismatch {
+            chain_source_network,
+            requested_network,
+        } = error
+        {
+            return Err(WalletError::NetworkMismatch {
+                storage: chain_source_network,
+                requested: requested_network,
+            });
+        }
         let posture = error.posture();
         let recovery = if posture == FailurePosture::Retryable {
             Recovery::RetrySameRead
@@ -546,5 +555,68 @@ impl RecoveryBudget {
     const fn record_progress(&mut self) {
         self.failure_count = 0;
         self.backoff_ms = self.policy.initial_backoff_ms;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zally_chain::{MempoolEventCursor, MempoolEventEnvelope};
+    use zally_testkit::MockChainSource;
+
+    use super::*;
+
+    fn observer(source_network: Network) -> PendingReceiveObserver {
+        PendingReceiveObserver {
+            decryption: Arc::new(IncomingDecryption {
+                network: Network::regtest(),
+                account_id: AccountId::from_uuid(uuid::Uuid::nil()),
+                viewing_keys: HashMap::new(),
+            }),
+            source: Arc::new(MockChainSource::new(source_network)),
+            recovery: RecoveryBudget::new(RetryPolicy::default()),
+            pending: HashMap::new(),
+            position: ObserverPosition::ReadSnapshot,
+        }
+    }
+
+    async fn assert_foreign_network_ends_stream(mut observation: PendingReceiveObserver) {
+        assert!(matches!(
+            observation.next_update().await,
+            Some(Err(WalletError::NetworkMismatch {
+                storage,
+                requested: Network::Testnet,
+            })) if storage == Network::regtest()
+        ));
+        assert!(observation.next_update().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_foreign_snapshot_page_ends_observation_even_if_empty() {
+        assert_foreign_network_ends_stream(observer(Network::Testnet)).await;
+    }
+
+    #[tokio::test]
+    async fn a_foreign_event_or_cursor_ends_observation_before_removal() {
+        let local = Network::regtest();
+        for (cursor_network, event_network) in
+            [(Network::Testnet, local), (local, Network::Testnet)]
+        {
+            let envelope = MempoolEventEnvelope::new(
+                MempoolEventCursor::from_bytes(cursor_network, vec![1]),
+                1,
+                MempoolEvent::Invalidated {
+                    network: event_network,
+                    tx_id: TxId::from_bytes([0; 32]),
+                    reason: MempoolEvictionReason::Unknown,
+                },
+            );
+            let mut observation = observer(local);
+            observation.position = ObserverPosition::Follow {
+                events: Box::pin(futures_util::stream::iter([Ok(envelope)])),
+                resume: MempoolEventStreamStart::EarliestRetained,
+                has_progress: false,
+            };
+            assert_foreign_network_ends_stream(observation).await;
+        }
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
-use zally_chain::{ChainSource, ChainSourceError, MempoolSource};
+use zally_chain::{ChainSource, MempoolSource};
 use zally_core::{
     AccountId, BlockHeight, HoldId, IdempotencyKey, Network, TreeStateArtifact, TxId, Zatoshis,
 };
@@ -390,6 +390,7 @@ impl Wallet {
     /// to see received notes, spends, and recoverable outgoing payments. The key cannot
     /// authorize a spend. [`Ufvk::encode`] gives the string form.
     ///
+    /// [`WalletError::NetworkMismatch`] on a foreign source, page, cursor, or event.
     /// `requires_operator` on unknown account, on a storage backend that cannot read the key,
     /// or when storage returns a key for another network; `retryable` on transient storage
     /// I/O.
@@ -455,6 +456,7 @@ impl Wallet {
     /// Dropping the stream stops the observation. Dropping a pending `next` call keeps the
     /// stream's position, so a caller can poll it under a timeout.
     ///
+    /// [`WalletError::NetworkMismatch`] on a foreign source, page, cursor, or event.
     /// `requires_operator` on unknown account, on a storage backend that cannot read the
     /// account's UFVK, or when `source` or storage serve another network; `retryable` on
     /// transient storage I/O.
@@ -465,11 +467,10 @@ impl Wallet {
     ) -> Result<PendingReceiveStream, WalletError> {
         let source_network = source.network();
         if source_network != self.inner.network {
-            return Err(ChainSourceError::NetworkMismatch {
-                chain_source_network: source_network,
-                requested_network: self.inner.network,
-            }
-            .into());
+            return Err(WalletError::NetworkMismatch {
+                storage: self.network(),
+                requested: source_network,
+            });
         }
         let ufvk = self.export_ufvk(account_id).await?;
         Ok(crate::pending_receive::observe_pending_receives(
