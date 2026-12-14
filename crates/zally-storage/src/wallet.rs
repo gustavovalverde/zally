@@ -36,6 +36,7 @@ use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_client_backend::zip321::TransactionRequest;
 use zcash_keys::address::UnifiedAddress;
 use zcash_protocol::ShieldedPool;
+use zip32::DiversifierIndex;
 
 use crate::account_balance_row::AccountBalanceRow;
 use crate::error::StorageError;
@@ -366,6 +367,13 @@ pub struct ReceivedShieldedNoteRow {
     /// note owned by the receiving account, across the Sapling, Orchard, Ironwood,
     /// and transparent pools. False for third-party transfers.
     pub spent_our_inputs: bool,
+    /// Diversifier index of the account's external address the note was sent to, as
+    /// recorded by the wallet database when it decrypted the note.
+    ///
+    /// `None` when the database recorded no external receiving address: internal-scope
+    /// (change and shielding) notes, and notes stored without that link. The index equals
+    /// [`ExposedAddressRow::diversifier_index`] of the paid address.
+    pub diversifier_index: Option<DiversifierIndex>,
 }
 
 /// One transparent receiver the wallet should refresh through a chain source.
@@ -1528,7 +1536,8 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// Powers operator-side replays that rebuild a downstream observation table from
     /// chain truth without coupling to the wallet's event stream. Each row carries the
     /// same provenance fields (`is_change`, `spent_our_inputs`) as the event-stream
-    /// path, so the consumer can classify historical receives identically to live ones.
+    /// path, so the consumer can classify historical receives identically to live ones,
+    /// and the diversifier index of the external address it paid, if recorded.
     ///
     /// `not_retryable` on unknown account or schema errors; `retryable` on transient I/O.
     async fn list_shielded_receives_for_account(
