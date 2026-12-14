@@ -33,8 +33,7 @@ const SPEND_HEIGHT: u32 = DEPOSIT_HEIGHT + 2;
 const TIP_HEIGHT: u32 = SPEND_HEIGHT + 2;
 /// An index whose big-endian and little-endian encodings differ in every non-zero byte.
 const UNISSUED_INDEX: u32 = 0x0001_0203;
-/// Enough shielded addresses that one lands on a valid Sapling diversifier index.
-const ISSUED_ADDRESS_COUNT: usize = 8;
+const MAX_ADDRESS_ATTEMPTS: usize = 128;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deposits_name_the_issued_address_they_paid() -> Result<(), TestError> {
@@ -73,7 +72,7 @@ impl Deposited {
     async fn mine() -> Result<Self, TestError> {
         let base = chain_wallet(PRE_DEPOSIT_TIP_HEIGHT).await?;
         sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
-        let issued = issue_addresses(&base, ISSUED_ADDRESS_COUNT).await?;
+        let issued = issue_addresses(&base).await?;
         let [sapling_payee, orchard_payee, ironwood_payee] = choose_payees(&issued)?;
         let orchard_fvk = derive_orchard_fvk(&base)?;
         let unissued_index = DiversifierIndex::from(UNISSUED_INDEX);
@@ -310,13 +309,10 @@ async fn a_shielding_output_names_no_issued_address() -> Result<(), TestError> {
     Ok(())
 }
 
-/// Issues `count` shielded addresses and returns their exposed entries, in issue order.
-async fn issue_addresses(
-    base: &ChainWallet,
-    count: usize,
-) -> Result<Vec<ExposedAddress>, TestError> {
-    let mut issued = Vec::with_capacity(count);
-    for _ in 0..count {
+async fn issue_addresses(base: &ChainWallet) -> Result<Vec<ExposedAddress>, TestError> {
+    let mut issued = Vec::new();
+    let mut has_sapling = false;
+    for _ in 0..MAX_ADDRESS_ATTEMPTS {
         let address = base.wallet.derive_next_address(base.account_id).await?;
         let exposed = base
             .wallet
@@ -325,9 +321,14 @@ async fn issue_addresses(
             .into_iter()
             .find(|entry| entry.unified_address == address)
             .ok_or(TestError::Fixture("an issued address is listed"))?;
+        // The default shielded request allows indices without a Sapling receiver.
+        has_sapling |= address.sapling().is_some();
         issued.push(exposed);
+        if issued.len() >= 3 && has_sapling {
+            return Ok(issued);
+        }
     }
-    Ok(issued)
+    Err(TestError::Fixture("no issued address supports Sapling"))
 }
 
 /// Picks three distinct issued addresses, the first with a Sapling receiver.

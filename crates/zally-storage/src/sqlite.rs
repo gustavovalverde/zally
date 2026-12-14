@@ -1447,12 +1447,7 @@ impl WalletStorage for Sqlite {
     ) -> Result<UnifiedAddress, StorageError> {
         let network = self.options.network;
 
-        // `SHIELDED` returns a Unified Address with Orchard + Sapling receivers and skips
-        // transparent entirely; this keeps the call free of the transparent gap-limit
-        // (default 10 unused addresses) so operators can derive an unbounded stream of
-        // receive addresses. Callers that need a transparent receiver call
-        // [`Self::derive_next_address_with_transparent`] instead and accept the gap-limit
-        // constraint that comes with it.
+        // Omitting transparent receivers keeps issuance independent of the BIP-44 gap limit.
         self.with_db_mut(move |db| {
             let sqlite_uuid = resolve_account_uuid(db, network, account_id)?;
             let outcome = db

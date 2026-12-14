@@ -271,9 +271,9 @@ impl Wallet {
     }
 
     /// Derives, persists, and marks-as-exposed the next available Unified Address for
-    /// `account_id` with Sapling + Orchard receivers (no transparent). Each call walks
-    /// forward through diversifier indices per ZIP-316. Free of the BIP-44 transparent
-    /// gap-limit; suitable as the default receive-address allocator.
+    /// `account_id` with shielded receivers only. The address can omit Sapling if the
+    /// diversifier is invalid for that pool. Check the receivers before advertising support
+    /// for a particular pool. The transparent gap limit does not apply.
     ///
     /// `requires_operator` on unknown account. `retryable` on transient I/O.
     pub async fn derive_next_address(

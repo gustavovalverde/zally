@@ -756,9 +756,9 @@ pub trait WalletStorage: Send + Sync + 'static {
     }
 
     /// Generates, persists, and marks as exposed the next-available Unified Address for
-    /// `account_id` with Sapling + Orchard receivers (no transparent). Repeated calls walk
-    /// forward through diversifier indices per ZIP-316. Free of the transparent gap-limit;
-    /// suitable as the default receive-address allocator.
+    /// `account_id` with shielded receivers only. The address can omit Sapling if the
+    /// diversifier is invalid for that pool. Check the receivers before advertising support
+    /// for a particular pool. The transparent gap limit does not apply.
     ///
     /// `not_retryable` on unknown account. `retryable` on transient I/O.
     async fn derive_next_address(
