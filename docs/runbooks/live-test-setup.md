@@ -15,18 +15,20 @@ The default validation gate (`cargo nextest run --profile=ci`) only runs in-proc
 
 ## Native wallet lifecycle conformance
 
-Zally uses Zinder's native `WalletQuery` gRPC implementation through
-`zinder-client`, not the lightwalletd compatibility service. The integration pins
-`zinder-client`, `zinder-core`, and the resolved `zinder-proto` to 0.29.0.
-Use Rust 1.100 or later and a server at native contract revision 8 or later.
+Zally reads the native `ChainIndex` gRPC service through `zinder-client`.
+[Select the development SDK](../../README.md#build-with-the-development-zinder-sdk)
+before running the Cargo commands below. The published 0.41.0 packages
+lack the proof interface.
+Use Rust 1.100 or later and a server at native contract revision 20 or later.
 Hosts that connect with `ZinderChainSource::connect_remote` supply the endpoint
 and network. The endpoint must serve native `WalletQuery`. The Zcash Foundation
 does not host a native `WalletQuery` endpoint, and its [public Zinder
-hosts](https://github.com/ZcashFoundation/zinder/blob/v0.40.1/docs/reference/public-endpoints.md)
+hosts](https://github.com/ZcashFoundation/zinder/blob/v0.41.0/docs/reference/public-endpoints.md)
 serve only the lightwalletd protocol, which Zally does not use. Run your own
 Zinder deployment with the `wallet` preset or use another operator's native
-endpoint. Hosts that pass their own client to `from_chain_index` on the chain source or submitter must build that
-handle with `zinder-client = "=0.29.0"`. The wallet database schema is unchanged.
+endpoint. Hosts that pass their own
+`ChainIndex` handle to `from_chain_index` on the chain source or submitter must
+use the same SDK checkout as the adapter.
 
 Run the funded conformance test only against a disposable Regtest node. It spends
 one mature coinbase derived from the harness's public test seed `[0x42; 32]`
@@ -175,6 +177,140 @@ ZALLY_TEST_LIVE=1 \
 ```
 
 This command reads the chain tip, compact blocks, and the reorg window through the native client.
+
+## Verified tree states
+
+Use an independently trusted block **above the wallet birthday**. The server
+must already serve that block. For a single historical read, use
+`ZinderChainSource::verified_tree_state_at`. For a new or rebuilt wallet,
+use the same source for both steps.
+
+1. Pass the result of `chain.clone().with_history_anchor(checkpoint)?` to
+   `WalletBuilder::create`, `WalletBuilder::open_or_create_account`, or
+   `Wallet::reset_to_birthday`. Account setup checks the tree state one block
+   before the birthday and records the tree sizes.
+2. Back up a new mnemonic before the next network call. Call
+   `wallet.scan_pending_birthday(&birthday_chain).await?` to install the
+   frontiers. Zinder supplies one proof for both boundary states. The wallet
+   reads them under one pin. SQLite commits the scan only when the block,
+   each pool's root, and its tree size match the end state. A mismatch leaves
+   the birthday pending. ZIP 221 commits to the roots. Comparing sizes separately
+   checks that the scan used the same leaf positions as the downloaded frontiers.
+
+Call `scan_pending_birthday` again after reopening. If setup is complete, the
+call returns `None` without fetching blocks. If two calls overlap, only the one
+that commits the scan returns `Some(outcome)`. A retry leaves any later work in
+the live scan queue alone. While the check is pending, the wallet refuses
+ordinary sync, an unchecked reset, and transparent UTXO refresh.
+
+A wallet created without a proof also returns `None`. Passing an anchored source
+to `open_or_create_account` does not verify earlier scans.
+
+A busy source or expired pin can restart setup once with the same anchor.
+Reset also respects the wallet's retry policy.
+
+If the endpoint reports `HistoryAnchorUnavailable`, first check whether it has
+reached the anchor height. If an independent source confirms a reorg displaced
+the anchor, obtain a new trusted checkpoint above the birthday. Never let the
+endpoint choose the replacement. Call `scan_pending_birthday` with the new
+anchored source. This works even when the birthday block changed, provided
+its parent is still the block recorded during setup.
+
+If the parent also changed, the scan returns `ScanStateMismatch` for
+`prior.block_hash`. Verify the replacement chain before rebuilding.
+`wallet.reset_to_birthday(&new_source).await?` rebuilds derived chain state
+and keeps the payment ledger. Complete setup with
+`wallet.scan_pending_birthday(&new_source).await?` before ordinary sync.
+
+Enable `zinder-history-proofs` on `zally-wallet` or `zally-chain`. The endpoint
+must advertise `chain.read.history_proof_v1`, `chain.read.tree_state_at_height_v2`,
+and `chain.read.visible_tip_pin_v1`. A Zinder reader advertises the history proof
+only when its canonical store was built with `storage.light_client_proofs`.
+
+For account creation, the source also needs `chain.read.visible_tip_block_v1`.
+A `ChainIndex` reader can support account creation and the first queued scan
+without a wallet index or chain events.
+
+Setup checks `chain.read.compact_block_range_v2` and
+`chain.read.compact_block_ironwood_v2` before the wallet seals a seed.
+Both RocksDB and PostgreSQL can serve the proof and both scan boundaries.
+
+For `Wallet::sync` and `SyncDriver`, switch to a source that supports ordinary
+wallet sync. Zally's unanchored Zinder source also requires chain events and
+`wallet.address.transparent_unspent_outputs_v2`. A PostgreSQL reader serves
+only `ChainIndex`, so use a separate endpoint with `WalletIndex` for this
+step. With a RocksDB wallet endpoint that offers both services, keep an
+unanchored clone for sync.
+
+A fixed anchor cannot prove the live tip. Ordinary sync trusts the endpoint
+for subsequent tree states. Proofs do not certify transaction completeness
+or chain selection.
+
+Set the following test inputs independently of the endpoint.
+
+- Set `ZALLY_TEST_TRUSTED_ANCHOR_HEIGHT` and `ZALLY_TEST_TRUSTED_ANCHOR_HASH`
+  to the height of a trusted block and its hash as `getblockhash` prints it.
+- `ZALLY_TEST_TREE_STATE_HEIGHT` selects the state to prove, at or after
+  Heartwood and below the anchor. The chain test defaults to one block
+  below the anchor. The wallet test requires at least two blocks of
+  separation and defaults to two. The account birthday is one block above
+  the chosen tree state.
+- The chain test optionally compares the proven hash with
+  `ZALLY_TEST_EXPECTED_TREE_STATE_HASH` in the same format as `getblockhash`.
+- On Regtest, list each activation in `ZALLY_TEST_REGTEST_ACTIVATIONS`
+  as `upgrade=height`, separated by commas. Use `overwinter`, `sapling`,
+  `blossom`, `heartwood`, `canopy`, `nu5`, `nu6`, `nu6_1`, `nu6_2`,
+  `nu6_3`, and `nu7`. Repeated upgrades are rejected. Omitted upgrades
+  never activate.
+
+On Mainnet and Testnet, the proof is checked against the schedule bundled with
+`zinder-client`. On Regtest, it is checked against the activation heights in
+`Network::Regtest`, which the tests build from `ZALLY_TEST_REGTEST_ACTIVATIONS`.
+These heights must match the node's.
+
+The `zally-chain` test proves the tree state with the one-off read and with a
+source that has an anchor, and checks that both return the same state:
+
+```sh
+ZALLY_TEST_LIVE=1 \
+  ZALLY_NETWORK=regtest \
+  ZINDER_ENDPOINT=http://127.0.0.1:9102 \
+  ZALLY_TEST_REGTEST_ACTIVATIONS=overwinter=1,sapling=1,blossom=1,heartwood=1,canopy=1,nu5=2,nu6=2 \
+  ZALLY_TEST_TRUSTED_ANCHOR_HEIGHT=48 \
+  ZALLY_TEST_TRUSTED_ANCHOR_HASH="${TRUSTED_BLOCK_48_HASH:?set the trusted hash of block 48}" \
+  cargo nextest run --locked -p zally-chain --features zinder-history-proofs \
+    --test live_verified_tree_state --profile=ci-live --run-ignored=only --no-tests=fail
+```
+
+The `zally-wallet` test creates an account in throwaway storage with a
+fresh seed. It scans the birthday block, compares the stored hash and
+every nonempty pool root against a second proof, resets the wallet to its
+birthday, and repeats the scan and checks.
+
+```sh
+ZALLY_TEST_LIVE=1 \
+  ZALLY_NETWORK=regtest \
+  ZINDER_ENDPOINT=http://127.0.0.1:9102 \
+  ZALLY_TEST_REGTEST_ACTIVATIONS=overwinter=1,sapling=1,blossom=1,heartwood=1,canopy=1,nu5=2,nu6=2 \
+  ZALLY_TEST_TRUSTED_ANCHOR_HEIGHT=48 \
+  ZALLY_TEST_TRUSTED_ANCHOR_HASH="${TRUSTED_BLOCK_48_HASH:?set the trusted hash of block 48}" \
+  cargo nextest run --locked -p zally-wallet --features zinder-history-proofs \
+    --profile=ci-live --run-ignored=only --no-tests=fail \
+    -E 'test(account_starts_from_a_proven_birthday_tree_state)'
+```
+
+A pool with no commitments at the birthday has no root to compare. The test
+logs `proven_birthday_roots_empty` when no pool had one.
+
+Both tests also check two refusals:
+
+- A forged anchor hash fails with `ChainSourceError::HistoryAnchorUnavailable`.
+- A tree state at or above the anchor fails with
+  `ChainSourceError::HistoryAnchorNotAbove`. In the wallet test, a birthday
+  above the anchor refuses creation before any seed is sealed.
+
+For Mainnet, set `ZALLY_NETWORK=mainnet` and `ZALLY_TEST_ALLOW_MAINNET=1`, and
+use a checkpoint you trust as the anchor.
 
 ## Bringing up a Regtest Zinder chain source
 

@@ -24,6 +24,7 @@ serde = [
     "zally-storage/serde",
 ]
 zinder = ["zally-chain/zinder"]
+zinder-history-proofs = ["zinder", "zally-chain/zinder-history-proofs"]
 
 [dependencies]
 futures-util.workspace = true

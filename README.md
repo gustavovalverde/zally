@@ -13,6 +13,29 @@ Zally is an in-process Rust dependency for server applications that need wallet 
 - Structured wallet events, sync snapshots, metrics snapshots, retry posture, and circuit-breaker state.
 - ZIP-311 Draft1 Sapling payment disclosures plus an explicitly nonstandard Zally Ironwood profile, ZIP-302 memo guards, ZIP-316 Unified Addresses, ZIP-317 conventional fees, ZIP-320 TEX recognition, and ZIP-321 payment requests.
 
+## Build with the development Zinder SDK
+
+This branch needs a Zinder checkout with the native `ChainIndex` service
+and the `zinder-client/history-proofs` feature. The 0.41.0 release lacks the proof feature. Cargo resolves optional dependencies even
+when you build without the wallet feature.
+
+Run these commands from the Zally root, substituting your Zinder path.
+
+```sh
+python3 scripts/prepare-zinder-sdk.py /path/to/zinder
+cargo check --workspace --all-targets --all-features --locked
+```
+
+[Cargo's configuration include](https://doc.rust-lang.org/cargo/reference/config.html#include)
+loads the three development crates from the paths in the ignored
+`.tmp/zinder-sdk.toml`. This applies only to Cargo run in this checkout.
+Run the script again to select a different checkout. Remove that file to
+clear the selection.
+
+The lockfile uses the local SDK. Before publishing Zally, pin the release
+that ships both APIs, remove the local selection, regenerate the lockfile,
+and run the validation gate again.
+
 ## Validation gate
 
 Every change must pass:
@@ -63,6 +86,18 @@ for your chosen tag before using them in a deployed application.
 | [Reconcile mined activity](docs/adrs/0010-account-transaction-history.md) | `list_transaction_history` | Use the page's scan height. Restart at the first page if a reorg invalidates the cursor. |
 | [Pay a batch](docs/adrs/0009-one-transaction-payment-requests.md) | `propose_payment_request`, then `send_payment_request` | Recipients share a transaction. Give each distinct request its own idempotency key. |
 | [Sweep a shielded pool](docs/adrs/0014-shielded-sweeps-pay-an-approved-quote.md) | `propose_shielded_sweep`, then `send_shielded_sweep` | Approve the complete quote. Active reservations block the sweep, and locked notes stay behind. |
+
+### Verify the first wallet scan
+
+Enable `zinder-history-proofs` on `zally-wallet` and supply a checkpoint
+from an independent source. Its height must be above the birthday. Use
+`with_history_anchor` for account setup, back up the mnemonic, and call
+`scan_pending_birthday` before ordinary sync. A pending scan survives a
+restart, so it is safe to repeat that call on reopen.
+
+The [verified setup guide](docs/runbooks/live-test-setup.md#verified-tree-states)
+covers both RocksDB and PostgreSQL. Ordinary Zally sync needs additional
+wallet capabilities.
 
 ## Documentation
 

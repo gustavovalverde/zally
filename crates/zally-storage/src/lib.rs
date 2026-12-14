@@ -31,7 +31,7 @@ pub use transaction_history::{
     TransactionHistoryListing, TransactionHistoryPosition,
 };
 pub use wallet::{
-    ChainTips, CommitmentTreeRoots, HoldRecord, PendingBroadcastRecord,
+    ChainTips, CheckedBirthdayStorage, CommitmentTreeRoots, HoldRecord, PendingBroadcastRecord,
     PendingBroadcastTransaction, PreparedTransaction, ProposalPaymentRequest, ProposalSummary,
     ReceivedShieldedNoteRow, RevertedBlocks, ScanRequest, ScanResult, ShieldTransparentRequest,
     ShieldedSweepRequest, StorageKind, TransparentReceiverRow, TransparentUnspentSet,

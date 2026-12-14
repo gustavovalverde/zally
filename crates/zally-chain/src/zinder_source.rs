@@ -1,14 +1,15 @@
-//! Live [`ChainSource`] implementation backed by a [`zinder_client::EndpointBackedIndex`].
+//! Live [`ChainSource`] implementation backed by a [`zinder_client::ChainIndex`].
 //!
 //! `ZinderChainSource` wraps a [`zinder_client::RemoteChainIndex`] (gRPC) and exposes the
-//! Zally-vocabulary [`ChainSource`] surface that [`zally_wallet::Wallet`] consumes. The
-//! source streams chain events, so it needs an endpoint-backed handle; a canonical-only
-//! [`zinder_client::LocalChainIndex`] cannot back it.
+//! Zally-vocabulary [`ChainSource`] surface that [`zally_wallet::Wallet`] consumes.
 //!
 //! The wrapper is intentionally thin: every method translates Zally domain types into
 //! zinder-core/zinder-client domain types, calls the underlying handle, and translates the
 //! result back. Remote construction records the expected network; each response-bearing
 //! call validates the authenticated chain epoch against it before exposing facts to Zally.
+//! Epoch-bound reads pin the epoch by its visible tip, so any replica serving the same
+//! chain can answer them. With the `zinder-history-proofs` feature, a source built with
+//! [`ZinderChainSource::with_history_anchor`] proves every tree state it reads.
 
 mod mempool;
 
@@ -27,17 +28,16 @@ use zcash_protocol::consensus::{NetworkUpgrade, Parameters as _};
 use zinder_client::{
     Capability, ChainEvent as ZinderChainEvent, ChainEventCursor as ZinderChainEventCursor,
     ChainEventCursorRecovery as ZinderChainEventCursorRecovery,
-    ChainEventEnvelope as ZinderChainEventEnvelope, EndpointBackedIndex,
+    ChainEventEnvelope as ZinderChainEventEnvelope, ChainIndex,
     EventStreamStart as ZinderEventStreamStart, RemoteChainIndex, RemoteOpenOptions,
     TransparentAddressUnspentOutputsQuery,
 };
 use zinder_core::{
     BlockHeight as ZinderBlockHeight, BlockHeightRange as ZinderBlockHeightRange,
-    ChainEpochId as ZinderChainEpochId, Network as ZinderNetwork,
+    ChainEpochPin as ZinderChainEpochPin, Network as ZinderNetwork,
     ShieldedProtocol as ZinderShieldedProtocol, SubtreeRootIndex as ZinderSubtreeRootIndex,
     SubtreeRootRange as ZinderSubtreeRootRange, TransactionId as ZinderTransactionId,
-    TransparentAddressScriptHash, TreeStateArtifact as ZinderTreeStateArtifact,
-    TxStatus as ZinderTxStatus,
+    TransparentLockHash, TreeStateArtifact as ZinderTreeStateArtifact, TxStatus as ZinderTxStatus,
 };
 
 use crate::error::ChainSourceError;
@@ -49,8 +49,9 @@ use crate::source::{
 };
 
 const DEFAULT_SUBTREE_PAGE_SIZE: u32 = 256;
-const REQUIRED_SYNC_CAPABILITIES: [Capability; 10] = [
+const REQUIRED_SYNC_CAPABILITIES: [Capability; 11] = [
     Capability::ServerInfo,
+    Capability::VisibleTipPin,
     Capability::VisibleTipBlock,
     Capability::SettledTipBlock,
     Capability::CompactBlockRange,
@@ -61,34 +62,59 @@ const REQUIRED_SYNC_CAPABILITIES: [Capability; 10] = [
     Capability::TransparentAddressUnspentOutputs,
     Capability::ChainEvents,
 ];
+/// What a pinned, proven tree-state read needs.
+#[cfg(feature = "zinder-history-proofs")]
+const REQUIRED_VERIFIED_TREE_STATE_CAPABILITIES: [Capability; 3] = [
+    Capability::HistoryProof,
+    Capability::TreeState,
+    Capability::VisibleTipPin,
+];
+/// Account setup must be able to finish the first scan. Check the compact
+/// block capabilities before the wallet seals a seed.
+#[cfg(feature = "zinder-history-proofs")]
+const REQUIRED_ANCHORED_EPOCH_CAPABILITIES: [Capability; 6] = [
+    Capability::VisibleTipBlock,
+    Capability::CompactBlockRange,
+    Capability::CompactBlockIronwood,
+    Capability::HistoryProof,
+    Capability::TreeState,
+    Capability::VisibleTipPin,
+];
 
 pub(crate) type ZinderCapabilitySet = HashSet<Capability>;
 
 /// Options for connecting [`ZinderChainSource`] to a remote `zinder-query` endpoint.
 #[derive(Clone, Debug)]
 pub struct ZinderRemoteOptions {
-    /// Native `WalletQuery` gRPC endpoint URI (e.g. `http://127.0.0.1:9102`).
+    /// Native `ChainIndex` gRPC endpoint URI (e.g. `http://127.0.0.1:9102`).
     pub endpoint: String,
     /// Zally network this endpoint serves. Validated at connect time.
     pub network: Network,
 }
 
-/// Live `ChainSource` backed by a [`zinder_client::EndpointBackedIndex`].
+/// Live `ChainSource` backed by a [`zinder_client::ChainIndex`].
 ///
 /// `ZinderChainSource` is `Clone` via `Arc`; cloning is cheap and shares the underlying
 /// gRPC channel.
 #[derive(Clone)]
 pub struct ZinderChainSource {
-    inner: Arc<dyn EndpointBackedIndex>,
+    inner: Arc<dyn ChainIndex>,
     network: Network,
     capabilities: Arc<tokio::sync::OnceCell<ZinderCapabilitySet>>,
+    #[cfg(feature = "zinder-history-proofs")]
+    history_anchor: Option<Arc<zinder_client::HistoryAnchor>>,
 }
 
 impl std::fmt::Debug for ZinderChainSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZinderChainSource")
-            .field("network", &self.network)
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("ZinderChainSource");
+        debug.field("network", &self.network);
+        #[cfg(feature = "zinder-history-proofs")]
+        debug.field(
+            "history_anchor",
+            &self.history_anchor.as_ref().map(|anchor| anchor.block()),
+        );
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -104,25 +130,20 @@ impl ZinderChainSource {
             endpoint: options.endpoint,
             network: zinder_network,
         })?;
-
-        Ok(Self {
-            inner: Arc::new(remote),
-            network: options.network,
-            capabilities: Arc::new(tokio::sync::OnceCell::new()),
-        })
+        Ok(Self::from_chain_index(Arc::new(remote), options.network))
     }
 
-    /// Wraps an already-constructed [`EndpointBackedIndex`].
+    /// Wraps an already-constructed [`ChainIndex`].
     ///
-    /// Useful for tests that supply an in-memory fake. The source streams chain
-    /// events, so it needs an endpoint-backed handle; a canonical-only
-    /// `LocalChainIndex` cannot back it.
+    /// Useful for tests that supply an in-memory fake.
     #[must_use]
-    pub fn from_chain_index(inner: Arc<dyn EndpointBackedIndex>, network: Network) -> Self {
+    pub fn from_chain_index(inner: Arc<dyn ChainIndex>, network: Network) -> Self {
         Self {
             inner,
             network,
             capabilities: Arc::new(tokio::sync::OnceCell::new()),
+            #[cfg(feature = "zinder-history-proofs")]
+            history_anchor: None,
         }
     }
 
@@ -236,18 +257,292 @@ impl ZinderChainSource {
         }
     }
 
+    /// Capabilities an epoch from this source promises for the reads that follow it.
+    #[cfg_attr(
+        not(feature = "zinder-history-proofs"),
+        allow(
+            clippy::unused_self,
+            reason = "only a source with a history anchor changes the required set"
+        )
+    )]
+    fn epoch_capabilities(&self) -> &'static [Capability] {
+        #[cfg(feature = "zinder-history-proofs")]
+        if self.history_anchor.is_some() {
+            return &REQUIRED_ANCHORED_EPOCH_CAPABILITIES;
+        }
+        &REQUIRED_SYNC_CAPABILITIES
+    }
+
+    async fn require_compact_range(
+        &self,
+        block_range: BlockHeightRange,
+    ) -> Result<(), ChainSourceError> {
+        #[cfg(feature = "zinder-history-proofs")]
+        if let Some(anchor) = &self.history_anchor {
+            Self::require_provable_height(anchor, block_range.end_height())?;
+            return self
+                .ensure_capabilities(&[
+                    Capability::CompactBlockRange,
+                    Capability::CompactBlockIronwood,
+                    Capability::VisibleTipPin,
+                ])
+                .await;
+        }
+        #[cfg(not(feature = "zinder-history-proofs"))]
+        let _ = block_range;
+        self.ensure_capabilities(&REQUIRED_SYNC_CAPABILITIES).await
+    }
+
     fn pinned_epoch(
         &self,
         chain_epoch: ChainEpoch,
-    ) -> Result<ZinderChainEpochId, ChainSourceError> {
+    ) -> Result<ZinderChainEpochPin, ChainSourceError> {
         if chain_epoch.network() != self.network {
             return Err(ChainSourceError::NetworkMismatch {
                 chain_source_network: self.network,
                 requested_network: chain_epoch.network(),
             });
         }
-        Ok(ZinderChainEpochId::new(chain_epoch.id().value()))
+        let visible_tip = chain_epoch.visible_tip();
+        Ok(ZinderChainEpochPin::new(
+            ZinderBlockHeight::new(visible_tip.height.as_u32()),
+            zinder_core::BlockHash::from_bytes(*visible_tip.hash.as_bytes()),
+        ))
     }
+}
+
+#[cfg(feature = "zinder-history-proofs")]
+impl ZinderChainSource {
+    /// Proves every tree state this source reads under an independent checkpoint.
+    ///
+    /// Choose a block your host trusts, such as a bundled checkpoint or a block
+    /// reported by your own node. The server must have that block on its chain.
+    /// Each [`ChainSource::tree_state_at`] read uses the supplied epoch and must
+    /// be at or after Heartwood and strictly below the anchor.
+    /// [`ChainSource::scan_boundary_states`] proves both of its states with one
+    /// proof under that epoch.
+    ///
+    /// For wallet creation or reset, choose an anchor **above the birthday**.
+    /// Pass this source to account setup, then to `Wallet::scan_pending_birthday`.
+    /// Setup proves the preceding block and records tree sizes. The first scan
+    /// installs the frontiers and checks the resulting block and roots against
+    /// a second proven state before committing. A `ChainIndex` reader with proof,
+    /// tree-state, visible-tip, pin, and compact-block support is sufficient.
+    /// Repeat the pending scan call after reopening. It reads no blocks once
+    /// setup is complete. Ordinary sync refuses to bypass a pending scan.
+    ///
+    /// A busy source or expired pin can restart setup once with the same anchor.
+    /// For calls with an explicit epoch, acquire a fresh epoch yourself if it
+    /// expires. A failed proof never falls back to an unchecked tree state.
+    ///
+    /// This source cannot follow the live tip. Use a separate source for
+    /// `Wallet::sync` or `SyncDriver`. Ordinary Zinder sync requires `WalletIndex`
+    /// for transparent UTXOs. If this endpoint supports both services, retain
+    /// an unanchored clone for sync. An unanchored source trusts the endpoint
+    /// for subsequent tree states. The proof does not check transaction
+    /// completeness or select the best chain.
+    ///
+    /// Mainnet and Testnet use the SDK's activation schedule. Configure Regtest
+    /// with the trusted activation heights in [`Network::Regtest`].
+    ///
+    /// ```no_run
+    /// # use zally_chain::{BlockId, ChainSourceError, ZinderChainSource, ZinderRemoteOptions};
+    /// # use zally_core::Network;
+    /// # fn sources(checkpoint: BlockId) -> Result<(), ChainSourceError> {
+    /// let chain = ZinderChainSource::connect_remote(ZinderRemoteOptions {
+    ///     endpoint: "https://zinder.zfnd.org".to_owned(),
+    ///     network: Network::Mainnet,
+    /// })?;
+    /// let birthday_chain = chain.clone().with_history_anchor(checkpoint)?;
+    /// # let _ = birthday_chain;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChainSourceError::NetworkMismatch`] for a network without an activation
+    /// schedule.
+    pub fn with_history_anchor(self, trusted_anchor: BlockId) -> Result<Self, ChainSourceError> {
+        let anchor = history_anchor(self.network, trusted_anchor)?;
+        Ok(Self {
+            history_anchor: Some(Arc::new(anchor)),
+            ..self
+        })
+    }
+
+    /// Returns the tree state at `block_height`, proven against a block the caller trusts.
+    ///
+    /// The one-off form of [`Self::with_history_anchor`]: it proves one state under the
+    /// endpoint's current epoch instead of a [`ChainEpoch`] the caller pinned, and needs the
+    /// same endpoint capabilities. `block_height` must be at or after Heartwood activation
+    /// and below `trusted_anchor`. [`ChainSource::tree_state_at`] on a source without a
+    /// history anchor remains the unverified read.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed and never returns an unproven state.
+    /// [`ChainSourceError::HistoryAnchorNotAbove`] reports an anchor at or below
+    /// `block_height`, [`ChainSourceError::HistoryAnchorUnavailable`] an anchor the endpoint
+    /// does not serve, and [`ChainSourceError::CapabilitiesUnavailable`] an endpoint without
+    /// history proofs, tree states, or visible-tip pins. A height before Heartwood activation
+    /// returns [`ChainSourceError::Indexer`] with a `not_retryable` posture. A proof or state
+    /// that fails verification returns [`ChainSourceError::Indexer`] with a
+    /// `requires_operator` posture.
+    pub async fn verified_tree_state_at(
+        &self,
+        block_height: BlockHeight,
+        trusted_anchor: BlockId,
+    ) -> Result<TreeStateArtifact, ChainSourceError> {
+        let anchor = history_anchor(self.network, trusted_anchor)?;
+        self.read_verified_tree_state(&anchor, block_height, None)
+            .await
+    }
+
+    fn require_provable_height(
+        anchor: &zinder_client::HistoryAnchor,
+        block_height: BlockHeight,
+    ) -> Result<(), ChainSourceError> {
+        let anchor_height = BlockHeight::from(anchor.block().height.value());
+        if anchor_height <= block_height {
+            return Err(ChainSourceError::HistoryAnchorNotAbove {
+                block_height,
+                anchor_height,
+            });
+        }
+        Ok(())
+    }
+
+    async fn read_verified_tree_state(
+        &self,
+        anchor: &zinder_client::HistoryAnchor,
+        block_height: BlockHeight,
+        at_epoch: Option<ZinderChainEpochPin>,
+    ) -> Result<TreeStateArtifact, ChainSourceError> {
+        Self::require_provable_height(anchor, block_height)?;
+        self.ensure_capabilities(&REQUIRED_VERIFIED_TREE_STATE_CAPABILITIES)
+            .await?;
+        let verified = self
+            .inner
+            .verified_tree_state_at(
+                ZinderBlockHeight::new(block_height.as_u32()),
+                anchor,
+                at_epoch,
+            )
+            .await
+            .map_err(|error| Self::map_history_error(anchor.block(), error))?;
+        self.decode_verified_tree_state(anchor, block_height, &verified)
+    }
+
+    /// Proves both scan boundaries with one history proof under the wallet's pin.
+    async fn read_verified_boundary_states(
+        &self,
+        anchor: &zinder_client::HistoryAnchor,
+        [prior_height, end_height]: [BlockHeight; 2],
+        at_epoch: ZinderChainEpochPin,
+    ) -> Result<(TreeStateArtifact, TreeStateArtifact), ChainSourceError> {
+        Self::require_provable_height(anchor, prior_height)?;
+        Self::require_provable_height(anchor, end_height)?;
+        self.ensure_capabilities(&REQUIRED_VERIFIED_TREE_STATE_CAPABILITIES)
+            .await?;
+        let heights = [prior_height, end_height]
+            .map(|block_height| ZinderBlockHeight::new(block_height.as_u32()));
+        let verified = self
+            .inner
+            .verified_tree_states_at(&heights, anchor, Some(at_epoch))
+            .await
+            .map_err(|error| Self::map_history_error(anchor.block(), error))?;
+        let [prior, end] =
+            <[zinder_client::VerifiedTreeState; 2]>::try_from(verified).map_err(|_| {
+                ChainSourceError::UnsupportedResponse {
+                    response: "verified tree states differ in number from the requested heights",
+                }
+            })?;
+        Ok((
+            self.decode_verified_tree_state(anchor, prior_height, &prior)?,
+            self.decode_verified_tree_state(anchor, end_height, &end)?,
+        ))
+    }
+
+    fn decode_verified_tree_state(
+        &self,
+        anchor: &zinder_client::HistoryAnchor,
+        block_height: BlockHeight,
+        verified: &zinder_client::VerifiedTreeState,
+    ) -> Result<TreeStateArtifact, ChainSourceError> {
+        let proven = verified.block();
+        if proven.anchor() != anchor.block()
+            || proven.block_id().height.value() != block_height.as_u32()
+        {
+            return Err(ChainSourceError::UnsupportedResponse {
+                response: "verified tree state proven for another block or anchor",
+            });
+        }
+        decode_tree_state(verified.state(), block_height, self.network)
+    }
+
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "IndexerError is non-exhaustive; every other error keeps the shared mapping"
+    )]
+    fn map_history_error(
+        anchor: zinder_core::BlockId,
+        error: zinder_client::IndexerError,
+    ) -> ChainSourceError {
+        match error {
+            zinder_client::IndexerError::RemoteFailure {
+                reason: zinder_client::ErrorReason::HistoryAnchorUnavailable,
+                ..
+            } => ChainSourceError::HistoryAnchorUnavailable {
+                anchor_height: BlockHeight::from(anchor.height.value()),
+                anchor_hash: BlockHash::from_bytes(anchor.hash.as_bytes()),
+            },
+            other => Self::map_indexer_error(other),
+        }
+    }
+}
+
+/// Builds the anchor a history proof is checked against, with the activation schedule of
+/// the wallet's own network and never one the endpoint reports.
+#[cfg(feature = "zinder-history-proofs")]
+fn history_anchor(
+    network: Network,
+    trusted_anchor: BlockId,
+) -> Result<zinder_client::HistoryAnchor, ChainSourceError> {
+    let zinder_network = zally_network_to_zinder(network)?;
+    let block = zinder_core::BlockId::new(
+        ZinderBlockHeight::new(trusted_anchor.height.as_u32()),
+        zinder_core::BlockHash::from_bytes(*trusted_anchor.hash.as_bytes()),
+    );
+    let anchor = if let Network::Regtest(local) = network {
+        zinder_client::HistoryAnchor::with_activations(block, regtest_activations(&local)?)
+    } else {
+        zinder_client::HistoryAnchor::new(zinder_network, block)?
+    };
+    Ok(anchor)
+}
+
+#[cfg(feature = "zinder-history-proofs")]
+fn regtest_activations(
+    local: &zcash_protocol::local_consensus::LocalNetwork,
+) -> Result<zinder_core::NetworkUpgradeActivations, ChainSourceError> {
+    let activations = zcash_protocol::consensus::UPGRADES_IN_ORDER
+        .iter()
+        .filter_map(|&upgrade| {
+            let activation_height = local.activation_height(upgrade)?;
+            Some(zinder_core::NetworkUpgradeActivation {
+                branch_id: zinder_core::ConsensusBranchId::new(u32::from(upgrade.branch_id())),
+                activation_height: ZinderBlockHeight::new(u32::from(activation_height)),
+                name: upgrade.to_string(),
+            })
+        })
+        .collect();
+    zinder_core::NetworkUpgradeActivations::new(ZinderNetwork::ZcashRegtest, activations).map_err(
+        |error| {
+            ChainSourceError::Indexer(zinder_client::IndexerError::InvalidRequest {
+                reason: format!("regtest activation schedule: {error}"),
+            })
+        },
+    )
 }
 
 #[async_trait]
@@ -256,9 +551,19 @@ impl ChainSource for ZinderChainSource {
         self.network
     }
 
+    #[cfg(feature = "zinder-history-proofs")]
+    fn history_anchor(&self) -> Option<BlockId> {
+        self.history_anchor.as_ref().map(|anchor| {
+            let block = anchor.block();
+            BlockId {
+                height: BlockHeight::from(block.height.value()),
+                hash: BlockHash::from_bytes(block.hash.as_bytes()),
+            }
+        })
+    }
+
     async fn current_epoch(&self) -> Result<ChainEpoch, ChainSourceError> {
-        self.ensure_capabilities(&REQUIRED_SYNC_CAPABILITIES)
-            .await?;
+        self.ensure_capabilities(self.epoch_capabilities()).await?;
         translate_chain_epoch(self.inner.current_epoch().await?, self.network)
     }
 
@@ -267,8 +572,7 @@ impl ChainSource for ZinderChainSource {
         chain_epoch: ChainEpoch,
         block_range: BlockHeightRange,
     ) -> Result<CompactBlockStream, ChainSourceError> {
-        self.ensure_capabilities(&REQUIRED_SYNC_CAPABILITIES)
-            .await?;
+        self.require_compact_range(block_range).await?;
         let epoch = self.pinned_epoch(chain_epoch)?;
         let zinder_range = ZinderBlockHeightRange::inclusive(
             ZinderBlockHeight::new(block_range.start_height().as_u32()),
@@ -292,6 +596,13 @@ impl ChainSource for ZinderChainSource {
         chain_epoch: ChainEpoch,
         block_height: BlockHeight,
     ) -> Result<TreeStateArtifact, ChainSourceError> {
+        #[cfg(feature = "zinder-history-proofs")]
+        if let Some(anchor) = &self.history_anchor {
+            let epoch = self.pinned_epoch(chain_epoch)?;
+            return self
+                .read_verified_tree_state(anchor, block_height, Some(epoch))
+                .await;
+        }
         self.ensure_capabilities(&REQUIRED_SYNC_CAPABILITIES)
             .await?;
         let epoch = self.pinned_epoch(chain_epoch)?;
@@ -301,6 +612,28 @@ impl ChainSource for ZinderChainSource {
                 .await,
         )?;
         decode_tree_state(&artifact, block_height, self.network)
+    }
+
+    async fn scan_boundary_states(
+        &self,
+        chain_epoch: ChainEpoch,
+        prior_height: BlockHeight,
+        end_height: BlockHeight,
+    ) -> Result<(TreeStateArtifact, TreeStateArtifact), ChainSourceError> {
+        if prior_height == end_height {
+            let state = self.tree_state_at(chain_epoch, prior_height).await?;
+            return Ok((state.clone(), state));
+        }
+        #[cfg(feature = "zinder-history-proofs")]
+        if let Some(anchor) = &self.history_anchor {
+            let epoch = self.pinned_epoch(chain_epoch)?;
+            return self
+                .read_verified_boundary_states(anchor, [prior_height, end_height], epoch)
+                .await;
+        }
+        let prior = self.tree_state_at(chain_epoch, prior_height).await?;
+        let end = self.tree_state_at(chain_epoch, end_height).await?;
+        Ok((prior, end))
     }
 
     async fn subtree_roots(
@@ -391,12 +724,10 @@ impl ChainSource for ZinderChainSource {
         self.ensure_capabilities(&[Capability::TransparentAddressUnspentOutputs])
             .await?;
         let epoch = self.pinned_epoch(chain_epoch)?;
-        let address_script_hash =
-            TransparentAddressScriptHash::of_script_pub_key(script_pub_key_bytes);
         let query = TransparentAddressUnspentOutputsQuery {
-            address_script_hash,
+            lock_hash: TransparentLockHash::of_script_pub_key(script_pub_key_bytes),
             start_height: ZinderBlockHeight::new(0),
-            at_epoch_id: Some(epoch),
+            at_epoch: Some(epoch),
         };
         let mut stream =
             Self::pinned_result(self.inner.transparent_address_unspent_outputs(query).await)?;
@@ -404,7 +735,7 @@ impl ChainSource for ZinderChainSource {
         while let Some(stream_item) = stream.next().await {
             let output = match stream_item {
                 Ok(chunk) => {
-                    if chunk.chain_epoch.id != epoch {
+                    if chunk.chain_epoch.pin() != epoch {
                         return Err(ChainSourceError::ChainEpochPinUnavailable);
                     }
                     chunk.output
@@ -422,12 +753,23 @@ impl ChainSource for ZinderChainSource {
                     ),
                 }
             })?;
+            let script_pub_key_bytes = match output.lock {
+                zinder_core::TransparentLock::Script { script_pub_key } => script_pub_key,
+                zinder_core::TransparentLock::PostQuantum { .. } => {
+                    return Err(ChainSourceError::MalformedTransparentUtxoSet {
+                        reason: format!(
+                            "outpoint {tx_id}:{} answered a script lookup with a post-quantum lock",
+                            output.outpoint.output_index
+                        ),
+                    });
+                }
+            };
             utxos.push(TransparentUtxo {
                 tx_id,
                 output_index: output.outpoint.output_index,
                 value_zat,
                 confirmed_at_height: BlockHeight::from(output.block_height.value()),
-                script_pub_key_bytes: output.script_pub_key,
+                script_pub_key_bytes,
             });
         }
         Ok(utxos)
@@ -652,7 +994,7 @@ fn zinder_range_to_zally(
 }
 
 fn decode_compact_block(
-    artifact: &zinder_core::CompactBlockArtifact,
+    artifact: &zinder_core::CompactBlock,
 ) -> Result<CompactBlockArtifact, ChainSourceError> {
     let block_height = BlockHeight::from(artifact.height().value());
     let transactions = artifact
@@ -866,8 +1208,7 @@ fn pool_final_state(
 mod tests {
     use super::*;
     use zinder_core::{
-        BlockHash as ZinderBlockHash, BlockId as ZinderBlockId,
-        CompactBlockArtifact as ZinderCompactBlockArtifact,
+        BlockHash as ZinderBlockHash, BlockId as ZinderBlockId, CompactBlock as ZinderCompactBlock,
         CompactChainMetadata as ZinderCompactChainMetadata,
         CompactSaplingOutput as ZinderCompactSaplingOutput,
         CompactSaplingSpend as ZinderCompactSaplingSpend,
@@ -881,8 +1222,8 @@ mod tests {
 
     const TESTNET_NU5_HEIGHT: u32 = 1_842_420;
 
-    fn compact_artifact(data: ZinderCompactTransactionData) -> ZinderCompactBlockArtifact {
-        ZinderCompactBlockArtifact::new(
+    fn compact_artifact(data: ZinderCompactTransactionData) -> ZinderCompactBlock {
+        ZinderCompactBlock::new(
             ZinderBlockId::new(
                 ZinderBlockHeight::new(42),
                 ZinderBlockHash::from_bytes([7; 32]),
@@ -929,6 +1270,7 @@ mod tests {
                 value_zat: 456,
                 script_pub_key: vec![0x51],
             }],
+            ..ZinderCompactTransactionData::default()
         });
         let mapped = decode_compact_block(&artifact).expect("valid artifact maps");
         assert_eq!(mapped.height, BlockHeight::from(42));
@@ -1089,6 +1431,42 @@ mod tests {
                 Err(ChainSourceError::NetworkMismatch { .. })
             ));
         }
+    }
+
+    #[cfg(feature = "zinder-history-proofs")]
+    #[test]
+    fn regtest_history_schedule_comes_from_the_wallet_network() {
+        let local = zcash_protocol::local_consensus::LocalNetwork {
+            overwinter: Some(1.into()),
+            sapling: Some(1.into()),
+            blossom: Some(1.into()),
+            heartwood: Some(1.into()),
+            canopy: Some(1.into()),
+            nu5: Some(2.into()),
+            nu6: Some(2.into()),
+            nu6_1: None,
+            nu6_2: None,
+            nu6_3: Some(3.into()),
+            nu7: None,
+        };
+        let schedule = regtest_activations(&local).expect("distinct upgrades build a schedule");
+        assert_eq!(schedule.network(), ZinderNetwork::ZcashRegtest);
+        assert_eq!(schedule.activations().len(), 8);
+        let branch_at = |height| {
+            schedule
+                .active_at(ZinderBlockHeight::new(height))
+                .map(|activation| activation.branch_id.value())
+        };
+        assert_eq!(branch_at(1), Some(0xe9ff_75a6), "Canopy at height 1");
+        assert_eq!(branch_at(2), Some(0xc8e7_1055), "NU6 at height 2");
+        assert_eq!(branch_at(3), Some(0x37a5_165b), "NU6.3 at height 3");
+        assert!(
+            schedule
+                .activations()
+                .iter()
+                .all(|activation| activation.branch_id.value() != 0x7719_0ad9),
+            "an upgrade the wallet network omits never activates"
+        );
     }
 
     #[test]

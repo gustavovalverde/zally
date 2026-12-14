@@ -594,6 +594,75 @@ pub struct RevertedBlocks {
     pub transactions: Vec<(TxId, BlockHeight)>,
 }
 
+/// Account setup at a verified birthday, for storage that can hold a wallet to a checked
+/// first scan.
+///
+/// A verified birthday is anchored at a `prior` tree state the caller verified against the
+/// network; the birthday is the block after `prior`. Creating or resetting the account this
+/// way records the birthday as pending in the same storage transaction as the account. The
+/// record is durable, so it survives a restart, and until the birthday's first scan passes
+/// its checks the storage refuses every scan or reset that would skip them:
+/// [`WalletStorage::scan_blocks`], [`WalletStorage::scan_blocks_to_tip`],
+/// [`WalletStorage::recreate_with_account`], [`WalletStorage::revert_blocks_above`],
+/// and a [`WalletStorage::scan_blocks_to_state`]
+/// that does not start at the birthday all return [`StorageError::VerifiedBirthdayPending`].
+///
+/// The first [`WalletStorage::scan_blocks_to_state`] that starts at the birthday, from
+/// `prior`'s block, and ends at a verified tree state completes the birthday in its own
+/// transaction. A failed check leaves the birthday pending and the wallet unchanged.
+///
+/// Reach it through [`WalletStorage::checked_birthdays`].
+#[async_trait]
+pub trait CheckedBirthdayStorage: Send + Sync {
+    /// Creates the wallet's first account for `seed`, as
+    /// [`WalletStorage::create_account_for_seed`] does, anchored at the verified `prior`
+    /// state, and records the block after `prior` as the pending verified birthday.
+    ///
+    /// The account and the pending birthday commit together or not at all.
+    ///
+    /// `not_retryable` on `AccountAlreadyExists` or a `prior` state for another network.
+    /// `retryable` on transient I/O.
+    async fn create_account_for_verified_birthday(
+        &self,
+        seed: &SeedMaterial,
+        prior: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError>;
+
+    /// Rebuilds the wallet database, as [`WalletStorage::recreate_with_account`] does,
+    /// anchored at the verified `prior` state, and records the block after `prior` as the
+    /// pending verified birthday.
+    ///
+    /// The rebuilt database holds the pending birthday before it replaces the live one, so
+    /// no crash leaves a reset wallet without it. A birthday pending in the discarded
+    /// database is replaced, never carried over.
+    ///
+    /// `not_retryable` on a `prior` state for another network. `requires_operator` on
+    /// migration failure. `retryable` on transient I/O.
+    async fn recreate_with_verified_birthday(
+        &self,
+        seed: &SeedMaterial,
+        prior: TreeStateArtifact,
+    ) -> Result<AccountId, StorageError>;
+
+    /// Returns the pending verified birthday's height, or `None` when no verified birthday
+    /// awaits its checked first scan.
+    ///
+    /// `retryable` on transient I/O.
+    async fn pending_verified_birthday(&self) -> Result<Option<BlockHeight>, StorageError>;
+
+    /// Scans a verified range starting at the pending birthday. Applies the same checks as
+    /// [`WalletStorage::scan_blocks_to_state`] and clears the pending marker in the scan
+    /// transaction. Only the caller that completes the birthday receives `Some`.
+    ///
+    /// If another caller has completed setup, returns `None` without scanning. The check
+    /// for pending work must share the scan transaction, even if the caller checked earlier.
+    async fn scan_pending_birthday(
+        &self,
+        request: ScanRequest,
+        expected: TreeStateArtifact,
+    ) -> Result<Option<ScanResult>, StorageError>;
+}
+
 /// Trait abstracting the wallet database.
 ///
 /// Every implementation returns [`StorageError`]; backends with a native error type translate
@@ -645,6 +714,9 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// seed: account identity is key identity, not database identity.
     ///
     /// `requires_operator` on migration failure. `retryable` on transient I/O.
+    /// `requires_operator` with [`StorageError::VerifiedBirthdayPending`], leaving the wallet
+    /// as it was, when the live database holds a pending verified birthday this reset would
+    /// erase; reset with [`CheckedBirthdayStorage::recreate_with_verified_birthday`] instead.
     async fn recreate_with_account(
         &self,
         seed: &SeedMaterial,
@@ -877,6 +949,14 @@ pub trait WalletStorage: Send + Sync + 'static {
         crate::sqlite::resolve_sapling_prover_on_blocking_pool(None).await
     }
 
+    /// Returns this storage's verified-birthday account setup, or `None` when the backend
+    /// cannot hold a wallet to a checked first scan.
+    ///
+    /// The default is `None`. `Sqlite` returns itself.
+    fn checked_birthdays(&self) -> Option<&dyn CheckedBirthdayStorage> {
+        None
+    }
+
     /// Scans `request.blocks` into the wallet, persisting decrypted notes and updating the
     /// chain tip.
     ///
@@ -886,6 +966,8 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// `request.from_height`.
     ///
     /// `not_retryable` on malformed blocks or chain-state mismatch; `retryable` on transient I/O.
+    /// `requires_operator` with [`StorageError::VerifiedBirthdayPending`] while a verified
+    /// birthday awaits its checked first scan.
     async fn scan_blocks(&self, request: ScanRequest) -> Result<ScanResult, StorageError>;
 
     /// Moves the chain tip to `chain_tips` and scans `request.blocks` in one step, so no read
@@ -899,12 +981,51 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// wallet's scanned frontier to `chain_tips.visible`.
     ///
     /// `not_retryable` on invalid chain tips, malformed blocks, or chain-state mismatch;
-    /// `retryable` on transient I/O.
+    /// `retryable` on transient I/O. `requires_operator` with
+    /// [`StorageError::VerifiedBirthdayPending`], before recording any tip, while a verified
+    /// birthday awaits its checked first scan.
     async fn scan_blocks_to_tip(
         &self,
         chain_tips: ChainTips,
         request: ScanRequest,
     ) -> Result<ScanResult, StorageError>;
+
+    /// Scans `request.blocks` like [`Self::scan_blocks`], and keeps the scan only if it ends at
+    /// `expected`, a tree state the caller verified against the network.
+    ///
+    /// Before scanning, the batch must hold at least one block, its first block must sit at
+    /// `request.from_height` with `request.from_state`'s block as its parent. Successive
+    /// blocks must be contiguous and linked by their parent hashes. The last
+    /// block must match `expected`'s height, hash, and time. After scanning, in the same
+    /// storage transaction, the wallet must hold `expected`'s block at `expected.height`, and
+    /// each pool's tree size and root must match the final frontier in `expected`.
+    /// An absent or empty frontier requires a pool with no note commitments.
+    ///
+    /// A failed check commits nothing: the wallet keeps no scanned block, note, commitment
+    /// tree change, or scan-queue progress from the call.
+    ///
+    /// While a verified birthday is pending (see [`CheckedBirthdayStorage`]), the scan must
+    /// start at the birthday from the verified prior block. A scan that starts elsewhere
+    /// returns [`StorageError::VerifiedBirthdayPending`], and one whose starting state names
+    /// another prior block returns [`StorageError::ScanStateMismatch`] for `prior.block_hash`.
+    /// The scan that passes every check completes the birthday in the same transaction; a
+    /// failed one leaves it pending.
+    ///
+    /// The default implementation returns [`StorageError::ScanToStateUnsupported`] without
+    /// scanning, so a backend that cannot check the result never commits an unchecked scan.
+    ///
+    /// Malformed input returns [`StorageError::ScanArtifactInvalid`]. A conflict with
+    /// the wallet's chain may require a reorg retry. A disagreement with the verified
+    /// block or its roots returns [`StorageError::ScanStateMismatch`] and requires
+    /// operator attention.
+    async fn scan_blocks_to_state(
+        &self,
+        request: ScanRequest,
+        expected: TreeStateArtifact,
+    ) -> Result<ScanResult, StorageError> {
+        drop((request, expected));
+        Err(StorageError::ScanToStateUnsupported)
+    }
 
     /// Returns the scan ranges the wallet wants scanned, highest priority first.
     ///
@@ -1482,6 +1603,10 @@ pub trait WalletStorage: Send + Sync + 'static {
     ///
     /// Returns the receives and transactions the truncation un-mined. Un-mined receives
     /// leave [`Self::list_shielded_receives_for_account`] until a scan mines them again.
+    ///
+    /// While a verified birthday is pending this returns
+    /// [`StorageError::VerifiedBirthdayPending`] and preserves the verified predecessor
+    /// and the cursor. Complete the checked scan or reset with a newly verified state.
     ///
     /// `not_retryable` on commitment-tree or schema errors; `retryable` on transient I/O.
     async fn revert_blocks_above(

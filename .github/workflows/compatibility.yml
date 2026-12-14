@@ -29,6 +29,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - &checkout-zinder-sdk
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ZcashFoundation/zinder
+          ref: 8703f387fc1521b2554daa5117fc915538417a4c # ZcashFoundation/zinder#1307
+          path: .tmp/zinder-sdk
+          persist-credentials: false
+      - &select-zinder-sdk
+        run: python3 scripts/prepare-zinder-sdk.py .tmp/zinder-sdk
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.152
@@ -50,6 +59,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - *checkout-zinder-sdk
+      - *select-zinder-sdk
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-machete@0.10.1,cargo-deny@0.22.2
@@ -66,6 +77,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - *checkout-zinder-sdk
+      - *select-zinder-sdk
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-semver-checks@0.51.0
@@ -82,6 +95,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *checkout-zinder-sdk
+      - *select-zinder-sdk
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ZcashFoundation/zinder
@@ -104,6 +119,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *checkout-zinder-sdk
+      - *select-zinder-sdk
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.152

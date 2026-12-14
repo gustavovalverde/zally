@@ -249,6 +249,7 @@ pub enum MockTransactionStatusMode {
 
 /// In-memory `ChainSource` fixture.
 pub struct MockChainSource {
+    history_anchor: Option<BlockId>,
     state: Arc<Mutex<MockState>>,
     event_tx: broadcast::Sender<ChainEventEnvelope>,
     mempool: MockMempoolState,
@@ -260,6 +261,7 @@ impl MockChainSource {
     pub fn new(network: Network) -> Self {
         let (event_tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
+            history_anchor: None,
             state: Arc::new(Mutex::new(MockState {
                 network,
                 visible_tip_height: BlockHeight::GENESIS,
@@ -293,6 +295,14 @@ impl MockChainSource {
             event_tx,
             mempool: Arc::new(Mutex::new(MockMempool::new(network))),
         }
+    }
+
+    /// Treats the programmed tree states as proven under this block for
+    /// wallet tests. The mock does not produce cryptographic proofs.
+    #[must_use]
+    pub fn with_history_anchor(mut self, anchor: BlockId) -> Self {
+        self.history_anchor = Some(anchor);
+        self
     }
 
     /// Returns a programmable handle that shares state with this mock.
@@ -733,6 +743,10 @@ impl ChainSource for MockChainSource {
         self.state.lock().network
     }
 
+    fn history_anchor(&self) -> Option<BlockId> {
+        self.history_anchor
+    }
+
     async fn current_epoch(&self) -> Result<ChainEpoch, ChainSourceError> {
         let mut guard = self.state.lock();
         if !guard.current_epoch_failures.is_empty() {
@@ -839,7 +853,7 @@ impl ChainSource for MockChainSource {
             network,
             height: block_height,
             block_hash,
-            block_time_seconds: 0,
+            block_time_seconds: block_height.as_u32(),
             sapling_final_state_bytes: mock_frontier(
                 network,
                 block_height,
