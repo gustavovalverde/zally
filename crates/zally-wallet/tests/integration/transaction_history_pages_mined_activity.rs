@@ -189,11 +189,12 @@ async fn a_reorg_of_the_pinned_block_makes_its_cursor_stale() -> Result<(), Fixt
         .next_cursor
         .ok_or(FixtureError::Fixture("a second page follows"))?;
 
-    let new_tip = BlockHeight::from(tip_height.as_u32() + 1);
+    let fork_tip_height = BlockHeight::from(tip_height.as_u32() + 1);
     base.chain_handle
-        .trigger_reorg(BlockHeight::from(tip_height.as_u32() - 1), new_tip);
+        .trigger_reorg(BlockHeight::from(tip_height.as_u32() - 1), fork_tip_height);
     wait_for_driver(&handle, &mut seen, |snapshot| {
-        snapshot.phase == SyncDriverPhase::Waiting && snapshot.scanned_height == Some(new_tip)
+        snapshot.phase == SyncDriverPhase::Waiting
+            && snapshot.scanned_height == Some(fork_tip_height)
     })
     .await?;
 
@@ -211,7 +212,7 @@ async fn a_reorg_of_the_pinned_block_makes_its_cursor_stale() -> Result<(), Fixt
     let restarted = paid
         .list(TransactionHistoryRequest::first_page(100))
         .await?;
-    assert_eq!(restarted.listed_through_height, Some(new_tip));
+    assert_eq!(restarted.listed_through_height, Some(fork_tip_height));
     assert_eq!(
         restarted.entries.len(),
         4,
