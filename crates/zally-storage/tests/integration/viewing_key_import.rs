@@ -1,6 +1,4 @@
-//! `WalletStorage` imports a UFVK as the wallet's only account without a seed. The imported
-//! account keeps the seed-derived identity, survives rebuilds, and is never confused with or
-//! replaced by a different account.
+//! Imported viewing keys retain their account identity across reopen and rebuild.
 
 use tempfile::TempDir;
 use zally_core::{Network, TreeStateArtifact};
@@ -9,8 +7,7 @@ use zally_storage::{AccountKind, Sqlite, SqliteOptions, StorageError, WalletStor
 use zcash_address::unified::{Encoding, Fvk, MetadataItem, Revision, Uitem};
 use zcash_protocol::consensus::NetworkType;
 
-#[path = "fixtures/scan_artifact.rs"]
-mod scan_artifact;
+use crate::scan_artifact;
 
 fn open_storage(temp: &TempDir, name: &str) -> Sqlite {
     Sqlite::new(SqliteOptions::for_network(
