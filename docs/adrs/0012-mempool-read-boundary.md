@@ -5,7 +5,7 @@
 | Status | Accepted on 2026-12-14 |
 | Product | Zally |
 | Domain | Chain-plane mempool reads, cursor recovery, redaction |
-| Related | [ADR-0001 Zinder-only chain source](0001-zinder-only-chain-source.md); [ADR-0002 Source failure posture](0002-source-failure-posture.md); [ADR-0004 RPC byte order](0004-rpc-byte-order-hex-conversion.md); [Public interfaces](../architecture/public-interfaces.md) CHAIN-8; [Error vocabulary](../reference/error-vocabulary.md) |
+| Related | [ADR-0001 Zinder-only chain source](0001-zinder-only-chain-source.md); [ADR-0002 Source failure posture](0002-source-failure-posture.md); [ADR-0004 RPC byte order](0004-rpc-byte-order-hex-conversion.md); [Public interfaces](../architecture/public-interfaces.md) CHAIN-8 and OBS-7; [Error vocabulary](../reference/error-vocabulary.md) |
 
 ## Context
 
@@ -50,6 +50,22 @@ it reads them.
 6. **Keep observations advisory.** Even a `Mined` event names only the block the
    source observed. Canonical sync determines whether to credit a payment. These
    reads leave the wallet database, balances, holds, and payment keys untouched.
+7. **Observe an account's pending receives in the wallet.**
+   `Wallet::observe_pending_receives` applies decisions 2 through 6 for one account.
+   It yields a `Snapshot` first and after every fresh snapshot, then `Added` and
+   `Removed` for transactions that pay the account. Before decrypting, the wallet
+   checks each transaction's network and parses it under the consensus rules for
+   the height after `observed_at_height`. It rejects trailing bytes and an ID the
+   bytes do not commit to, and a failure ends the stream with
+   `MempoolTransactionUnverified`. Trial decryption uses the account's stored UFVK,
+   with `observed_at_height` as the chain tip. It keeps only incoming outputs to
+   external receivers and reads no memo into a record. Recovery from failed reads
+   uses the wallet's `RetryPolicy`, counting consecutive failures since the last
+   applied event, so a source that keeps failing ends the stream instead of
+   looping. A clean close after an event resumes at that cursor without
+   spending a retry. The observation keeps pending receives only in memory.
+   An `Invalidated` event removes the provisional record even if the source cannot
+   give a reason. The canonical scan may still confirm the payment.
 
 ## Consequences
 
@@ -66,3 +82,12 @@ it reads them.
   cursors would allow immediate recovery.
 - Callers tracking known transaction IDs need no consensus parser. Callers
   inspecting incoming notes pay the cost of local decryption.
+- Hosts can show a payment before it is mined without a schema or sync change, and
+  still credit it only from canonical sync. Every fresh snapshot trial-decrypts the
+  whole mempool again. An event stream that keeps dropping while no event arrives
+  spends the recovery budget, and the host then observes again.
+
+## Revision History
+
+- 2026-12-14: Added decision 7, wallet observation of an account's pending shielded
+  receives.

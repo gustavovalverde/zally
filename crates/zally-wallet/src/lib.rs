@@ -13,6 +13,7 @@ mod metrics;
 mod options;
 mod pczt;
 mod pending_broadcast_retirement;
+mod pending_receive;
 mod pending_transparent_inputs;
 mod received_note;
 mod reorg;
@@ -39,6 +40,10 @@ pub use exposed_address::ExposedAddress;
 pub use hold::{Hold, LockedNotesSummary};
 pub use metrics::WalletMetrics;
 pub use options::WalletOptions;
+pub use pending_receive::{
+    MempoolTransactionDefect, PendingReceiveRemoval, PendingReceiveStream, PendingReceiveUpdate,
+    PendingShieldedReceive,
+};
 pub use pending_transparent_inputs::{PendingTransparentInput, PendingTransparentInputs};
 pub use received_note::ShieldedReceiveRecord;
 pub use retry::{HasFailurePosture, RetryPolicy, with_retry};

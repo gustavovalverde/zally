@@ -173,14 +173,16 @@ where
                     "boundary failure; backing off before the next attempt"
                 );
                 sleep(Duration::from_millis(u64::from(delay_ms))).await;
-                let next = u64::from(delay_ms)
-                    .saturating_mul(u64::from(policy.backoff_multiplier_x10))
-                    / 10;
-                delay_ms = u32::try_from(next.min(u64::from(policy.max_backoff_ms)))
-                    .unwrap_or(policy.max_backoff_ms);
+                delay_ms = next_backoff_ms(policy, delay_ms);
             }
         }
     }
+}
+
+/// Backoff after `delay_ms` under `policy`: grown by the multiplier, capped at the maximum.
+pub(crate) fn next_backoff_ms(policy: RetryPolicy, delay_ms: u32) -> u32 {
+    let next = u64::from(delay_ms).saturating_mul(u64::from(policy.backoff_multiplier_x10)) / 10;
+    u32::try_from(next.min(u64::from(policy.max_backoff_ms))).unwrap_or(policy.max_backoff_ms)
 }
 
 /// Wraps [`with_retry`] with a [`CircuitBreaker`] check.

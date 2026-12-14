@@ -444,7 +444,8 @@ pub enum MempoolEvent {
         /// The observed transaction.
         transaction: MempoolTransaction,
     },
-    /// The transaction left the mempool without being mined.
+    /// The source removed the transaction from its mempool observation. An unknown
+    /// removal reason can also precede confirmation by the canonical scan.
     Invalidated {
         /// Network on which the source observed this transaction.
         network: Network,
@@ -476,7 +477,7 @@ impl MempoolEvent {
     }
 }
 
-/// Why a node removed a transaction from its mempool without mining it.
+/// The source's explanation for a transaction leaving its mempool.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum MempoolEvictionReason {

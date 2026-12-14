@@ -55,6 +55,8 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `SyncDriverFailed` | Carries `FailurePosture` | The sync driver failed outside a wallet operation. Cancellation surfaces `Retryable`; panic surfaces `RequiresOperator`. |
 | `ShieldedReceiveNotFound` | `not_retryable` | The account received no note in the receive's pool at its output index of the transaction, mined at its height. Pass a receive the account's `Wallet::list_shielded_receives` returns. |
 | `ShieldedReceiveBlockDiverged` | `restartable` | `Wallet::sync_shielded_receive_memo` found the transaction outside the block the wallet recorded for the receive, or the wallet's block at that height changed during the lookup. Nothing was stored. Sync, list the receives again, and retry. |
+| `MempoolTransactionUnverified` | `requires_operator` | A transaction the mempool source served failed verification before trial decryption, so `Wallet::observe_pending_receives` ended; `defect` is the [`MempoolTransactionDefect`](#mempooltransactiondefect). The source served bytes its node could not have accepted under that ID and network. Observing again reads the same transaction until it leaves the mempool. |
+| `BlockingTaskFailed` | `requires_operator` | Work the wallet ran on a blocking thread, such as trial decryption of mempool transactions, panicked or was cancelled. A panic indicates a Zally bug or an upstream invariant violation, and retrying repeats it. |
 
 ## ChainSourceError
 
@@ -114,6 +116,18 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 | `Expired` | The next block is above the transaction's expiry height. |
 | `ConsensusBranchMismatch` | The transaction commits to a consensus branch the chain has left, for example NU6.3 once NU7 is active. |
 | `VersionNotAccepted` | The next block's consensus branch rejects the transaction version, such as v4 once NU7 is active (ZIP 2003). |
+
+## MempoolTransactionDefect
+
+Carried by `WalletError::MempoolTransactionUnverified`. No variant carries transaction bytes.
+
+| Defect | Meaning |
+|--------|---------|
+| `Unparseable` | The bytes do not parse as a transaction under the consensus rules for the height after `observed_at_height`. |
+| `TrailingBytes` | Bytes follow the serialized transaction; `trailing_byte_count` says how many. |
+| `TransactionIdMismatch` | The bytes commit to `parsed_tx_id`, not the ID the source reported. |
+| `ObservedHeightOutOfRange` | The source reported an `observed_at_height` no block can follow, so no consensus rules apply to the transaction. |
+| `NoteAmountOutOfRange` | A note decrypted for the account is worth more than the money supply. |
 
 ## StorageError
 

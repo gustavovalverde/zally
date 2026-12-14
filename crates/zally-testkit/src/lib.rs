@@ -3,6 +3,7 @@
 mod in_memory_sealing;
 pub mod live;
 mod mock_chain_source;
+mod mock_mempool;
 mod mock_submitter;
 mod temp_wallet_path;
 

@@ -6,6 +6,8 @@ use zally_keys::{KeyDerivationError, SealingError, ViewingKeyError};
 use zally_pczt::{PaymentDisclosureExportError, PcztError};
 use zally_storage::{AccountKind, ProposalRejectionKind, StorageError};
 
+use crate::pending_receive::MempoolTransactionDefect;
+
 /// Error returned by [`crate::Wallet`] operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -473,6 +475,30 @@ pub enum WalletError {
         /// Name of the refused `Wallet` method.
         operation: &'static str,
     },
+
+    /// A transaction the mempool source served failed verification, so the wallet did not
+    /// trial-decrypt it. The source broke its contract: it serves only transactions its node
+    /// accepted, under the ID their bytes commit to.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]: check the source's network and version.
+    /// A fresh observation reads the same transaction until it leaves the mempool.
+    #[error("mempool transaction {tx_id} failed verification: {defect}")]
+    MempoolTransactionUnverified {
+        /// Transaction ID the source reported.
+        tx_id: TxId,
+        /// What failed.
+        defect: MempoolTransactionDefect,
+    },
+
+    /// Work the wallet ran on a blocking thread panicked or was cancelled before it finished.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]: a panic indicates a Zally bug or an
+    /// upstream invariant violation, and retrying repeats it.
+    #[error("blocking task panicked or was cancelled: {reason}")]
+    BlockingTaskFailed {
+        /// Underlying join-error description.
+        reason: String,
+    },
 }
 
 impl WalletError {
@@ -505,7 +531,9 @@ impl WalletError {
             | Self::SubmittedTransactionIdMismatch { .. }
             | Self::TargetExpiryMismatch { .. }
             | Self::SourceReorgWindowTooShallow { .. }
-            | Self::SyncDriverFailed { .. } => FailurePosture::RequiresOperator,
+            | Self::SyncDriverFailed { .. }
+            | Self::MempoolTransactionUnverified { .. }
+            | Self::BlockingTaskFailed { .. } => FailurePosture::RequiresOperator,
             Self::AccountAlreadyExists
             | Self::SpendingKeyUnavailable { .. }
             | Self::MemoOnTransparentRecipient
@@ -750,6 +778,17 @@ mod tests {
         };
         assert_eq!(missing_key.posture(), FailurePosture::NotRetryable);
         assert!(!missing_key.is_retryable());
+    }
+
+    #[test]
+    fn pending_receive_failures_require_an_operator() {
+        let unverified = WalletError::MempoolTransactionUnverified {
+            tx_id: TxId::from_bytes([0; 32]),
+            defect: MempoolTransactionDefect::Unparseable,
+        };
+        assert_eq!(unverified.posture(), FailurePosture::RequiresOperator);
+        let blocking = WalletError::BlockingTaskFailed { reason: "x".into() };
+        assert_eq!(blocking.posture(), FailurePosture::RequiresOperator);
     }
 
     #[test]
