@@ -1,12 +1,7 @@
-//! A pending PCZT input that an earlier ledger recorded without its lock expiry takes the
-//! expiry of the lock the wallet still holds for the same owner. After a rebuild, the wallet
-//! relocks that input once it finds the output again. An input whose lock was already gone
-//! is never relocked.
+//! An upgrade preserves the remaining lifetime of a pending PCZT lock across a rebuild.
 //!
-//! A transparent output stands in for the PCZT's input, because the ledger and the upstream
-//! lock store treat every pool alike and a storage-level test cannot create a shielded note.
-//! The earlier release's lock is taken through `zcash_client_sqlite`'s lock store, as that
-//! release did.
+//! The fixture uses a transparent output to exercise the same upstream lock store as shielded
+//! notes. An earlier ledger row with no matching lock must stay unreserved.
 
 use std::path::Path;
 
@@ -23,8 +18,7 @@ use zcash_client_sqlite::util::SystemClock;
 use zcash_protocol::PoolType;
 use zcash_transparent::address::Script;
 
-#[path = "fixtures/scan_artifact.rs"]
-mod scan_artifact;
+use crate::scan_artifact;
 
 const TIP_HEIGHT: u32 = 20;
 const MINED_HEIGHT: u32 = 10;
@@ -155,7 +149,7 @@ async fn owned_utxos(
             "derived address has no transparent receiver",
         ))?;
     let script_pub_key_bytes = Script::from(transparent.script()).0.0;
-    let value_zat = Zatoshis::try_from(10_000_u64)
+    let amount_zat = Zatoshis::try_from(10_000_u64)
         .map_err(|_| TestError::Fixture("transparent output value"))?;
     Ok([HELD_TX_ID, RELEASED_TX_ID]
         .into_iter()
@@ -163,7 +157,7 @@ async fn owned_utxos(
             TransparentUtxoRow::new(
                 TxId::from_bytes(tx_id),
                 0,
-                value_zat,
+                amount_zat,
                 BlockHeight::from(MINED_HEIGHT),
                 script_pub_key_bytes.clone(),
             )

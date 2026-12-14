@@ -217,8 +217,9 @@ impl Wallet {
     /// from first principles. Reads the birthday before any destructive step, then
     /// recreates the database with a fresh account for the same key and publishes
     /// [`WalletEvent::DerivedStateReset`] so hosts observe the rebuild. Chain state rebuilds
-    /// by rescan. The payment ledger survives: send idempotency records, holds, finalized
-    /// PCZTs, pending broadcasts, reverted broadcasts, and the chain-event cursor.
+    /// by rescan. The wallet reapplies unexpired PCZT input locks as it rediscovers the
+    /// corresponding notes. It also keeps send idempotency records, holds, finalized PCZTs,
+    /// pending and reverted broadcasts, and the chain-event cursor.
     ///
     /// The storage layer derives the [`AccountId`] deterministically from the account's
     /// UFVK, so the account id does not change across the rebuild; handles holding the prior
