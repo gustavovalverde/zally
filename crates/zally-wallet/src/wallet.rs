@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use tokio::sync::broadcast;
 use zally_chain::ChainSource;
 use zally_core::{AccountId, BlockHeight, HoldId, IdempotencyKey, Network, TxId, Zatoshis};
-use zally_keys::{Mnemonic, SealingError, SeedMaterial, SeedSealing};
+use zally_keys::{Mnemonic, SealingError, SeedMaterial, SeedSealing, Ufvk, Uivk};
 use zally_storage::{ProposalRejectionKind, WalletStorage};
 use zcash_keys::address::UnifiedAddress;
 
@@ -302,6 +302,42 @@ impl Wallet {
                 as_of_height,
             },
         )
+    }
+
+    /// Exports the ZIP-316 Unified Full Viewing Key of `account_id`.
+    ///
+    /// Reads the key stored with the account; the seed stays sealed. The key reveals every
+    /// incoming and outgoing transaction of the account but cannot spend, so hand it only to
+    /// parties allowed to see the account's history. [`Ufvk::encode`] gives the string form.
+    ///
+    /// `requires_operator` on unknown account, on a storage backend that cannot read the key,
+    /// or when storage returns a key for another network; `retryable` on transient storage
+    /// I/O.
+    pub async fn export_ufvk(&self, account_id: AccountId) -> Result<Ufvk, WalletError> {
+        let ufvk = self
+            .inner
+            .storage
+            .get_account_ufvk(account_id)
+            .await
+            .map_err(WalletError::from)?;
+        if ufvk.network() != self.inner.network {
+            return Err(WalletError::NetworkMismatch {
+                storage: ufvk.network(),
+                requested: self.inner.network,
+            });
+        }
+        Ok(ufvk)
+    }
+
+    /// Exports the ZIP-316 Unified Incoming Viewing Key of `account_id`.
+    ///
+    /// Derived from the stored UFVK without unsealing the seed. The key reveals every payment
+    /// the account receives, but not what it spends. [`Uivk::encode`] gives the string form.
+    ///
+    /// Fails as [`Wallet::export_ufvk`] does, and with `not_retryable`
+    /// [`WalletError::ViewingKey`] when the derived key has no ZIP-316 encoding.
+    pub async fn export_uivk(&self, account_id: AccountId) -> Result<Uivk, WalletError> {
+        Ok(self.export_ufvk(account_id).await?.derive_uivk()?)
     }
 
     /// Returns every Unified Address previously exposed for `account_id`, in derivation

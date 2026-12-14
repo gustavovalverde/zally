@@ -30,7 +30,7 @@ use zally_core::{
     CompactTransaction, FailurePosture, HoldId, IdempotencyKey, Network, NetworkParameters,
     OutPoint, TransparentGapLimit, TreeStateArtifact, TxId, Zatoshis,
 };
-use zally_keys::{KeyDerivationError, SeedMaterial, derive_ufvk};
+use zally_keys::{KeyDerivationError, SeedMaterial, Ufvk, derive_ufvk};
 use zcash_address::unified::Revision;
 use zcash_client_backend::data_api::chain::{ChainState, CommitmentTreeRoot};
 use zcash_client_backend::data_api::scanning::ScanRange;
@@ -1331,6 +1331,27 @@ impl WalletStorage for Sqlite {
             account
                 .map(|a| deterministic_account_id(network, &a))
                 .transpose()
+        })
+        .await
+    }
+
+    async fn get_account_ufvk(&self, account_id: AccountId) -> Result<Ufvk, StorageError> {
+        let network = self.options.network;
+        self.with_db(move |db| {
+            let account_uuid = resolve_account_uuid(db, network, account_id)?;
+            let account = WalletRead::get_account(db, account_uuid)
+                .map_err(|e| map_sqlite_error(&e))?
+                .ok_or(StorageError::AccountNotFound)?;
+            let ufvk =
+                account
+                    .ufvk()
+                    .cloned()
+                    .ok_or_else(|| StorageError::KeyDerivationFailed {
+                        reason: "account has no unified full viewing key".to_owned(),
+                    })?;
+            Ufvk::new(network, ufvk).map_err(|err| StorageError::KeyDerivationFailed {
+                reason: err.to_string(),
+            })
         })
         .await
     }

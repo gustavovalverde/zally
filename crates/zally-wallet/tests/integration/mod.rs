@@ -18,6 +18,7 @@ mod create_then_open_round_trip;
 mod create_then_open_round_trip_in_memory;
 mod derive_address_populates_transparent;
 mod export_payment_disclosure_requires_retained_pczt;
+mod export_viewing_keys_round_trip;
 mod get_account_balance_round_trip;
 mod list_exposed_addresses_round_trip;
 mod list_unspent_shielded_notes_round_trip;

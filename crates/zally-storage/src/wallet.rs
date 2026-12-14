@@ -28,7 +28,7 @@ pub struct ChainTips {
     /// Source-settled reorg-window watermark used by finality policy.
     pub settled: BlockHeight,
 }
-use zally_keys::SeedMaterial;
+use zally_keys::{SeedMaterial, Ufvk};
 use zcash_client_backend::data_api::scanning::ScanRange;
 use zcash_keys::address::UnifiedAddress;
 use zcash_protocol::ShieldedPool;
@@ -590,6 +590,22 @@ pub trait WalletStorage: Send + Sync + 'static {
         &self,
         seed: &SeedMaterial,
     ) -> Result<Option<AccountId>, StorageError>;
+
+    /// Returns the stored Unified Full Viewing Key of `account_id`, tagged with
+    /// [`Self::network`].
+    ///
+    /// Reads the key the account was created with; it never touches seed material. The
+    /// default returns [`StorageError::OperationUnsupported`], because no other method of
+    /// this trait can supply the key.
+    ///
+    /// `not_retryable` on unknown account or an account without a UFVK. `requires_operator`
+    /// on a backend that does not implement it. `retryable` on transient I/O.
+    async fn get_account_ufvk(&self, account_id: AccountId) -> Result<Ufvk, StorageError> {
+        let _ = account_id;
+        Err(StorageError::OperationUnsupported {
+            operation: "get_account_ufvk",
+        })
+    }
 
     /// Generates, persists, and marks as exposed the next-available Unified Address for
     /// `account_id` with Sapling + Orchard receivers (no transparent). Repeated calls walk

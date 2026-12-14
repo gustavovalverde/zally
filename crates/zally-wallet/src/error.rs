@@ -2,7 +2,7 @@
 
 use zally_chain::{ChainSourceError, FailurePosture, SubmitterError, UnmineableReason};
 use zally_core::{BlockHeight, Network, TxId, Zatoshis};
-use zally_keys::{KeyDerivationError, SealingError};
+use zally_keys::{KeyDerivationError, SealingError, ViewingKeyError};
 use zally_pczt::{PaymentDisclosureExportError, PcztError};
 use zally_storage::{ProposalRejectionKind, StorageError};
 
@@ -21,6 +21,11 @@ pub enum WalletError {
     /// Key derivation failed.
     #[error("key derivation error: {0}")]
     KeyDerivation(#[from] KeyDerivationError),
+
+    /// A viewing key could not be encoded or derived. Posture follows the inner
+    /// [`ViewingKeyError`].
+    #[error("viewing key error: {0}")]
+    ViewingKey(#[from] ViewingKeyError),
 
     /// `Wallet::open` was called but no sealed seed exists.
     ///
@@ -396,6 +401,7 @@ impl WalletError {
             Self::Sealing(e) => bool_to_posture(e.is_retryable()),
             Self::Storage(e) => e.posture(),
             Self::KeyDerivation(e) => bool_to_posture(e.is_retryable()),
+            Self::ViewingKey(e) => e.posture(),
             Self::Pczt(e) => bool_to_posture(e.is_retryable()),
             Self::PaymentDisclosureExport(e) => e.posture(),
             Self::ChainSource(e) => e.posture(),
@@ -493,6 +499,7 @@ mod tests {
             WalletError::Sealing(SealingError::NoSealedSeed),
             WalletError::Storage(StorageError::NotOpened),
             WalletError::KeyDerivation(KeyDerivationError::DerivationFailed { reason: "x".into() }),
+            WalletError::ViewingKey(ViewingKeyError::NotRepresentable { reason: "x".into() }),
             WalletError::NoSealedSeed,
             WalletError::AccountAlreadyExists,
             WalletError::AccountNotFound,

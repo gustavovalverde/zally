@@ -22,6 +22,7 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `Sealing` | Mirrors `SealingError` | Seed sealing or unsealing failed. |
 | `Storage` | Mirrors `StorageError` | Wallet storage failed. |
 | `KeyDerivation` | Mirrors `KeyDerivationError` | Key derivation failed. |
+| `ViewingKey` | Mirrors `ViewingKeyError` | A viewing key could not be encoded or derived during `Wallet::export_ufvk` or `Wallet::export_uivk`. |
 | `NoSealedSeed` | `not_retryable` | `Wallet::open` or `Wallet::open_or_create_account` had no sealed seed. |
 | `AccountAlreadyExists` | `not_retryable` | `Wallet::create` found an existing account. |
 | `AccountNotFound` | `not_retryable` | The sealed seed does not match any storage account. |
@@ -105,6 +106,7 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 |---------|---------|---------|
 | `NotOpened` | `not_retryable` | Storage was used before `open_or_create`. |
 | `MigrationFailed` | `requires_operator` | SQLite schema migration failed. |
+| `OperationUnsupported` | `requires_operator` | The storage backend does not implement the named `WalletStorage` method, such as `get_account_ufvk`; use a backend that does. |
 | `DatabaseLocked` | `requires_operator` | Another storage handle, in this process or another, holds the wallet database open for writing; a database admits one writer (CORE-7). Stop the other writer, or share one handle by cloning it. |
 | `SqliteFailed` | Carries `is_retryable` | SQLite returned an implementation error. |
 | `AccountNotFound` | `not_retryable` | The requested account was absent from storage. |
@@ -122,6 +124,16 @@ Returned by `TransactionHeader::check_mineable` and carried by `WalletError::Tra
 | `ProposalRejected` | Follows `ProposalRejectionKind` | librustzcash refused to build a proposal or transaction; `kind` says why. |
 | `ProposalBuildFailed` | Carries `FailurePosture` | Zally could not finish a proposal artifact librustzcash built, such as serializing a PCZT. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root write path in this storage backend. |
+
+## ViewingKeyError
+
+Returned by `Ufvk` and `Uivk` construction, decoding, and derivation. No variant carries key text.
+
+| Variant | Posture | Meaning |
+|---------|---------|---------|
+| `Malformed` | `not_retryable` | The string is not a valid ZIP-316 viewing key of the requested kind, including a UIVK passed to `Ufvk::decode` or a UFVK passed to `Uivk::decode`. |
+| `NetworkMismatch` | `not_retryable` | The string encodes a viewing key for a network other than the requested one. |
+| `NotRepresentable` | `not_retryable` | The key has no ZIP-316 encoding at Revision 0 or Revision 2. |
 
 ## ProposalRejectionKind
 

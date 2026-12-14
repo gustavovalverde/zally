@@ -37,6 +37,19 @@ pub enum StorageError {
         db_path: std::path::PathBuf,
     },
 
+    /// This storage backend does not implement `operation`.
+    ///
+    /// Returned by a [`crate::WalletStorage`] method added after the backend was written,
+    /// whose default cannot answer from the backend's other methods.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; use a backend that implements the
+    /// operation.
+    #[error("wallet storage backend does not support {operation}")]
+    OperationUnsupported {
+        /// Name of the unsupported [`crate::WalletStorage`] method.
+        operation: &'static str,
+    },
+
     /// Schema migration failed.
     ///
     /// Posture: [`FailurePosture::RequiresOperator`]; a schema mismatch needs manual
@@ -332,6 +345,7 @@ impl StorageError {
             | Self::HoldNotFound
             | Self::HoldRequestConflict => FailurePosture::NotRetryable,
             Self::MigrationFailed { .. }
+            | Self::OperationUnsupported { .. }
             | Self::DatabaseLocked { .. }
             | Self::ProverUnavailable
             | Self::ShieldedPoolUnsupported { .. }
@@ -362,6 +376,9 @@ mod tests {
     fn storage_error_posture_covers_every_variant() {
         let variants = [
             StorageError::NotOpened,
+            StorageError::OperationUnsupported {
+                operation: "get_account_ufvk",
+            },
             StorageError::MigrationFailed { reason: "x".into() },
             StorageError::SqliteFailed {
                 reason: "x".into(),

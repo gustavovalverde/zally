@@ -125,6 +125,8 @@ A name must survive a change of its implementation.
 | `TransactionHeader` | `zally-chain` | Version, consensus branch, and expiry height of a serialized transaction or a PCZT. `check_mineable` says whether any block after a given tip can still include it. |
 | `UnmineableReason` | `zally-chain` | Why a transaction can never be mined: `Expired`, `ConsensusBranchMismatch`, or `VersionNotAccepted`. Carried by `WalletError::TransactionUnmineable`. |
 | `SeedSealing` | `zally-keys` | Trait for at-rest seed encryption. |
+| `Ufvk` | `zally-keys` | ZIP-316 Unified Full Viewing Key bound to its `Network`. Returned by `Wallet::export_ufvk`; `Ufvk::decode` parses a key for a requested network. `Debug` prints only the network, and there is no `Display`. |
+| `Uivk` | `zally-keys` | ZIP-316 Unified Incoming Viewing Key bound to its `Network`. Returned by `Wallet::export_uivk` and `Ufvk::derive_uivk`; same encoding and redaction rules as `Ufvk`. |
 | `WalletCapabilities` | `zally-wallet` | Runtime descriptor of supported features (ZIP coverage, PCZT version, sealing impl). |
 
 ### Byte order for hash newtypes
@@ -260,6 +262,8 @@ Binding the idempotency key before submission made these breaking changes:
 - Added `record_pending_submission`, which binds a key to the transaction that pays and records every transaction of the send as its steps, with their pending-broadcast inputs, in one storage transaction, and `release_pending_submission`, which undoes it for transactions that can never be mined.
 - Added `list_send_steps`, `record_confirmed_broadcast`, and `store_carried_send_steps`, which return a bound send's steps, record a broadcast the chain source reports mined, and store a rebuilt wallet's carried steps before each scan step. `store_carried_send_steps` returns the paying transactions of the sends the scan may pass without recognizing them mined, which the verdict never judges unmineable. A send is marked when its earlier steps' outputs cannot be recorded or its steps fail to store for a reason a retry would repeat; a transient database failure marks nothing and fails the call with a retryable error.
 
+Viewing-key export added `WalletStorage::get_account_ufvk` without breaking implementations: its default returns `StorageError::OperationUnsupported` (`requires_operator`), because no other trait method can supply the key. A backend implements it to support `Wallet::export_ufvk` and `Wallet::export_uivk`.
+
 ## Capability surface
 
 The contract surface Zally publishes, grouped by domain. Each item is a guarantee the public API enforces.
@@ -269,7 +273,7 @@ The contract surface Zally publishes, grouped by domain. Each item is a guarante
 - **CORE-1**: Generate a fresh wallet (mnemonic plus ZIP-32 derivation) for any network. Single async call.
 - **CORE-2**: Open an existing wallet from a sealed seed; fail closed on integrity error.
 - **CORE-3**: One operator identity per process; the wallet has one account per `Wallet::create`.
-- **CORE-4**: UA derivation per ZIP-316; UFVK and UIVK export. Previously exposed Unified Addresses are queryable in derivation order via `Wallet::list_exposed_addresses` without advancing the diversifier index or consuming BIP-44 transparent gap-limit slots.
+- **CORE-4**: UA derivation per ZIP-316; UFVK and UIVK export. `Wallet::export_ufvk(account_id) -> Ufvk` returns the UFVK stored with the account, read through `WalletStorage::get_account_ufvk`, and `Wallet::export_uivk(account_id) -> Uivk` derives the UIVK from it; neither unseals the seed. An identifier that does not name the wallet's account fails with `WalletError::AccountNotFound`, and a key storage returns for another network fails with `WalletError::NetworkMismatch`. Previously exposed Unified Addresses are queryable in derivation order via `Wallet::list_exposed_addresses` without advancing the diversifier index or consuming BIP-44 transparent gap-limit slots.
 - **CORE-5**: Idempotent send by `IdempotencyKey`. `Wallet::send_payment` and `Wallet::shield_transparent_funds` return the transaction a key already names while it is pending or mined, without building another. The key is bound to the transaction that pays, the last step of a multi-step (ZIP 320) proposal, before anything is submitted, in the storage transaction that records the send's pending-broadcast inputs. A lost submit acknowledgement, a crash after the broadcast, or a node rejection therefore leaves the key bound, and a retry returns that transaction. A retry first submits the bound transaction again while the wallet has not seen it mined, after every earlier step of its send the wallet has not seen mined, in submission order, so `Ok` means a node accepted, holds, or mined it; a submit error or rejection is returned and the key stays bound. A bound transaction the next block can no longer include fails with `WalletError::PendingBroadcastUnsettled` (retryable) until SYNC-10 settles it. A key that already names a transaction answers with it even while new spends are refused (SYNC-13, SYNC-14). The binding is released at once only when the paying transaction can no longer be mined: the send stopped before it reached a submitter, or a node rejected a step for a reason that holds for every block. No rejection reason the chain source reports qualifies yet. Once SYNC-10 records the transaction as unmineable, the key builds one replacement on its next send; that verdict is final only while the chain source's reorg window covers every reorg the node can produce (SYNC-14). Sends that share a key through one wallet handle and its clones run one at a time, so concurrent retries return the same transaction; the database admits one writer (CORE-7).
 - **CORE-6**: Network-tagged types throughout; compile error if a network is missing.
 - **CORE-7**: One writer per wallet database. A `Sqlite` storage handle takes an exclusive advisory lock on the sibling file `<db_path>.lock` when it opens the database and holds it until its last clone is dropped. Another handle on the same file, in this process or another, fails to open with `StorageError::DatabaseLocked`, after waiting up to two seconds for a handle that is closing. Run one `Wallet` per database and clone it for concurrent use: clones share the per-key send lock (CORE-5), and a rebuild (ADR-0005 decision 10) replaces the file under no other writer. Two `Wallet` values built over clones of one storage handle are not refused and still cannot pay twice, because the second binding of a key conflicts, but a concurrent retry through the other value then fails with `IdempotencyKeyConflict` instead of returning the bound transaction.
@@ -281,7 +285,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 - **KEYS-1**: `SeedSealing` trait with `AgeFileSealing` as default.
 - **KEYS-2**: `unsafe_plaintext_seed` opt-in with `WARN`-level log on every open.
 - **KEYS-3**: USK derived from seed at signing time; zeroized after use.
-- **KEYS-4**: UFVK / UIVK export with stable serialization; spending key never serialized through Zally's public API.
+- **KEYS-4**: UFVK / UIVK export with stable serialization; spending key never serialized through Zally's public API. `Ufvk::encode` and `Uivk::encode` emit ZIP-316 Revision 0 when it can represent the key and Revision 2 otherwise, so a seed-derived key always encodes at Revision 0. `Ufvk::decode` and `Uivk::decode` accept any revision, but only for the requested network, and refuse the other key kind. The keys are sensitive: a UFVK reveals the account's whole history and a UIVK every payment it receives. Their `Debug` output names only the network, and `ViewingKeyError` never carries key text.
 
 ### Chain source and submission (CHAIN)
 
@@ -382,7 +386,7 @@ Which ZIPs Zally implements directly, which it inherits through librustzcash, an
 - **ZIP-302**: Memo encoding (current 512-byte format). Encoded and decoded per spec.
 - **ZIP-311**: Draft1 Sapling payment-disclosure production and verification. The proof algorithms follow the Draft ZIP; the explicitly versioned wire encoding is incubating because the ZIP has not specified one.
 - **ZIP-315**: Wallet best practices. Explicit transparent shielding, trusted vs untrusted TXO accounting, confirmation-depth defaults aligned with the ZIP.
-- **ZIP-316**: Unified Addresses, UFVKs, UIVKs. First-class address type; UFVK export.
+- **ZIP-316**: Unified Addresses, UFVKs, UIVKs. First-class address type; network-tagged UFVK and UIVK export and decoding (CORE-4, KEYS-4).
 - **ZIP-218**: Per-block shielded limits after NU7. Proposals whose steps exceed a limit are refused before they are built (SPEND-12).
 - **ZIP-317**: Conventional fee mechanism.
 - **ZIP-320**: TEX addresses. Recognised as transparent recipients at the API boundary.
