@@ -363,8 +363,10 @@ pub enum ChainSourceError {
         anchor_hash: BlockHash,
     },
 
-    /// The requested scan exceeds a local byte budget. Request fewer blocks
-    /// from the same start height in the same epoch.
+    /// The requested scan exceeds a local byte budget.
+    ///
+    /// Posture is [`FailurePosture::NotRetryable`]. Request fewer blocks from
+    /// the same start height in the same epoch.
     #[error("the scan exceeds the byte budget, request a shorter range")]
     ScanRangeTooLarge,
 }
