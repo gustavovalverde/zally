@@ -279,7 +279,7 @@ ZALLY_TEST_LIVE=1 \
   ZALLY_TEST_TRUSTED_ANCHOR_HEIGHT=48 \
   ZALLY_TEST_TRUSTED_ANCHOR_HASH="${TRUSTED_BLOCK_48_HASH:?set the trusted hash of block 48}" \
   cargo nextest run --locked -p zally-chain --features zinder-history-proofs \
-    --test live_verified_tree_state --profile=ci-live --run-ignored=only --no-tests=fail
+    --test acceptance -E 'test(/^live::verified_tree_state::/)' --profile=ci-live --run-ignored=only --no-tests=fail
 ```
 
 The `zally-wallet` test creates an account in throwaway storage with a

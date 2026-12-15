@@ -23,10 +23,8 @@
 //!   ZALLY_TEST_TRUSTED_ANCHOR_HEIGHT=48 \
 //!   ZALLY_TEST_TRUSTED_ANCHOR_HASH=<getblockhash 48> \
 //!   cargo nextest run --profile=ci-live --features zinder-history-proofs --run-ignored=all \
-//!     -p zally-chain --test live_verified_tree_state
+//!     -p zally-chain --test acceptance -E 'test(/^live::verified_tree_state::/)'
 //! ```
-
-#![cfg(feature = "zinder-history-proofs")]
 
 use zally_chain::{BlockId, ChainSource, ChainSourceError, ZinderChainSource, ZinderRemoteOptions};
 use zally_core::{BlockHash, BlockHeight};

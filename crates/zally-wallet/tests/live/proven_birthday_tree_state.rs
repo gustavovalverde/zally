@@ -5,7 +5,7 @@
 //! state its history proof links to the anchor. The test runs against throwaway storage and
 //! a freshly generated seed.
 //!
-//! It reads the same environment as `zally-chain`'s `live_verified_tree_state` test:
+//! It reads the same environment as `zally-chain`'s `live::verified_tree_state` test:
 //! `ZALLY_TEST_TRUSTED_ANCHOR_HEIGHT`, `ZALLY_TEST_TRUSTED_ANCHOR_HASH`,
 //! `ZALLY_TEST_REGTEST_ACTIVATIONS` on Regtest, and the optional
 //! `ZALLY_TEST_TREE_STATE_HEIGHT`. The wallet's birthday is one block above that tree-state
