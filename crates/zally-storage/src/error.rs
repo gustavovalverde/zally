@@ -93,50 +93,6 @@ pub enum StorageError {
         reason: String,
     },
 
-    /// The scanned block or a note commitment root disagreed with the expected state.
-    /// The transaction rolled back. Check the source before retrying.
-    #[error("scan disagrees with the verified state at height {height} in {field}: {reason}")]
-    ScanStateMismatch {
-        /// Height of the verified block.
-        height: BlockHeight,
-        /// Field of the expected tree state.
-        field: &'static str,
-        /// Diagnostic without wallet or transaction data.
-        reason: String,
-    },
-
-    /// This storage backend cannot check a scan against a verified tree state, so it refused
-    /// to scan rather than commit blocks unchecked.
-    ///
-    /// Returned by the default [`crate::WalletStorage::scan_blocks_to_state`].
-    ///
-    /// Posture: [`FailurePosture::RequiresOperator`]; use a backend that implements
-    /// `scan_blocks_to_state`, such as `Sqlite`.
-    #[error("this storage backend cannot check a scan against a verified tree state")]
-    ScanToStateUnsupported,
-
-    /// The wallet's verified birthday still awaits its checked first scan, so storage refused
-    /// an operation that would scan or reset the wallet without that check.
-    ///
-    /// Returned by [`crate::WalletStorage::scan_blocks`],
-    /// [`crate::WalletStorage::scan_blocks_to_tip`], and
-    /// [`crate::WalletStorage::recreate_with_account`], and by a
-    /// [`crate::WalletStorage::scan_blocks_to_state`] call that does not start at `birthday`.
-    /// The refused call changed nothing.
-    ///
-    /// Posture: [`FailurePosture::RequiresOperator`]; before ordinary sync, finish the
-    /// birthday with [`crate::WalletStorage::scan_blocks_to_state`] starting at `birthday`
-    /// from the verified prior block, or reset with
-    /// [`crate::CheckedBirthdayStorage::recreate_with_verified_birthday`].
-    #[error(
-        "verified birthday at height {birthday} is pending: before ordinary sync, scan from \
-         height {birthday} against a verified tree state to finish it"
-    )]
-    VerifiedBirthdayPending {
-        /// Height of the pending verified birthday, the first block the wallet must scan.
-        birthday: BlockHeight,
-    },
-
     /// A background task panicked or was cancelled.
     ///
     /// Posture: [`FailurePosture::Retryable`]; the tokio runtime may accept the task on
@@ -455,6 +411,52 @@ pub enum StorageError {
         storage: Network,
         /// Network of the supplied key or artifact.
         requested: Network,
+    },
+
+    /// The scanned block or a note commitment root disagreed with the expected state.
+    /// The transaction rolled back.
+    ///
+    /// Posture is [`FailurePosture::RequiresOperator`]. Check the source before retrying.
+    #[error("scan disagrees with the verified state at height {height} in {field}: {reason}")]
+    ScanStateMismatch {
+        /// Height of the verified block.
+        height: BlockHeight,
+        /// Field of the expected tree state.
+        field: &'static str,
+        /// Diagnostic without wallet or transaction data.
+        reason: String,
+    },
+
+    /// This storage backend cannot check a scan against a verified tree state, so it refused
+    /// to scan rather than commit blocks unchecked.
+    ///
+    /// Returned by the default [`crate::WalletStorage::scan_blocks_to_state`].
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; use a backend that implements
+    /// `scan_blocks_to_state`, such as `Sqlite`.
+    #[error("this storage backend cannot check a scan against a verified tree state")]
+    ScanToStateUnsupported,
+
+    /// The wallet's verified birthday still awaits its checked first scan, so storage refused
+    /// an operation that would scan or reset the wallet without that check.
+    ///
+    /// Returned by [`crate::WalletStorage::scan_blocks`],
+    /// [`crate::WalletStorage::scan_blocks_to_tip`], and
+    /// [`crate::WalletStorage::recreate_with_account`], and by a
+    /// [`crate::WalletStorage::scan_blocks_to_state`] call that does not start at `birthday`.
+    /// The refused call changed nothing.
+    ///
+    /// Posture: [`FailurePosture::RequiresOperator`]; before ordinary sync, finish the
+    /// birthday with [`crate::WalletStorage::scan_blocks_to_state`] starting at `birthday`
+    /// from the verified prior block, or reset with
+    /// [`crate::CheckedBirthdayStorage::recreate_with_verified_birthday`].
+    #[error(
+        "verified birthday at height {birthday} is pending: before ordinary sync, scan from \
+         height {birthday} against a verified tree state to finish it"
+    )]
+    VerifiedBirthdayPending {
+        /// Height of the pending verified birthday, the first block the wallet must scan.
+        birthday: BlockHeight,
     },
 }
 

@@ -178,42 +178,6 @@ pub enum ChainSourceError {
         returned_height: BlockHeight,
     },
 
-    /// A verified tree state was requested at or above the trusted history anchor.
-    ///
-    /// A history proof covers only the blocks below its anchor. A wallet that keeps syncing
-    /// through a source with a fixed anchor cannot prove the live tip. Creation
-    /// and reset require an anchor strictly above the birthday.
-    ///
-    /// Posture is [`FailurePosture::NotRetryable`]. Choose a later independent
-    /// checkpoint for a historical scan, or a separate source to follow the tip.
-    #[error(
-        "trusted anchor at height {anchor_height} cannot prove the tree state at height {block_height}; use a trusted anchor above that height"
-    )]
-    HistoryAnchorNotAbove {
-        /// Height of the tree state the caller requested.
-        block_height: BlockHeight,
-        /// Height of the trusted anchor.
-        anchor_height: BlockHeight,
-    },
-
-    /// The chain source does not serve the trusted history anchor.
-    ///
-    /// The source's block at the anchor height has a different hash, or the source has not
-    /// reached that height. A different hash means the anchor is wrong or forged, or the
-    /// source follows another chain.
-    ///
-    /// Posture: [`FailurePosture::NotRetryable`]. Check the anchor against a source you
-    /// trust. If this source is still below the anchor height, retry after it passes it.
-    #[error(
-        "chain source does not serve the trusted anchor {anchor_hash} at height {anchor_height}: the anchor is wrong, the source follows another chain, or it has not reached that height"
-    )]
-    HistoryAnchorUnavailable {
-        /// Height of the trusted anchor.
-        anchor_height: BlockHeight,
-        /// Hash of the trusted anchor.
-        anchor_hash: BlockHash,
-    },
-
     /// Configuration mismatch between the source and the caller.
     ///
     /// Posture: [`FailurePosture::RequiresOperator`].
@@ -361,6 +325,42 @@ pub enum ChainSourceError {
     MalformedMempoolSnapshot {
         /// Contract violation.
         reason: String,
+    },
+
+    /// A verified tree state was requested at or above the trusted history anchor.
+    ///
+    /// A history proof covers only the blocks below its anchor. A wallet that keeps syncing
+    /// through a source with a fixed anchor cannot prove the live tip. Creation
+    /// and reset require an anchor strictly above the birthday.
+    ///
+    /// Posture is [`FailurePosture::NotRetryable`]. Choose a later independent
+    /// checkpoint for a historical scan, or a separate source to follow the tip.
+    #[error(
+        "trusted anchor at height {anchor_height} cannot prove the tree state at height {block_height}; use a trusted anchor above that height"
+    )]
+    HistoryAnchorNotAbove {
+        /// Height of the tree state the caller requested.
+        block_height: BlockHeight,
+        /// Height of the trusted anchor.
+        anchor_height: BlockHeight,
+    },
+
+    /// The chain source does not serve the trusted history anchor.
+    ///
+    /// The source's block at the anchor height has a different hash, or the source has not
+    /// reached that height. A different hash means the anchor is wrong or forged, or the
+    /// source follows another chain.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]. Check the anchor against a source you
+    /// trust. If this source is still below the anchor height, retry after it passes it.
+    #[error(
+        "chain source does not serve the trusted anchor {anchor_hash} at height {anchor_height}: the anchor is wrong, the source follows another chain, or it has not reached that height"
+    )]
+    HistoryAnchorUnavailable {
+        /// Height of the trusted anchor.
+        anchor_height: BlockHeight,
+        /// Hash of the trusted anchor.
+        anchor_hash: BlockHash,
     },
 }
 
