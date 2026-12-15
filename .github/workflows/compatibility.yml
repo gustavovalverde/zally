@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ZcashFoundation/zinder
-          ref: 3f198cdaf20dbd00f521bf97928df437dbb7f55a # ZcashFoundation/zinder#1307
+          ref: e2cd1dd73f5f53b5f2f11fcd893ca5be627c8f17 # ZcashFoundation/zinder#1344
           path: .tmp/zinder-sdk
           persist-credentials: false
       - &select-zinder-sdk

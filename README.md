@@ -90,10 +90,20 @@ for your chosen tag before using them in a deployed application.
 ### Verify the first wallet scan
 
 Enable `zinder-history-proofs` on `zally-wallet` and supply a checkpoint
-from an independent source. Its height must be above the birthday. Use
-`with_history_anchor` for account setup, back up the mnemonic, and call
-`scan_pending_birthday` before ordinary sync. A pending scan survives a
-restart, so it is safe to repeat that call on reopen.
+from an independent source. Choose a checkpoint above the birthday and a
+birthday after Heartwood. Decide which scan data the wallet should check.
+
+- `chain.clone().with_history_anchor(checkpoint)?` checks the tree states
+  around a scan. SQLite compares the scanned roots and sizes before committing.
+- `chain.clone().with_authenticated_scans(checkpoint)?` also checks each
+  shielded transaction's position, ID, nullifiers, commitments, ephemeral keys,
+  and ciphertext prefixes. This requires a Zinder store with full blocks and
+  light client proofs. Missing evidence stops the scan.
+
+Use the chosen source for account setup, back up the mnemonic, and call
+`wallet.scan_pending_birthday(&birthday_chain).await?` with that source.
+A pending birthday survives a restart. Recreate the source with the same
+verification choice on reopen. Ordinary sync still trusts its live endpoint.
 
 The [verified setup guide](docs/runbooks/live-test-setup.md#verified-tree-states)
 covers both RocksDB and PostgreSQL. Ordinary Zally sync needs additional

@@ -185,7 +185,14 @@ must already serve that block. For a single historical read, use
 `ZinderChainSource::verified_tree_state_at`. For a new or rebuilt wallet,
 use the same source for both steps.
 
-1. Pass the result of `chain.clone().with_history_anchor(checkpoint)?` to
+Choose `let birthday_chain = chain.clone().with_history_anchor(checkpoint)?;`
+to check the two tree states around a scan. To verify the shielded scan data
+too, use `let birthday_chain = chain.clone().with_authenticated_scans(checkpoint)?;`.
+Use the same choice whenever you reopen a wallet. The SQLite record preserves
+the pending birthday and its predecessor hash. It does not store the host's
+choice of verification mode.
+
+1. Pass `&birthday_chain` to
    `WalletBuilder::create`, `WalletBuilder::open_or_create_account`, or
    `Wallet::reset_to_birthday`. Account setup checks the tree state one block
    before the birthday and records the tree sizes.
@@ -226,6 +233,18 @@ Enable `zinder-history-proofs` on `zally-wallet` or `zally-chain`. The endpoint
 must advertise `chain.read.history_proof_v1`, `chain.read.tree_state_at_height_v2`,
 and `chain.read.visible_tip_pin_v1`. A Zinder reader advertises the history proof
 only when its canonical store was built with `storage.light_client_proofs`.
+
+Authenticated scans also require `chain.read.compact_block_range_v3` and
+`chain.read.compact_block_witnesses_v1`. The latter requires both
+`storage.full_blocks = true` and `storage.light_client_proofs = true` on
+RocksDB or PostgreSQL. Every range must start after Heartwood and end below
+the checkpoint. For a dense range the wallet can verify a shorter prefix
+and leave the rest queued. A failed check never switches to a weaker mode.
+
+This checks the fields that the wallet uses to find shielded notes and spends,
+including ciphertext prefixes and nullifiers. It excludes transparent history,
+fees, and full memos. The host still chooses a trusted checkpoint and the
+source of live updates. ZIP 221 does not independently prove absolute tree sizes.
 
 For account creation, the source also needs `chain.read.visible_tip_block_v1`.
 A `ChainIndex` reader can support account creation and the first queued scan
@@ -298,6 +317,10 @@ ZALLY_TEST_LIVE=1 \
     --profile=ci-live --run-ignored=only --no-tests=fail \
     -E 'test(account_starts_from_a_proven_birthday_tree_state)'
 ```
+
+To test the authenticated scan on the same endpoint, use
+`-E 'test(account_authenticates_the_birthday_block_before_scanning)'` in the
+wallet command above. It exercises account creation, reopen, scan, and reset.
 
 A pool with no commitments at the birthday has no root to compare. The test
 logs `proven_birthday_roots_empty` when no pool had one.

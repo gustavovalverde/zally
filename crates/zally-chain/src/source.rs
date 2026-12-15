@@ -428,6 +428,41 @@ pub type CompactBlockStream =
 pub type ChainEventEnvelopeStream =
     Pin<Box<dyn Stream<Item = Result<ChainEventEnvelope, ChainSourceError>> + Send>>;
 
+/// A compact range and both of its proven boundary states under one epoch.
+/// The source determines whether the block fields are also authenticated.
+pub struct AnchoredScan {
+    /// State immediately before the range.
+    pub prior: TreeStateArtifact,
+    /// Consecutive blocks in ascending order.
+    pub blocks: CompactBlockStream,
+    /// State the wallet must match before it commits the scan.
+    pub end: TreeStateArtifact,
+}
+
+pub(crate) async fn read_anchored_scan(
+    source: &(impl ChainSource + ?Sized),
+    chain_epoch: ChainEpoch,
+    range: BlockHeightRange,
+) -> Result<AnchoredScan, ChainSourceError> {
+    let Some(anchor) = source.history_anchor() else {
+        return Err(ChainSourceError::UnsupportedResponse {
+            response: "an anchored scan requires a trusted block",
+        });
+    };
+    if range.end_height() >= anchor.height {
+        return Err(ChainSourceError::HistoryAnchorNotAbove {
+            block_height: range.end_height(),
+            anchor_height: anchor.height,
+        });
+    }
+    let prior_height = BlockHeight::from(range.start_height().as_u32().saturating_sub(1));
+    let (prior, end) = source
+        .scan_boundary_states(chain_epoch, prior_height, range.end_height())
+        .await?;
+    let blocks = source.compact_blocks(chain_epoch, range).await?;
+    Ok(AnchoredScan { prior, blocks, end })
+}
+
 /// Chain-read plane.
 ///
 /// Testkit consumers use `zally_testkit::MockChainSource`. A `ZinderChainSource`
@@ -483,6 +518,17 @@ pub trait ChainSource: Send + Sync + 'static {
         let prior = self.tree_state_at(chain_epoch, prior_height).await?;
         let end = self.tree_state_at(chain_epoch, end_height).await?;
         Ok((prior, end))
+    }
+
+    /// Fetches both proven boundary states and the blocks between them.
+    /// A source with authenticated scans must reject missing or invalid evidence
+    /// before it yields a block. Other anchored sources check boundaries only.
+    async fn anchored_scan(
+        &self,
+        chain_epoch: ChainEpoch,
+        range: BlockHeightRange,
+    ) -> Result<AnchoredScan, ChainSourceError> {
+        read_anchored_scan(self, chain_epoch, range).await
     }
 
     /// Returns subtree roots for `pool` starting at `start_index`.

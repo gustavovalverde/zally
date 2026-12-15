@@ -2373,8 +2373,7 @@ impl Wallet {
         }
         let epoch = self.observe_chain_epoch(chain).await?;
         self.store_carried_send_steps().await?;
-        let (prior, end) = verified_scan_boundaries(chain, epoch, birthday, birthday).await?;
-        let blocks = fetch_compact_blocks(chain, epoch, birthday, birthday).await?;
+        let (prior, blocks, end) = fetch_anchored_scan(chain, epoch, birthday, birthday).await?;
         let timestamps = block_timestamp_index(&blocks);
         let request = ScanRequest::new(blocks, birthday, prior);
         let Some(scanned) = storage.scan_pending_birthday(request, end).await? else {
@@ -2404,10 +2403,12 @@ impl Wallet {
     ///
     /// Complete a pending verified birthday with [`Self::scan_pending_birthday`] first.
     /// With a [history anchor](ChainSource::history_anchor), the source proves both
-    /// boundary states together through [`ChainSource::scan_boundary_states`] under one
-    /// pin. Storage compares the scanned block, pool sizes,
-    /// and commitment roots with the end state before committing. An expired pin restarts only a
-    /// read that has not yet written the chunk.
+    /// boundary states through [`ChainSource::anchored_scan`] under one pin.
+    /// A source configured for authenticated scans also verifies the shielded
+    /// fields. If the range exceeds the verification budget, the wallet tries
+    /// a shorter prefix under the same pin. Storage checks the end block,
+    /// pool sizes, and commitment roots before committing. Pin expiry restarts
+    /// an attempt only before the wallet has written the chunk.
     ///
     /// Companion to [`Wallet::sync`] for draining a backlog: the queue holds every range
     /// between the frontier and the tip recorded by the preceding `sync`, so successive
@@ -2606,15 +2607,14 @@ impl Wallet {
             "sync cycle: scanning a suggested range chunk"
         );
 
-        let (from_state, target) =
-            read_scan_boundaries(chain, chain_epoch, scan_start, scan_end).await?;
-        let blocks = fetch_compact_blocks(chain, chain_epoch, scan_start, scan_end).await?;
+        let (from_state, blocks, target) =
+            fetch_queued_scan(chain, chain_epoch, scan_start, scan_end).await?;
         let block_count = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
         tracing::info!(
             target: "zally::sync",
             event = "wallet_sync_fetched",
             scanned_from = scan_start.as_u32(),
-            scan_end = scan_end.as_u32(),
+            scan_end = blocks.last().map(|block| block.height.as_u32()),
             block_count,
             "fetched compact blocks for scan"
         );
@@ -3108,13 +3108,29 @@ async fn fetch_compact_blocks(
     start_height: BlockHeight,
     end_height: BlockHeight,
 ) -> Result<Vec<CompactBlockArtifact>, WalletError> {
-    let range = BlockHeightRange::new(start_height, end_height).ok_or(WalletError::ChainSource(
+    let range = scan_range(start_height, end_height)?;
+    let stream = chain.compact_blocks(chain_epoch, range).await?;
+    collect_compact_blocks(stream, range).await
+}
+
+fn scan_range(
+    start_height: BlockHeight,
+    end_height: BlockHeight,
+) -> Result<BlockHeightRange, WalletError> {
+    BlockHeightRange::new(start_height, end_height).ok_or(WalletError::ChainSource(
         ChainSourceError::CompactBlockStreamOrder {
             expected_height: start_height,
             actual_height: Some(end_height),
         },
-    ))?;
-    let mut stream = chain.compact_blocks(chain_epoch, range).await?;
+    ))
+}
+
+async fn collect_compact_blocks(
+    mut stream: zally_chain::CompactBlockStream,
+    range: BlockHeightRange,
+) -> Result<Vec<CompactBlockArtifact>, WalletError> {
+    let start_height = range.start_height();
+    let end_height = range.end_height();
     let mut blocks = Vec::new();
     while let Some(stream_item) = stream.next().await {
         let block = stream_item?;
@@ -3212,15 +3228,16 @@ fn require_tree_state_height(
 /// A source with a history anchor proves the start and end states together. Both reads
 /// finish before any block is written, so a lost pin restarts the attempt and reads both
 /// again under a fresh epoch.
-async fn read_scan_boundaries(
+async fn fetch_queued_scan(
     chain: &dyn ChainSource,
     chain_epoch: zally_chain::ChainEpoch,
     scan_start: BlockHeight,
     scan_end: BlockHeight,
-) -> Result<(TreeStateArtifact, ScanTarget), WalletError> {
+) -> Result<(TreeStateArtifact, Vec<CompactBlockArtifact>, ScanTarget), WalletError> {
     let Some(anchor) = chain.history_anchor() else {
         let from_state = fetch_prior_chain_state(chain, chain_epoch, scan_start).await?;
-        return Ok((from_state, ScanTarget::QueuedRange(chain_epoch)));
+        let blocks = fetch_compact_blocks(chain, chain_epoch, scan_start, scan_end).await?;
+        return Ok((from_state, blocks, ScanTarget::QueuedRange(chain_epoch)));
     };
     if scan_end >= anchor.height {
         return Err(ChainSourceError::HistoryAnchorNotAbove {
@@ -3229,23 +3246,40 @@ async fn read_scan_boundaries(
         }
         .into());
     }
-    let (prior, end) = verified_scan_boundaries(chain, chain_epoch, scan_start, scan_end).await?;
-    Ok((prior, ScanTarget::VerifiedRange(end)))
+    let (prior, blocks, end) =
+        fetch_anchored_scan(chain, chain_epoch, scan_start, scan_end).await?;
+    Ok((prior, blocks, ScanTarget::VerifiedRange(end)))
 }
 
-async fn verified_scan_boundaries(
+async fn fetch_anchored_scan(
     chain: &dyn ChainSource,
     chain_epoch: zally_chain::ChainEpoch,
     scan_start: BlockHeight,
     scan_end: BlockHeight,
-) -> Result<(TreeStateArtifact, TreeStateArtifact), WalletError> {
+) -> Result<
+    (
+        TreeStateArtifact,
+        Vec<CompactBlockArtifact>,
+        TreeStateArtifact,
+    ),
+    WalletError,
+> {
     let prior_height = BlockHeight::from(scan_start.as_u32().saturating_sub(1));
-    let (from_state, end_state) = chain
-        .scan_boundary_states(chain_epoch, prior_height, scan_end)
-        .await?;
-    require_tree_state_height(&from_state, prior_height)?;
-    require_tree_state_height(&end_state, scan_end)?;
-    Ok((from_state, end_state))
+    let mut through = scan_end;
+    loop {
+        let range = scan_range(scan_start, through)?;
+        let scan = match chain.anchored_scan(chain_epoch, range).await {
+            Err(ChainSourceError::ScanRangeTooLarge) if through > scan_start => {
+                through = BlockHeight::from(u32::midpoint(scan_start.as_u32(), through.as_u32()));
+                continue;
+            }
+            response => response?,
+        };
+        require_tree_state_height(&scan.prior, prior_height)?;
+        require_tree_state_height(&scan.end, through)?;
+        let blocks = collect_compact_blocks(scan.blocks, range).await?;
+        return Ok((scan.prior, blocks, scan.end));
+    }
 }
 
 /// Refuses to scan without a proven end state when every state from `chain` must be proven.

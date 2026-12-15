@@ -362,6 +362,11 @@ pub enum ChainSourceError {
         /// Hash of the trusted anchor.
         anchor_hash: BlockHash,
     },
+
+    /// The requested scan exceeds a local byte budget. Request fewer blocks
+    /// from the same start height in the same epoch.
+    #[error("the scan exceeds the byte budget, request a shorter range")]
+    ScanRangeTooLarge,
 }
 
 impl ChainSourceError {
@@ -377,6 +382,7 @@ impl ChainSourceError {
             | Self::BlockHeightAboveVisibleTip { .. }
             | Self::ChainEventCursorInvalid
             | Self::MempoolCursorInvalid
+            | Self::ScanRangeTooLarge
             | Self::HistoryAnchorNotAbove { .. }
             | Self::HistoryAnchorUnavailable { .. } => FailurePosture::NotRetryable,
             Self::NetworkMismatch { .. }

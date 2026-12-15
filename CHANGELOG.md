@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Use `ZinderChainSource::with_authenticated_scans(checkpoint)` to check the
+shielded payment and spend data in each compact block before scanning it.
+The checkpoint must come from an independent source and sit above the scan
+range. The endpoint must retain full blocks and history proofs. A failed
+verification stops the scan without recording progress. Ordinary sync is
+unchanged.
+
 Zally uses the [development Zinder SDK](README.md#build-with-the-development-zinder-sdk)
 for native `ChainIndex` reads. The 0.41.0 release lacks history proofs.
 A Zinder endpoint must support native contract revision 20 or later. The chain source refuses an

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Accepted on 2026-05-16; amended on 2026-07-27; amended on 2026-08-03; amended on 2026-09-27; amended on 2026-11-10; amended on 2026-11-28; amended on 2026-12-14 |
+| Status | Accepted on 2026-05-16; amended on 2026-07-27; amended on 2026-08-03; amended on 2026-09-27; amended on 2026-11-10; amended on 2026-11-28; amended on 2026-12-14 and 2026-12-15 |
 | Product | Zally |
 | Domain | Chain-read error classification, wallet retry, circuit breaker |
 | Related | [zinder ADR-0013 source-failure recovery topology](https://github.com/gustavovalverde/zinder/blob/main/docs/adrs/0013-source-failure-recovery-topology.md); [Error vocabulary](../reference/error-vocabulary.md); [Public interfaces](../architecture/public-interfaces.md) |
@@ -43,6 +43,8 @@ Two of those five describe an expired source boundary rather than a failure: the
    The comparison is what makes the stamp safe, so it runs first. `scan_and_emit` calls `verify_tree_roots` immediately after `scan_blocks`, ahead of the event fan-out, which puts the wallet's only detector for a corrupt commitment tree on the near side of every read that can outlive the pin; it is also the last chain read a scan attempt makes; the transparent-UTXO refresh runs on its own cadence off the scan attempt entirely (ADR-0005 decision 7) and never contributes to this tail. A chunk whose comparison still outruns the pin surfaces as `WalletError::UnverifiedScanChunk`, classified on whatever stopped the comparison and carrying its blocks forward as progress, but earning no observation: the wallet holds state nothing has checked, and a divergence it never detected would otherwise read as fresh and route spends onto an anchor the network rejects. An ordinary zero-block run re-dates an observation only up to a height the driver already checked.
 
    With an opt-in verified birthday, storage records the birthday and the proven predecessor hash atomically with account creation or reset. The first checked scan must start there. Only `Wallet::scan_pending_birthday` can start this scan through the wallet API. A restart preserves the requirement. Ordinary sync, queued scans, transparent refresh, rewinds, and unchecked resets cannot change the pending predecessor. Only a successful checked scan clears the record, in the same transaction as the scan. Each setup attempt reads the birthday directly, so a retry cannot pick up a range that live sync queued. The transaction checks the record again before scanning so concurrent attempts can complete the birthday only once. A failed scan leaves the account available for a retry without regenerating the seed.
+
+   A caller can also require the Zinder source to authenticate the shielded compact fields before it hands a range to storage. The source must refuse missing evidence and invalid proofs. When the SDK reports `ScanRangeTooLarge`, the wallet halves the range, keeping the start, pin, and trusted checkpoint. It can commit that shorter prefix only after both boundaries and all its blocks pass verification. A single block that exceeds the budget stops the scan. Pin loss discards the entire attempt. The caller chooses this policy when constructing the source, including after a restart.
 
    A source with a caller-supplied history anchor serves a bounded historical scan. The wallet checks both boundary states under one pin before scanning. The Zinder adapter requests a single proof for both heights. This lets a lost pin restart the reads without advancing the scan queue. Storage checks the block, commitment roots, and tree sizes inside the scan transaction. The sizes must match the returned frontiers because ZIP 221 commits to roots without separately encoding the number of leaves. If a checked scan fails, the transaction rolls back. A fixed anchor cannot prove the visible tip, so a full sync refuses it before extending the queue. An unavailable or insufficient anchor parks the driver. Rewinding wallet state cannot repair a caller's checkpoint.
 
@@ -91,3 +93,5 @@ Two of those five describe an expired source boundary rather than a failure: the
 - 2026-12-14: `Restartable` also covers zinder's `RefreshMempoolSnapshot`, which an expired mempool snapshot page or mempool-event cursor carries; the caller restarts by reading a fresh mempool snapshot ([ADR-0012](0012-mempool-read-boundary.md)) (decision 1).
 
 - 2026-12-14. Required atomic verification of anchored scans, reserved the first scan for the pending birthday, and protected the verified predecessor across restarts and rewinds. History-anchor errors stay out of automatic recovery.
+
+- 2026-12-15. Defined the refusal and range reduction rules for authenticated shielded scans in decision 6.

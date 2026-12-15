@@ -103,6 +103,8 @@ pub struct ZinderChainSource {
     capabilities: Arc<tokio::sync::OnceCell<ZinderCapabilitySet>>,
     #[cfg(feature = "zinder-history-proofs")]
     history_anchor: Option<Arc<zinder_client::HistoryAnchor>>,
+    #[cfg(feature = "zinder-history-proofs")]
+    is_scan_authenticated: bool,
 }
 
 impl std::fmt::Debug for ZinderChainSource {
@@ -114,6 +116,8 @@ impl std::fmt::Debug for ZinderChainSource {
             "history_anchor",
             &self.history_anchor.as_ref().map(|anchor| anchor.block()),
         );
+        #[cfg(feature = "zinder-history-proofs")]
+        debug.field("is_scan_authenticated", &self.is_scan_authenticated);
         debug.finish_non_exhaustive()
     }
 }
@@ -144,6 +148,8 @@ impl ZinderChainSource {
             capabilities: Arc::new(tokio::sync::OnceCell::new()),
             #[cfg(feature = "zinder-history-proofs")]
             history_anchor: None,
+            #[cfg(feature = "zinder-history-proofs")]
+            is_scan_authenticated: false,
         }
     }
 
@@ -370,6 +376,73 @@ impl ZinderChainSource {
         })
     }
 
+    /// Authenticates every shielded compact scan under an independent checkpoint.
+    ///
+    /// Pass this source to account setup, the pending birthday scan, and queued
+    /// scans below the checkpoint. Recreate it with the same policy after a
+    /// restart. Each range checks both boundary states, every shielded field,
+    /// and every block identity before yielding any blocks. A missing capability
+    /// or failed check stops the scan. Transparent data and fees are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a network mismatch for a network without an activation schedule.
+    pub fn with_authenticated_scans(
+        self,
+        trusted_anchor: BlockId,
+    ) -> Result<Self, ChainSourceError> {
+        Ok(Self {
+            is_scan_authenticated: true,
+            ..self.with_history_anchor(trusted_anchor)?
+        })
+    }
+
+    async fn require_authenticated_scans(&self) -> Result<(), ChainSourceError> {
+        self.ensure_capabilities(&[
+            Capability::CompactBlockScan,
+            Capability::CompactBlockWitnesses,
+        ])
+        .await
+    }
+
+    async fn authenticated_scan(
+        &self,
+        chain_epoch: ChainEpoch,
+        range: BlockHeightRange,
+    ) -> Result<crate::AnchoredScan, ChainSourceError> {
+        let anchor =
+            self.history_anchor
+                .as_deref()
+                .ok_or(ChainSourceError::UnsupportedResponse {
+                    response: "an authenticated scan requires a trusted block",
+                })?;
+        let pin = self.pinned_epoch(chain_epoch)?;
+        Self::require_provable_height(anchor, range.end_height())?;
+        self.require_authenticated_scans().await?;
+        self.ensure_capabilities(&REQUIRED_ANCHORED_EPOCH_CAPABILITIES)
+            .await?;
+        let start = range.start_height().as_u32();
+        let heights = ZinderBlockHeightRange::inclusive(
+            ZinderBlockHeight::new(start),
+            ZinderBlockHeight::new(range.end_height().as_u32()),
+        );
+        let scan = self
+            .inner
+            .authenticated_scan(heights, anchor, Some(pin))
+            .await
+            .map_err(|error| Self::map_history_error(anchor.block(), error))?;
+        let (prior, blocks, end) = scan.into_parts();
+        let prior_height = BlockHeight::from(start.saturating_sub(1));
+        let prior = self.decode_verified_tree_state(anchor, prior_height, &prior)?;
+        let end = self.decode_verified_tree_state(anchor, range.end_height(), &end)?;
+        let blocks = futures_util::stream::iter(blocks).map(|block| decode_compact_block(&block));
+        Ok(crate::AnchoredScan {
+            prior,
+            blocks: Box::pin(blocks),
+            end,
+        })
+    }
+
     /// Returns the tree state at `block_height`, proven against a block the caller trusts.
     ///
     /// The one-off form of [`Self::with_history_anchor`]: it proves one state under the
@@ -489,6 +562,9 @@ impl ZinderChainSource {
         error: zinder_client::IndexerError,
     ) -> ChainSourceError {
         match error {
+            zinder_client::IndexerError::AuthenticatedScanTooLarge => {
+                ChainSourceError::ScanRangeTooLarge
+            }
             zinder_client::IndexerError::RemoteFailure {
                 reason: zinder_client::ErrorReason::HistoryAnchorUnavailable,
                 ..
@@ -564,6 +640,10 @@ impl ChainSource for ZinderChainSource {
 
     async fn current_epoch(&self) -> Result<ChainEpoch, ChainSourceError> {
         self.ensure_capabilities(self.epoch_capabilities()).await?;
+        #[cfg(feature = "zinder-history-proofs")]
+        if self.is_scan_authenticated {
+            self.require_authenticated_scans().await?;
+        }
         translate_chain_epoch(self.inner.current_epoch().await?, self.network)
     }
 
@@ -572,6 +652,13 @@ impl ChainSource for ZinderChainSource {
         chain_epoch: ChainEpoch,
         block_range: BlockHeightRange,
     ) -> Result<CompactBlockStream, ChainSourceError> {
+        #[cfg(feature = "zinder-history-proofs")]
+        if self.is_scan_authenticated {
+            return Ok(self
+                .authenticated_scan(chain_epoch, block_range)
+                .await?
+                .blocks);
+        }
         self.require_compact_range(block_range).await?;
         let epoch = self.pinned_epoch(chain_epoch)?;
         let zinder_range = ZinderBlockHeightRange::inclusive(
@@ -612,6 +699,18 @@ impl ChainSource for ZinderChainSource {
                 .await,
         )?;
         decode_tree_state(&artifact, block_height, self.network)
+    }
+
+    #[cfg(feature = "zinder-history-proofs")]
+    async fn anchored_scan(
+        &self,
+        chain_epoch: ChainEpoch,
+        range: BlockHeightRange,
+    ) -> Result<crate::AnchoredScan, ChainSourceError> {
+        if self.is_scan_authenticated {
+            return self.authenticated_scan(chain_epoch, range).await;
+        }
+        crate::source::read_anchored_scan(self, chain_epoch, range).await
     }
 
     async fn scan_boundary_states(
