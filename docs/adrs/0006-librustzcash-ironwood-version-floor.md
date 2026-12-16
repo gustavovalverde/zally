@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| Status | Accepted on 2026-07-04; amended on 2026-07-27, 2026-10-14, 2026-10-27, 2026-11-20, 2026-11-28, and 2026-12-13 |
+| Status | Accepted on 2026-07-04; amended on 2026-07-27, 2026-10-14, 2026-10-27, 2026-11-20, 2026-11-28, 2026-12-13, and 2026-12-16 |
 | Product | Zally |
 | Domain | librustzcash dependency versioning, source topology, NU7 network plumbing |
 | Related | [ADR-0001 Workspace crate boundaries](0001-workspace-crate-boundaries.md); [ADR-0001 Zinder-only ChainSource](0001-zinder-only-chain-source.md); [Public interfaces](../architecture/public-interfaces.md) |
@@ -25,7 +25,7 @@ The `0.11.0-pre.0` prereleases encoded unified viewing keys and unified addresse
 
 5. **PCZT support is a wire contract, not a crate-version label.** Zally parses PCZT v1 and v2 and serializes the minimal version capable of representing the transaction. Ironwood and transaction v6 require PCZT v2. `Capability::PcztV1AndV2` advertises the supported wire encodings without exposing the `pczt` crate release number as a product capability.
 
-6. **Zinder remains a separately pinned product dependency.** `zally-chain` uses a [development build](../../README.md#build-with-the-development-zinder-sdk) of `zinder-client`, `zinder-proto`, and `zinder-core` for the native `ChainIndex`. The checkout still declares 0.41.0, but the published 0.41.0 crates lack history proofs. The client requires Rust 1.100 and a server at native contract revision 20 or later. Zinder resolves its own librustzcash generation (`zcash_protocol 0.12.0` and its cohort) beside the wallet's. No Zinder type crosses into a wallet, storage, or PCZT interface: the adapter translates every value through Zally domain types and bytes. The two generations share `incrementalmerkletree 0.9.2`. Hosts that pass a `ChainIndex` handle to `from_chain_index` must use Zally's version of `zinder-client`. The wallet, storage, and PCZT interfaces use librustzcash types. The dependency policy allows only registry sources.
+6. **Zinder remains a separately pinned product dependency.** `zally-chain` uses the 0.42.0 releases of `zinder-client`, `zinder-proto`, and `zinder-core` from crates.io for the native `ChainIndex`. The client requires Rust 1.100 and a server at native contract revision 20 or later. Zinder resolves its own librustzcash generation (`zcash_protocol 0.12.0` and its cohort) beside the wallet's. The adapter translates Zinder types into Zally domain types and bytes before passing them to the wallet, storage, and PCZT interfaces. The two generations share `incrementalmerkletree 0.9.2`. Hosts that pass a `ChainIndex` handle to `from_chain_index` must use Zally's version of `zinder-client`. The wallet, storage, and PCZT interfaces use librustzcash types. The dependency policy allows only registry sources.
 
 7. **Network activation remains explicit.** Regtest controls NU7 through Zally's local network parameters. Testnet and Mainnet follow upstream `TestNetwork` and `MainNetwork`, where NU7 activates at heights 4,465,026 and 3,543,405. Zally never defines an activation height of its own. Consensus branch, transaction version, and the default expiry delta (40 blocks before NU7, 120 from NU7) come from the selected cohort.
 
@@ -82,3 +82,4 @@ The `0.11.0-pre.0` prereleases encoded unified viewing keys and unified addresse
 - 2026-12-13: Added the RUSTSEC-2026-0459 exception for Zally 0.3.0 and the locked `libsqlite3-sys` 0.35.0, expiring at 2027-01-13 00:00 UTC or the first workspace version change. It replaces the release-preparation exception that ended when the v0.3.0 tag was created.
 - 2026-12-13: Adopted Zinder's development SDK for anchored tree states. The SDK raises the server floor to contract revision 20 and brings its own librustzcash generation beside the wallet's. Advanced `incrementalmerkletree` to 0.9.2, the release both generations accept.
 - 2026-12-14: A PCZT's input lock now lasts until its expiry height when that is later than the proposal's 100-block window. A zero expiry keeps the inputs reserved until release.
+- 2026-12-16. Pinned all three Zinder crates to 0.42.0, the first published SDK with history proofs. Local builds and CI use the same registry packages.

@@ -9,12 +9,11 @@ range. The endpoint must retain full blocks and history proofs. A failed
 verification stops the scan without recording progress. Ordinary sync is
 unchanged.
 
-Zally uses the [development Zinder SDK](README.md#build-with-the-development-zinder-sdk)
-for native `ChainIndex` reads. The 0.41.0 release lacks history proofs.
+Zally uses the Zinder 0.42.0 SDK from crates.io for native `ChainIndex` reads.
 A Zinder endpoint must support native contract revision 20 or later. The chain source refuses an
 older endpoint before its first sync read. Hosts that pass their own handle to
 `ZinderChainSource::from_chain_index` or `ZinderSubmitter::from_chain_index`
-now pass an `Arc<dyn zinder_client::ChainIndex>` from the same SDK checkout.
+now pass an `Arc<dyn zinder_client::ChainIndex>` from `zinder-client = "=0.42.0"`.
 Hosts that connect with
 `ZinderChainSource::connect_remote` need no code change.
 
