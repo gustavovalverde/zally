@@ -39,7 +39,7 @@ use zally_chain::{
     ShieldedPool, Submitter, SubtreeIndex,
 };
 use zally_core::{BlockHash, BlockHeight, CompactBlockArtifact, Network, TreeStateArtifact};
-use zally_storage::{ChainTips, ScanRequest, StorageError};
+use zally_storage::{ChainTips, CheckedBirthdayStorage, ScanRequest, ScanResult, StorageError};
 use zcash_client_backend::data_api::scanning::ScanPriority;
 
 use crate::error::WalletError;
@@ -75,25 +75,18 @@ struct ScanContext {
     blocks: Vec<CompactBlockArtifact>,
     scanned_from: BlockHeight,
     target_height: BlockHeight,
-    block_count: u64,
 }
 
 /// How one scan step's blocks relate to the recorded chain tip.
-#[derive(Clone, Copy)]
 enum ScanTarget {
     /// A range the scan queue suggested against a tip already recorded.
     QueuedRange(zally_chain::ChainEpoch),
+    /// A queued range from a source with a history anchor. Storage commits it only if it
+    /// ends at this proven state.
+    VerifiedRange(TreeStateArtifact),
     /// The blocks between a caught-up wallet's scanned frontier and the epoch's visible tip,
     /// recorded as the new tip in the same storage step as their scan.
     TipExtension(zally_chain::ChainEpoch),
-}
-
-impl ScanTarget {
-    const fn chain_epoch(self) -> zally_chain::ChainEpoch {
-        match self {
-            Self::QueuedRange(chain_epoch) | Self::TipExtension(chain_epoch) => chain_epoch,
-        }
-    }
 }
 
 /// Summary of a `Wallet::sync` run.
@@ -1808,6 +1801,10 @@ fn repair_for(error: &WalletError) -> SyncRepair {
             | StorageError::BlockingTaskFailed { .. },
         )
         | WalletError::TreeRootsDiverged { .. } => SyncRepair::Rewind,
+        WalletError::ChainSource(
+            ChainSourceError::HistoryAnchorNotAbove { .. }
+            | ChainSourceError::HistoryAnchorUnavailable { .. },
+        ) => SyncRepair::Park,
         other => match other.posture() {
             FailurePosture::Retryable | FailurePosture::Restartable => SyncRepair::Retry,
             FailurePosture::RequiresOperator => SyncRepair::Park,
@@ -2296,6 +2293,9 @@ impl Wallet {
     /// Records the current chain tip, then advances the wallet by one bounded scan step
     /// toward the pinned epoch's visible tip.
     ///
+    /// A fixed history anchor cannot prove the tip that contains it. For the first
+    /// scan after creating or resetting an anchored wallet, use [`Self::scan_pending_birthday`].
+    ///
     /// Recording the tip is what plans work: it queues the ranges between the wallet's
     /// scanned frontier and the chain, and it sets the tip that transaction expiry heights
     /// are computed against. The step then primes commitment-tree subtree roots and scans
@@ -2327,8 +2327,87 @@ impl Wallet {
             .await
     }
 
+    /// Installs the proven birthday frontiers and checks the first block in one transaction.
+    ///
+    /// Call this after account setup and on restart, before starting live sync.
+    /// Use a source with a trusted [history anchor](ChainSource::history_anchor)
+    /// above the birthday. A failed check leaves the birthday pending.
+    ///
+    /// Returns `Some` for the scan that completed setup. `None` means no verified
+    /// birthday was pending and makes no claim about earlier scans. In particular,
+    /// calling this on a wallet created without an anchor does not verify its history.
+    pub async fn scan_pending_birthday(
+        &self,
+        chain: &dyn ChainSource,
+    ) -> Result<Option<SyncOutcome>, WalletError> {
+        let Some(storage) = self.inner.storage.checked_birthdays() else {
+            return Ok(None);
+        };
+        if storage.pending_verified_birthday().await?.is_none() {
+            return Ok(None);
+        }
+        self.run_scan_attempt("sync.scan_pending_birthday", chain, || {
+            self.scan_birthday_attempt(chain, storage)
+        })
+        .await
+    }
+
+    async fn scan_birthday_attempt(
+        &self,
+        chain: &dyn ChainSource,
+        storage: &dyn CheckedBirthdayStorage,
+    ) -> Result<Option<SyncOutcome>, WalletError> {
+        // Another caller may have completed setup and queued live work during backoff.
+        let Some(birthday) = storage.pending_verified_birthday().await? else {
+            return Ok(None);
+        };
+        let Some(anchor) = chain.history_anchor() else {
+            return Err(StorageError::VerifiedBirthdayPending { birthday }.into());
+        };
+        if birthday >= anchor.height {
+            return Err(ChainSourceError::HistoryAnchorNotAbove {
+                block_height: birthday,
+                anchor_height: anchor.height,
+            }
+            .into());
+        }
+        let epoch = self.observe_chain_epoch(chain).await?;
+        self.store_carried_send_steps().await?;
+        let (prior, end) = verified_scan_boundaries(chain, epoch, birthday, birthday).await?;
+        let blocks = fetch_compact_blocks(chain, epoch, birthday, birthday).await?;
+        let timestamps = block_timestamp_index(&blocks);
+        let request = ScanRequest::new(blocks, birthday, prior);
+        let Some(scanned) = storage.scan_pending_birthday(request, end).await? else {
+            return Ok(None);
+        };
+        self.emit_scanned_range(birthday, epoch.visible_tip().height, scanned, timestamps)
+            .await
+            .map(Some)
+    }
+
+    async fn pending_verified_birthday(&self) -> Result<Option<BlockHeight>, StorageError> {
+        match self.inner.storage.checked_birthdays() {
+            Some(storage) => storage.pending_verified_birthday().await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn require_birthday_complete(&self) -> Result<(), StorageError> {
+        if let Some(birthday) = self.pending_verified_birthday().await? {
+            return Err(StorageError::VerifiedBirthdayPending { birthday });
+        }
+        Ok(())
+    }
+
     /// Advances the wallet by one bounded scan step through work the scan queue already
     /// holds, leaving the recorded chain tip alone.
+    ///
+    /// Complete a pending verified birthday with [`Self::scan_pending_birthday`] first.
+    /// With a [history anchor](ChainSource::history_anchor), the source proves both
+    /// boundary states together through [`ChainSource::scan_boundary_states`] under one
+    /// pin. Storage compares the scanned block, pool sizes,
+    /// and commitment roots with the end state before committing. An expired pin restarts only a
+    /// read that has not yet written the chunk.
     ///
     /// Companion to [`Wallet::sync`] for draining a backlog: the queue holds every range
     /// between the frontier and the tip recorded by the preceding `sync`, so successive
@@ -2355,15 +2434,15 @@ impl Wallet {
     /// One attempt is one unit of breaker accounting: splitting the chain-tip read into its
     /// own guarded call would record a success for every attempt whose scan then failed,
     /// and the failure streak would never reach the threshold.
-    async fn run_scan_attempt<F, Fut>(
+    async fn run_scan_attempt<T, F, Fut>(
         &self,
         operation_label: &'static str,
         chain: &dyn ChainSource,
         attempt: F,
-    ) -> Result<SyncOutcome, WalletError>
+    ) -> Result<T, WalletError>
     where
         F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<SyncOutcome, WalletError>>,
+        Fut: std::future::Future<Output = Result<T, WalletError>>,
     {
         let outcome = with_breaker_and_retry(
             &self.inner.circuit_breaker,
@@ -2379,6 +2458,15 @@ impl Wallet {
 
     async fn sync_inner(&self, chain: &dyn ChainSource) -> Result<SyncOutcome, WalletError> {
         let chain_epoch = self.pin_chain_epoch(chain).await?;
+        // A fixed anchor cannot prove the source's own tip. Refuse before
+        // recording that tip, which would extend the birthday scan queue.
+        if let Some(anchor) = chain.history_anchor() {
+            return Err(ChainSourceError::HistoryAnchorNotAbove {
+                block_height: chain_epoch.visible_tip().height,
+                anchor_height: anchor.height,
+            }
+            .into());
+        }
         if let Some(outcome) = self.scan_tip_extension(chain, chain_epoch).await? {
             return Ok(outcome);
         }
@@ -2417,8 +2505,7 @@ impl Wallet {
         {
             return Ok(None);
         }
-        let scan_blind_sends = self.inner.storage.store_carried_send_steps().await?;
-        *self.inner.scan_blind_sends.lock() = Some(scan_blind_sends.into_iter().collect());
+        self.store_carried_send_steps().await?;
         let scan_start = BlockHeight::from(scanned_height.as_u32().saturating_add(1));
         self.publish_event(WalletEvent::ScanProgress {
             scanned_height: scan_start,
@@ -2436,14 +2523,12 @@ impl Wallet {
         );
         let from_state = fetch_prior_chain_state(chain, chain_epoch, scan_start).await?;
         let blocks = fetch_compact_blocks(chain, chain_epoch, scan_start, visible_tip).await?;
-        let block_count = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
         let outcome = self
             .scan_and_emit(
                 ScanContext {
                     blocks,
                     scanned_from: scan_start,
                     target_height: visible_tip,
-                    block_count,
                 },
                 from_state,
                 chain,
@@ -2461,9 +2546,16 @@ impl Wallet {
         self.scan_one_range(chain, chain_epoch).await
     }
 
-    /// Pins one source epoch, failing closed when the source serves another network, and
-    /// records its visible tip as the source's latest.
+    /// Only the checked birthday scan may pin a source before setup completes.
     pub(crate) async fn pin_chain_epoch(
+        &self,
+        chain: &dyn ChainSource,
+    ) -> Result<zally_chain::ChainEpoch, WalletError> {
+        self.require_birthday_complete().await?;
+        self.observe_chain_epoch(chain).await
+    }
+
+    async fn observe_chain_epoch(
         &self,
         chain: &dyn ChainSource,
     ) -> Result<zally_chain::ChainEpoch, WalletError> {
@@ -2473,9 +2565,16 @@ impl Wallet {
                 requested: chain.network(),
             });
         }
-        let chain_epoch = chain.current_epoch().await?;
+        let chain_epoch = read_chain_epoch(chain).await?;
         self.record_source_visible_tip(chain_epoch.visible_tip().height);
         Ok(chain_epoch)
+    }
+
+    // Scanning before the carried steps are stored could miss an outgoing payment.
+    async fn store_carried_send_steps(&self) -> Result<(), WalletError> {
+        let scan_blind_sends = self.inner.storage.store_carried_send_steps().await?;
+        *self.inner.scan_blind_sends.lock() = Some(scan_blind_sends.into_iter().collect());
+        Ok(())
     }
 
     async fn scan_one_range(
@@ -2485,10 +2584,7 @@ impl Wallet {
     ) -> Result<SyncOutcome, WalletError> {
         let visible_tip = chain_epoch.visible_tip().height;
         let settled_tip = chain_epoch.settled_tip().height;
-        // A scan that runs before the carried steps are stored could pass a payment it cannot
-        // recognize, so a failure here fails the attempt instead of scanning blind.
-        let scan_blind_sends = self.inner.storage.store_carried_send_steps().await?;
-        *self.inner.scan_blind_sends.lock() = Some(scan_blind_sends.into_iter().collect());
+        self.store_carried_send_steps().await?;
         let Some((scan_start, scan_end, priority)) = self
             .plan_scan_range(chain, chain_epoch, visible_tip)
             .await?
@@ -2510,7 +2606,8 @@ impl Wallet {
             "sync cycle: scanning a suggested range chunk"
         );
 
-        let from_state = fetch_prior_chain_state(chain, chain_epoch, scan_start).await?;
+        let (from_state, target) =
+            read_scan_boundaries(chain, chain_epoch, scan_start, scan_end).await?;
         let blocks = fetch_compact_blocks(chain, chain_epoch, scan_start, scan_end).await?;
         let block_count = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
         tracing::info!(
@@ -2526,11 +2623,10 @@ impl Wallet {
                 blocks,
                 scanned_from: scan_start,
                 target_height: visible_tip,
-                block_count,
             },
             from_state,
             chain,
-            ScanTarget::QueuedRange(chain_epoch),
+            target,
         )
         .await
     }
@@ -2547,8 +2643,9 @@ impl Wallet {
         chain_epoch: zally_chain::ChainEpoch,
         visible_tip: BlockHeight,
     ) -> Result<Option<(BlockHeight, BlockHeight, &'static str)>, WalletError> {
-        if let Some(range) = self.next_scan_range(visible_tip).await? {
-            return Ok(Some(range));
+        let next = self.next_scan_range(visible_tip).await?;
+        if next.is_some() || chain.history_anchor().is_some() {
+            return Ok(next);
         }
         let fully_scanned = self.inner.storage.fully_scanned_height().await?;
         if fully_scanned.is_none_or(|h| visible_tip.as_u32() > h.as_u32()) {
@@ -2691,29 +2788,21 @@ impl Wallet {
             blocks,
             scanned_from,
             target_height,
-            block_count,
         } = context;
         let timestamps_by_height = block_timestamp_index(&blocks);
-        let chain_epoch = target.chain_epoch();
-        let outcome = self
-            .scan_into_storage(ScanRequest::new(blocks, scanned_from, from_state), target)
-            .await?;
-
-        // The only detector for a corrupt tree runs ahead of every read that can outlive the
-        // epoch pin.
-        if let Some(diverged_height) = self
-            .verify_tree_roots(chain, chain_epoch, outcome.scanned_to_height)
+        let request = ScanRequest::new(blocks, scanned_from, from_state);
+        let outcome = self.scan_into_storage(chain, request, target).await?;
+        self.emit_scanned_range(scanned_from, target_height, outcome, timestamps_by_height)
             .await
-            .map_err(|error| WalletError::UnverifiedScanChunk {
-                scanned_to: outcome.scanned_to_height,
-                source: Box::new(error),
-            })?
-        {
-            return Err(WalletError::TreeRootsDiverged {
-                height: diverged_height,
-            });
-        }
+    }
 
+    async fn emit_scanned_range(
+        &self,
+        scanned_from: BlockHeight,
+        target_height: BlockHeight,
+        outcome: ScanResult,
+        timestamps_by_height: HashMap<u32, u64>,
+    ) -> Result<SyncOutcome, WalletError> {
         let newly_confirmed = self
             .inner
             .storage
@@ -2760,30 +2849,59 @@ impl Wallet {
         Ok(SyncOutcome {
             scanned_from_height: scanned_from,
             scanned_to_height: outcome.scanned_to_height,
-            block_count,
+            block_count: outcome.block_count,
             completed_at_ms: current_unix_ms(),
         })
     }
 
     async fn scan_into_storage(
         &self,
+        chain: &dyn ChainSource,
         request: ScanRequest,
         target: ScanTarget,
     ) -> Result<zally_storage::ScanResult, WalletError> {
-        let scanned = match target {
-            ScanTarget::QueuedRange(_) => self.inner.storage.scan_blocks(request).await?,
+        let (chain_epoch, outcome) = match target {
+            ScanTarget::VerifiedRange(end_state) => {
+                return Ok(self
+                    .inner
+                    .storage
+                    .scan_blocks_to_state(request, end_state)
+                    .await?);
+            }
+            ScanTarget::QueuedRange(chain_epoch) => {
+                refuse_unproven_scan(chain, &request)?;
+                (chain_epoch, self.inner.storage.scan_blocks(request).await?)
+            }
             ScanTarget::TipExtension(chain_epoch) => {
+                refuse_unproven_scan(chain, &request)?;
                 let chain_tips = ChainTips {
                     visible: chain_epoch.visible_tip().height,
                     settled: chain_epoch.settled_tip().height,
                 };
-                self.inner
+                let outcome = self
+                    .inner
                     .storage
                     .scan_blocks_to_tip(chain_tips, request)
-                    .await?
+                    .await?;
+                (chain_epoch, outcome)
             }
         };
-        Ok(scanned)
+        // The only detector for a corrupt tree runs ahead of every read that can outlive the
+        // epoch pin.
+        if let Some(diverged_height) = self
+            .verify_tree_roots(chain, chain_epoch, outcome.scanned_to_height)
+            .await
+            .map_err(|error| WalletError::UnverifiedScanChunk {
+                scanned_to: outcome.scanned_to_height,
+                source: Box::new(error),
+            })?
+        {
+            return Err(WalletError::TreeRootsDiverged {
+                height: diverged_height,
+            });
+        }
+
+        Ok(outcome)
     }
 
     async fn verify_persisted_tip(
@@ -3072,15 +3190,96 @@ pub(crate) async fn chain_state_at(
     height: BlockHeight,
 ) -> Result<TreeStateArtifact, WalletError> {
     let tree_state = chain.tree_state_at(chain_epoch, height).await?;
-    if tree_state.height != height {
-        return Err(WalletError::ChainSource(
-            ChainSourceError::TreeStateAnchorHeightMismatch {
-                requested_height: height,
-                returned_height: tree_state.height,
-            },
-        ));
-    }
+    require_tree_state_height(&tree_state, height)?;
     Ok(tree_state)
+}
+
+fn require_tree_state_height(
+    tree_state: &TreeStateArtifact,
+    height: BlockHeight,
+) -> Result<(), ChainSourceError> {
+    if tree_state.height != height {
+        return Err(ChainSourceError::TreeStateAnchorHeightMismatch {
+            requested_height: height,
+            returned_height: tree_state.height,
+        });
+    }
+    Ok(())
+}
+
+/// Reads the state a queued range starts from and how storage must commit it.
+///
+/// A source with a history anchor proves the start and end states together. Both reads
+/// finish before any block is written, so a lost pin restarts the attempt and reads both
+/// again under a fresh epoch.
+async fn read_scan_boundaries(
+    chain: &dyn ChainSource,
+    chain_epoch: zally_chain::ChainEpoch,
+    scan_start: BlockHeight,
+    scan_end: BlockHeight,
+) -> Result<(TreeStateArtifact, ScanTarget), WalletError> {
+    let Some(anchor) = chain.history_anchor() else {
+        let from_state = fetch_prior_chain_state(chain, chain_epoch, scan_start).await?;
+        return Ok((from_state, ScanTarget::QueuedRange(chain_epoch)));
+    };
+    if scan_end >= anchor.height {
+        return Err(ChainSourceError::HistoryAnchorNotAbove {
+            block_height: scan_end,
+            anchor_height: anchor.height,
+        }
+        .into());
+    }
+    let (prior, end) = verified_scan_boundaries(chain, chain_epoch, scan_start, scan_end).await?;
+    Ok((prior, ScanTarget::VerifiedRange(end)))
+}
+
+async fn verified_scan_boundaries(
+    chain: &dyn ChainSource,
+    chain_epoch: zally_chain::ChainEpoch,
+    scan_start: BlockHeight,
+    scan_end: BlockHeight,
+) -> Result<(TreeStateArtifact, TreeStateArtifact), WalletError> {
+    let prior_height = BlockHeight::from(scan_start.as_u32().saturating_sub(1));
+    let (from_state, end_state) = chain
+        .scan_boundary_states(chain_epoch, prior_height, scan_end)
+        .await?;
+    require_tree_state_height(&from_state, prior_height)?;
+    require_tree_state_height(&end_state, scan_end)?;
+    Ok((from_state, end_state))
+}
+
+/// Refuses to scan without a proven end state when every state from `chain` must be proven.
+fn refuse_unproven_scan(
+    chain: &dyn ChainSource,
+    request: &ScanRequest,
+) -> Result<(), ChainSourceError> {
+    if let Some(anchor) = chain.history_anchor() {
+        return Err(ChainSourceError::HistoryAnchorNotAbove {
+            block_height: request
+                .blocks
+                .last()
+                .map_or(request.from_height, |block| block.height),
+            anchor_height: anchor.height,
+        });
+    }
+    Ok(())
+}
+
+/// Reject an unavailable anchor even when the visible tip leaves the scan queue empty.
+pub(crate) async fn read_chain_epoch(
+    chain: &dyn ChainSource,
+) -> Result<zally_chain::ChainEpoch, ChainSourceError> {
+    let epoch = chain.current_epoch().await?;
+    let tip = epoch.visible_tip();
+    if let Some(anchor) = chain.history_anchor()
+        && (tip.height < anchor.height || (tip.height == anchor.height && tip.hash != anchor.hash))
+    {
+        return Err(ChainSourceError::HistoryAnchorUnavailable {
+            anchor_height: anchor.height,
+            anchor_hash: anchor.hash,
+        });
+    }
+    Ok(epoch)
 }
 
 /// Fetches the `ChainState` anchor immediately below `at_height`.
@@ -3724,6 +3923,27 @@ mod tests {
             Some(1),
             "the caught-up run re-dates a height the wallet has checked"
         );
+    }
+
+    #[test]
+    fn changing_trusted_anchors_never_rewinds_the_wallet() {
+        let anchor_height = BlockHeight::from(10);
+        let errors = [
+            ChainSourceError::HistoryAnchorNotAbove {
+                block_height: anchor_height,
+                anchor_height,
+            },
+            ChainSourceError::HistoryAnchorUnavailable {
+                anchor_height,
+                anchor_hash: BlockHash::from_bytes([7; 32]),
+            },
+        ];
+        for error in errors {
+            assert_eq!(
+                repair_for(&WalletError::ChainSource(error)),
+                SyncRepair::Park
+            );
+        }
     }
 
     #[test]

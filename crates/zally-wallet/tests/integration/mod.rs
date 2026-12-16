@@ -16,6 +16,7 @@ mod ironwood_note_fixtures;
 )]
 mod reorg_fixtures;
 
+mod anchored_scan_reads_both_boundaries_together;
 mod capabilities_reports;
 mod circuit_breaker_opens_after_threshold;
 mod create_refuses_storage_with_an_account;

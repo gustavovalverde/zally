@@ -68,8 +68,8 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `BlockHeightBelowFloor` | `not_retryable` | Requested height is below the source's earliest available block. |
 | `BlockHeightAboveVisibleTip` | `not_retryable` | Requested height is above the epoch's visible tip; acquire a new `ChainEpoch`. |
 | `NetworkMismatch` | `requires_operator` | The source serves a different network than the caller asked for. |
-| `CapabilitiesUnavailable` | `requires_operator` | The endpoint does not advertise every capability the call requires: those of event-driven native sync, or the mempool snapshot or mempool-event capability of a `MempoolSource` read. |
-| `ContractRevisionUnsupported` | `requires_operator` | The endpoint contract revision is older than the linked `zinder-client` requires (revision 8 for `zinder-client` 0.29.0). |
+| `CapabilitiesUnavailable` | `requires_operator` | The endpoint does not advertise every capability the read needs: native sync needs the full sync set, and a proven tree state needs history proofs, tree states, and visible-tip pins. Mempool reads require the corresponding snapshot or event capability. |
+| `ContractRevisionUnsupported` | `requires_operator` | The endpoint contract revision is older than the linked `zinder-client` requires (revision 20 for `zinder-client` 0.40.1). |
 | `ChainEpochPinUnavailable` | `restartable` | The pinned epoch expired; restart the wallet sync against a fresh epoch. |
 | `ChainEventCursorExpired` | `restartable` | Reconcile the wallet against a fresh epoch, then subscribe from the earliest retained event. |
 | `ChainEventCursorInvalid` | `not_retryable` | The source did not issue the resume cursor; discard it and subscribe from the earliest retained event. |
@@ -79,12 +79,14 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `MalformedCompactBlock` | `requires_operator` | The source returned bytes that did not decode; investigate the upstream version. |
 | `CompactBlockStreamOrder` | `requires_operator` | A compact-block range was incomplete, duplicated, or out of order. |
 | `TreeStateAnchorHeightMismatch` | `requires_operator` | A tree-state artifact did not match the exact requested anchor height. |
+| `HistoryAnchorNotAbove` | `not_retryable` | The requested height reached the trusted block. Use a checkpoint strictly above the birthday or the last block of a queued scan. A fixed checkpoint cannot prove the live tip. |
+| `HistoryAnchorUnavailable` | `not_retryable` | The source does not serve the trusted history anchor: the anchor is wrong, the source follows another chain, or it has not reached the anchor height. Check the anchor against a source you trust. If this source is still below the anchor height, retry after it passes it. |
 | `MalformedSubtreeRootPage` | `requires_operator` | A subtree-root page exceeded its requested count or violated index or height ordering. |
 | `MalformedTransparentUtxoSet` | `requires_operator` | A UTXO set contained a future-height output, duplicate outpoint, or receiver mismatch. |
 | `MalformedMempoolSnapshot` | `requires_operator` | The endpoint rejected a malformed snapshot response, or a page carried more transactions than requested, changed its event start within one walk, returned an empty or unchanged continuation cursor, continued without transactions, or named a source tip other than its epoch's visible tip. |
 | `BlockingTaskFailed` | `retryable` | A `spawn_blocking` task panicked or was cancelled. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root query path on this chain source. |
-| `Indexer(IndexerError)` | Mirrors `IndexerError::retry_policy` | Lossless pass-through of a `zinder-client` error. |
+| `Indexer(IndexerError)` | Mirrors `IndexerError::retry_policy` | Lossless pass-through of a `zinder-client` error. A history proof or tree state that fails verification (`HistoryVerificationFailed`, `TreeStateVerificationFailed`) is `requires_operator`. |
 | `OperationUnsupported` | `requires_operator` | The source does not implement the named `ChainSource` method, such as `mined_transaction`; use a source that does. |
 | `TransactionBytesUnavailable` | `requires_operator` | The source holds the transaction in a canonical block but keeps no bytes for it. A Zinder deployment keeps them only when its ingest `raw_blob_policy` retains transactions. |
 | `MalformedTransaction` | `requires_operator` | The source served bytes that are not exactly the requested transaction; `source` is the `TransactionParseError`. |
@@ -151,6 +153,10 @@ Carried by `WalletError::MempoolTransactionUnverified`. No variant carries trans
 | `FinalizedPcztConflict` | `not_retryable` | A transaction ID is already bound to different finalized PCZT bytes. |
 | `PcztLockOwnerMissing` | `not_retryable` | A PCZT supplied for abandonment was not created by this Zally storage and lacks its owner-scoped recovery token. |
 | `PcztLockOwnerMalformed` | `not_retryable` | A PCZT carries a Zally lock-owner field that is not exactly 32 bytes. |
+| `ScanArtifactInvalid` | `not_retryable` | The scan inputs are malformed or the blocks are out of sequence. Inspect `field` before retrying. |
+| `ScanStateMismatch` | `requires_operator` | The scan disagrees with the recorded predecessor, the proven block, a pool root, or a frontier's tree size. The range stays queued. Check the source and trusted anchor. If a reorg replaced the recorded predecessor, follow [verified birthday recovery](../runbooks/live-test-setup.md#verified-tree-states). |
+| `ScanToStateUnsupported` | `requires_operator` | The store cannot complete a checked birthday. Use SQLite or implement `CheckedBirthdayStorage` and `WalletStorage::scan_blocks_to_state`. |
+| `VerifiedBirthdayPending` | `requires_operator` | Call `wallet.scan_pending_birthday(&birthday_chain).await?` using an independently trusted anchor above the birthday before syncing, scanning the queue, refreshing transparent UTXOs, or rewinding. Reopening the wallet preserves this requirement. |
 | `ChainReorgDetected` | `retryable` | The source block history diverged from persisted wallet state and needs rollback. |
 | `TransparentOutputNotRecognized` | `not_retryable` | A chain source returned a transparent output script Zally cannot map. |
 | `TransparentOutputValueOutOfRange` | `not_retryable` | A chain source returned a transparent output value outside the zatoshis range. |

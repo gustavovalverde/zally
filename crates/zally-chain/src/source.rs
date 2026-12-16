@@ -438,6 +438,13 @@ pub trait ChainSource: Send + Sync + 'static {
     /// Network this chain source is bound to.
     fn network(&self) -> Network;
 
+    /// Returns the caller's trusted block when every tree state from this
+    /// source must be proven under it. A scan must finish below that block
+    /// and match the proven end state before committing.
+    fn history_anchor(&self) -> Option<BlockId> {
+        None
+    }
+
     /// Acquires one immutable chain epoch. Every artifact read in a sync attempt receives
     /// this value so visible and settled tips cannot drift across source epochs.
     async fn current_epoch(&self) -> Result<ChainEpoch, ChainSourceError>;
@@ -455,6 +462,28 @@ pub trait ChainSource: Send + Sync + 'static {
         chain_epoch: ChainEpoch,
         block_height: BlockHeight,
     ) -> Result<TreeStateArtifact, ChainSourceError>;
+
+    /// Returns the tree states at `prior_height` and `end_height`, in that order: the
+    /// state a scan chunk starts from and the state it must end at.
+    ///
+    /// A wallet reads both boundaries through this call only from a source with a
+    /// [history anchor](Self::history_anchor), so the source can prove them together. The
+    /// default reads each distinct height once through [`Self::tree_state_at`] under
+    /// `chain_epoch`. Equal heights return the same state twice.
+    async fn scan_boundary_states(
+        &self,
+        chain_epoch: ChainEpoch,
+        prior_height: BlockHeight,
+        end_height: BlockHeight,
+    ) -> Result<(TreeStateArtifact, TreeStateArtifact), ChainSourceError> {
+        if prior_height == end_height {
+            let state = self.tree_state_at(chain_epoch, prior_height).await?;
+            return Ok((state.clone(), state));
+        }
+        let prior = self.tree_state_at(chain_epoch, prior_height).await?;
+        let end = self.tree_state_at(chain_epoch, end_height).await?;
+        Ok((prior, end))
+    }
 
     /// Returns subtree roots for `pool` starting at `start_index`.
     async fn subtree_roots(

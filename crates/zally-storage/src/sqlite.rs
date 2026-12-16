@@ -42,8 +42,8 @@ use zcash_client_backend::data_api::wallet::{
     },
 };
 use zcash_client_backend::data_api::{
-    Account, AccountBirthday, AccountPurpose, AccountSource, MaxSpendMode, OutputLockStore,
-    TargetValue, WalletCommitmentTrees, WalletRead, WalletWrite,
+    Account, AccountBirthday, AccountPurpose, AccountSource, BlockMetadata, MaxSpendMode,
+    OutputLockStore, TargetValue, WalletCommitmentTrees, WalletRead, WalletWrite,
 };
 use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, standard};
 use zcash_client_backend::proto::compact_formats::{
@@ -71,7 +71,7 @@ use zcash_transparent::address::{Script, TransparentAddress};
 use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
 
 use crate::error::StorageError;
-use crate::wallet::{ChainTips, WalletStorage};
+use crate::wallet::{ChainTips, CheckedBirthdayStorage, WalletStorage};
 use crate::zip218::check_zip218_limits;
 use crate::{
     AccountKind, ProposalRejectionKind, TransactionHistoryAnchor, TransactionHistoryContinuation,
@@ -79,6 +79,9 @@ use crate::{
 };
 
 mod pczt_account_binding;
+mod verified_birthday;
+
+use verified_birthday::{PendingVerifiedBirthday, require_birthday_complete};
 
 type StorageClock = SystemClock;
 type StorageOsRng = rand::rand_core::UnwrapErr<SysRng>;
@@ -447,7 +450,7 @@ impl Sqlite {
         &self,
         account_key: AccountKey,
         ufvk_identity: Option<AccountId>,
-        prior_chain_state: ChainState,
+        anchor: AccountAnchor,
     ) -> Result<AccountId, StorageError> {
         self.dispatch(move |state, options| {
             if let Some(requested_id) = ufvk_identity {
@@ -460,7 +463,7 @@ impl Sqlite {
                 WalletDbState::Opened { writer_lock, .. } => writer_lock,
                 WalletDbState::NotOpened => lock_database_writer(&options.db_path)?,
             };
-            let rebuilt = rebuild_database_with_ledger(options, &account_key, prior_chain_state);
+            let rebuilt = rebuild_database_with_ledger(options, &account_key, anchor);
             match open_wallet_db(options) {
                 Ok((db, ledger)) => {
                     *state = WalletDbState::Opened {
@@ -493,6 +496,31 @@ impl Sqlite {
             WalletDbState::Opened { db, ledger, .. } => work(db.as_ref(), ledger.as_ref()),
         })
         .await
+    }
+
+    async fn create_account_at(
+        &self,
+        seed: &SeedMaterial,
+        anchor: AccountAnchor,
+    ) -> Result<AccountId, StorageError> {
+        let network = self.options.network;
+        let account_name = self.options.account_name.clone();
+        let account_key = AccountKey::Seed(SecretVec::new(seed.expose_secret().to_vec()));
+
+        self.with_db_mut(move |db| {
+            create_account_on(db, network, &account_name, &account_key, anchor)
+        })
+        .await
+    }
+
+    async fn rebuild_with_account(
+        &self,
+        seed: &SeedMaterial,
+        anchor: AccountAnchor,
+    ) -> Result<AccountId, StorageError> {
+        let account_key = AccountKey::Seed(SecretVec::new(seed.expose_secret().to_vec()));
+
+        self.recreate_with(account_key, None, anchor).await
     }
 }
 
@@ -651,6 +679,11 @@ const LEDGER_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS ext_zally_idempotenc
              CREATE TABLE IF NOT EXISTS ext_zally_scan_blind_sends (\
                  tx_id_bytes BLOB PRIMARY KEY NOT NULL,\
                  recorded_at_ms INTEGER NOT NULL\
+             ); \
+             CREATE TABLE IF NOT EXISTS ext_zally_pending_verified_birthday (\
+                 id INTEGER PRIMARY KEY CHECK (id = 0),\
+                 birthday_height INTEGER NOT NULL,\
+                 prior_block_hash BLOB NOT NULL\
              );";
 
 fn open_extension_ledger(
@@ -1069,6 +1102,8 @@ fn fill_missing_pending_pczt_account(
 /// `ext_zally_chain_tips` is absent on purpose: chain tips are derived state that the next
 /// sync records again against the rebuilt scan queue. So is `ext_zally_scan_blind_sends`: the
 /// rebuilt wallet rescans from its birthday and judges each carried send's coverage afresh.
+/// So is `ext_zally_pending_verified_birthday`: a pending birthday belongs to the account it
+/// was created with, and only a verified rebuild records one for the rebuilt account.
 const LEDGER_TABLES_KEPT_ACROSS_REBUILD: [&str; 8] = [
     "ext_zally_idempotency",
     "ext_zally_finalized_pczts",
@@ -1181,11 +1216,21 @@ fn remove_database_sidecars(db_path: &Path) -> Result<(), StorageError> {
 /// The live file stays untouched until the replacement is complete, so a failure or crash
 /// before the swap leaves the prior wallet and its ledger as they were. The caller closes
 /// every connection to the live file first.
+///
+/// An unverified rebuild refuses to discard a live file whose verified birthday is still
+/// pending, since the rebuilt wallet would accept unchecked scans.
 fn rebuild_database_with_ledger(
     options: &SqliteOptions,
     account_key: &AccountKey,
-    prior_chain_state: ChainState,
+    anchor: AccountAnchor,
 ) -> Result<AccountId, StorageError> {
+    if anchor.pending_birthday.is_none()
+        && let Some(pending) = PendingVerifiedBirthday::find_at(&options.db_path)?
+    {
+        return Err(StorageError::VerifiedBirthdayPending {
+            birthday: pending.birthday(),
+        });
+    }
     let rebuild_path = sibling_path(&options.db_path, REBUILD_FILE_SUFFIX);
     remove_database_file(&rebuild_path)?;
     remove_database_sidecars(&rebuild_path)?;
@@ -1203,7 +1248,7 @@ fn rebuild_database_with_ledger(
             options.network,
             &options.account_name,
             account_key,
-            prior_chain_state,
+            anchor,
         )?;
         if let Some(high_index) = prior_ephemeral_high_index {
             reserve_prior_ephemeral_addresses(&mut db, options.network, account_id, high_index)?;
@@ -1740,15 +1785,8 @@ impl WalletStorage for Sqlite {
         seed: &SeedMaterial,
         prior_chain_state: TreeStateArtifact,
     ) -> Result<AccountId, StorageError> {
-        let network = self.options.network;
-        let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
-        let account_name = self.options.account_name.clone();
-        let account_key = AccountKey::Seed(SecretVec::new(seed.expose_secret().to_vec()));
-
-        self.with_db_mut(move |db| {
-            create_account_on(db, network, &account_name, &account_key, prior_chain_state)
-        })
-        .await
+        let anchor = AccountAnchor::unchecked(prior_chain_state, self.options.network)?;
+        self.create_account_at(seed, anchor).await
     }
 
     async fn recreate_with_account(
@@ -1756,10 +1794,8 @@ impl WalletStorage for Sqlite {
         seed: &SeedMaterial,
         prior_chain_state: TreeStateArtifact,
     ) -> Result<AccountId, StorageError> {
-        let prior_chain_state = tree_state_to_upstream(prior_chain_state, self.options.network)?;
-        let account_key = AccountKey::Seed(SecretVec::new(seed.expose_secret().to_vec()));
-        self.recreate_with(account_key, None, prior_chain_state)
-            .await
+        let anchor = AccountAnchor::unchecked(prior_chain_state, self.options.network)?;
+        self.rebuild_with_account(seed, anchor).await
     }
 
     async fn find_account_for_seed(
@@ -1781,12 +1817,12 @@ impl WalletStorage for Sqlite {
     ) -> Result<AccountId, StorageError> {
         let network = self.options.network;
         ensure_storage_network(network, ufvk.network())?;
-        let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
+        let anchor = AccountAnchor::unchecked(prior_chain_state, network)?;
         let account_name = self.options.account_name.clone();
         let account_key = AccountKey::Ufvk(Box::new(ufvk.as_unified_full_viewing_key().clone()));
 
         self.with_db_mut(move |db| {
-            create_account_on(db, network, &account_name, &account_key, prior_chain_state)
+            create_account_on(db, network, &account_name, &account_key, anchor)
         })
         .await
     }
@@ -1806,15 +1842,11 @@ impl WalletStorage for Sqlite {
     ) -> Result<AccountId, StorageError> {
         let network = self.options.network;
         ensure_storage_network(network, ufvk.network())?;
-        let prior_chain_state = tree_state_to_upstream(prior_chain_state, network)?;
+        let anchor = AccountAnchor::unchecked(prior_chain_state, network)?;
         let key = ufvk.as_unified_full_viewing_key().clone();
         let requested_id = account_id_from_ufvk(network, &key)?;
-        self.recreate_with(
-            AccountKey::Ufvk(Box::new(key)),
-            Some(requested_id),
-            prior_chain_state,
-        )
-        .await
+        self.recreate_with(AccountKey::Ufvk(Box::new(key)), Some(requested_id), anchor)
+            .await
     }
 
     async fn get_account_ufvk(&self, account_id: AccountId) -> Result<Ufvk, StorageError> {
@@ -1974,13 +2006,20 @@ impl WalletStorage for Sqlite {
         .await
     }
 
+    fn checked_birthdays(&self) -> Option<&dyn CheckedBirthdayStorage> {
+        Some(self)
+    }
+
     async fn scan_blocks(
         &self,
         request: crate::wallet::ScanRequest,
     ) -> Result<crate::wallet::ScanResult, StorageError> {
         let scan = PreparedScan::new(request, self.options.network)?;
-        self.with_db_mut_and_ledger(move |db, ledger| scan.run(db, ledger))
-            .await
+        self.with_db_mut_and_ledger(move |db, ledger| {
+            require_birthday_complete(ledger)?;
+            scan.run(db, ledger)
+        })
+        .await
     }
 
     async fn scan_blocks_to_tip(
@@ -1991,9 +2030,34 @@ impl WalletStorage for Sqlite {
         validate_chain_tips(chain_tips)?;
         let scan = PreparedScan::new(request, self.options.network)?;
         self.with_db_mut_and_ledger(move |db, ledger| {
+            require_birthday_complete(ledger)?;
             update_upstream_chain_tip(db, chain_tips.visible)?;
             upsert_chain_tips(ledger, chain_tips)?;
             scan.run(db, ledger)
+        })
+        .await
+    }
+
+    async fn scan_blocks_to_state(
+        &self,
+        request: crate::wallet::ScanRequest,
+        expected: TreeStateArtifact,
+    ) -> Result<crate::wallet::ScanResult, StorageError> {
+        let from_height = request.from_height;
+        let from_block_hash = request.from_state.block_hash;
+        let scan = StateCheckedScan::new(request, expected, self.options.network)?;
+        self.with_db_mut_and_ledger(move |db, ledger| {
+            let scanned =
+                db.transactionally_with_extension(
+                    |wdb, ext| match PendingVerifiedBirthday::find_in(ext)? {
+                        Some(pending) => {
+                            pending.scan(ext, from_height, from_block_hash, || scan.run(wdb))
+                        }
+                        None => scan.run(wdb),
+                    },
+                )?;
+            restore_pending_pczt_locks(db, ledger)?;
+            Ok(scanned)
         })
         .await
     }
@@ -2088,6 +2152,7 @@ impl WalletStorage for Sqlite {
         let network = self.options.network;
         let chain_state = tree_state_to_upstream(chain_state, network)?;
         self.with_db_mut_and_ledger(move |db, ledger| {
+            require_birthday_complete(ledger)?;
             let target = chain_state.block_height();
             let first_reverted = BlockHeight::from(u32::from(target).saturating_add(1));
             let highest = BlockHeight::from(u32::MAX);
@@ -2312,39 +2377,10 @@ impl WalletStorage for Sqlite {
     async fn commitment_tree_roots(
         &self,
     ) -> Result<crate::wallet::CommitmentTreeRoots, StorageError> {
-        self.with_db_mut(move |db| {
-            // Depth 0 anchors each root at the latest checkpoint; a root over all nodes
-            // would include backfilled subtree caps that commit leaves beyond the scanned
-            // frontier.
-            let sapling = db
-                .with_sapling_tree_mut(|tree| checkpoint_root_of_scanned_leaves(tree))
-                .map_err(|err| StorageError::SqliteFailed {
-                    reason: format!("sapling checkpoint_root_of_scanned_leaves failed: {err}"),
-                    posture: FailurePosture::NotRetryable,
-                })?
-                .map(|node| node.to_bytes());
-            let orchard = db
-                .with_orchard_tree_mut(|tree| checkpoint_root_of_scanned_leaves(tree))
-                .map_err(|err| StorageError::SqliteFailed {
-                    reason: format!("orchard checkpoint_root_of_scanned_leaves failed: {err}"),
-                    posture: FailurePosture::NotRetryable,
-                })?
-                .map(|node| node.to_bytes());
-            let ironwood = db
-                .with_ironwood_tree_mut(|tree| checkpoint_root_of_scanned_leaves(tree))
-                .map_err(|err| StorageError::SqliteFailed {
-                    reason: format!("ironwood checkpoint_root_of_scanned_leaves failed: {err}"),
-                    posture: FailurePosture::NotRetryable,
-                })?
-                .flatten()
-                .map(|node| node.to_bytes());
-            Ok(crate::wallet::CommitmentTreeRoots {
-                sapling,
-                orchard,
-                ironwood,
-            })
-        })
-        .await
+        // A root over all nodes would include backfilled subtree caps that commit leaves
+        // beyond the scanned frontier.
+        self.with_db_mut(move |db| scanned_roots(db, RootAt::LatestCheckpoint))
+            .await
     }
 
     async fn tree_state_roots(
@@ -5743,26 +5779,78 @@ where
     }
 }
 
-/// Computes the tree root at the latest retained checkpoint, or `None` when that checkpoint
-/// commits zero leaves.
-///
-/// A zero-leaf checkpoint (max leaf position `None`) proves the pool has nothing scanned
-/// into it, so its root is the constant empty root and carries no evidence about scan
-/// correctness; reporting `None` lets root verification skip the pool. Leaf presence is the
-/// discriminator (not comparison against the canonical empty root), so a real tree can
-/// never be misclassified. A missing checkpoint also reports `None`.
-fn checkpoint_root_of_scanned_leaves<H, C, S, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+#[derive(Clone, Copy)]
+enum RootAt<'a> {
+    LatestCheckpoint,
+    ScannedBlock(&'a BlockMetadata),
+}
+
+fn scanned_roots<DbT>(
+    db: &mut DbT,
+    at: RootAt<'_>,
+) -> Result<crate::wallet::CommitmentTreeRoots, StorageError>
+where
+    DbT: WalletCommitmentTrees,
+    DbT::Error: std::fmt::Display,
+{
+    fn root_failed<E: std::fmt::Display>(pool: &'static str) -> impl FnOnce(E) -> StorageError {
+        move |err| StorageError::SqliteFailed {
+            reason: format!("{pool} scanned root lookup failed: {err}"),
+            posture: FailurePosture::NotRetryable,
+        }
+    }
+    let sapling = db
+        .with_sapling_tree_mut(|tree| {
+            root_of_scanned_leaves(tree, at, BlockMetadata::sapling_tree_size)
+        })
+        .map_err(root_failed("sapling"))?
+        .map(|node| node.to_bytes());
+    let orchard = db
+        .with_orchard_tree_mut(|tree| {
+            root_of_scanned_leaves(tree, at, BlockMetadata::orchard_tree_size)
+        })
+        .map_err(root_failed("orchard"))?
+        .map(|node| node.to_bytes());
+    let ironwood = db
+        .with_ironwood_tree_mut(|tree| {
+            root_of_scanned_leaves(tree, at, BlockMetadata::ironwood_tree_size)
+        })
+        .map_err(root_failed("ironwood"))?
+        .flatten()
+        .map(|node| node.to_bytes());
+    Ok(crate::wallet::CommitmentTreeRoots {
+        sapling,
+        orchard,
+        ironwood,
+    })
+}
+
+fn root_of_scanned_leaves<H, S, const DEPTH: u8, const SHARD_HEIGHT: u8>(
     tree: &ShardTree<S, DEPTH, SHARD_HEIGHT>,
+    at: RootAt<'_>,
+    pool_size: fn(&BlockMetadata) -> Option<u32>,
 ) -> Result<Option<H>, ShardTreeError<S::Error>>
 where
     H: incrementalmerkletree::Hashable + Clone + PartialEq,
-    C: Clone + std::fmt::Debug + Ord,
-    S: ShardStore<H = H, CheckpointId = C>,
+    S: ShardStore<H = H, CheckpointId = zcash_protocol::consensus::BlockHeight>,
 {
-    match tree.max_leaf_position(Some(0)) {
-        Ok(Some(_)) => tree.root_at_checkpoint_depth(Some(0)),
-        Ok(None) | Err(ShardTreeError::Query(QueryError::CheckpointPruned)) => Ok(None),
-        Err(err) => Err(err),
+    match at {
+        RootAt::LatestCheckpoint => match tree.max_leaf_position(Some(0)) {
+            Ok(Some(_)) => tree.root_at_checkpoint_depth(Some(0)),
+            Ok(None) | Err(ShardTreeError::Query(QueryError::CheckpointPruned)) => Ok(None),
+            Err(err) => Err(err),
+        },
+        // Blocks without commitments can lack a checkpoint. Read the exact
+        // prefix without reintroducing a checkpoint below the pruning floor.
+        RootAt::ScannedBlock(block) => match pool_size(block) {
+            Some(size) if size > 0 => tree
+                .root(
+                    ShardTree::<S, DEPTH, SHARD_HEIGHT>::root_addr(),
+                    incrementalmerkletree::Position::from(u64::from(size)),
+                )
+                .map(Some),
+            _ => Ok(None),
+        },
     }
 }
 
@@ -5973,7 +6061,31 @@ fn ensure_storage_network(storage: Network, requested: Network) -> Result<(), St
     }
 }
 
-/// Imports the wallet's single account, anchored at `prior_chain_state`.
+/// The state a new account is anchored at, and the pending birthday a verified anchor records.
+struct AccountAnchor {
+    prior_chain_state: ChainState,
+    pending_birthday: Option<PendingVerifiedBirthday>,
+}
+
+impl AccountAnchor {
+    fn unchecked(prior: TreeStateArtifact, network: Network) -> Result<Self, StorageError> {
+        Ok(Self {
+            prior_chain_state: tree_state_to_upstream(prior, network)?,
+            pending_birthday: None,
+        })
+    }
+
+    fn verified(prior: TreeStateArtifact, network: Network) -> Result<Self, StorageError> {
+        let pending_birthday = PendingVerifiedBirthday::after(&prior)?;
+        Ok(Self {
+            prior_chain_state: tree_state_to_upstream(prior, network)?,
+            pending_birthday: Some(pending_birthday),
+        })
+    }
+}
+
+/// Imports the wallet's single account at `anchor`, and records its pending verified birthday
+/// when it has one, in one transaction.
 ///
 /// Returns the account's deterministic [`AccountId`]. Shared by the create and rebuild paths
 /// so each creates the account identically. Refuses a database that already holds an
@@ -5988,7 +6100,7 @@ fn create_account_on(
     network: Network,
     account_name: &str,
     account_key: &AccountKey,
-    prior_chain_state: ChainState,
+    anchor: AccountAnchor,
 ) -> Result<AccountId, StorageError> {
     let has_account = !db
         .get_account_ids()
@@ -5997,36 +6109,45 @@ fn create_account_on(
     if has_account {
         return Err(StorageError::AccountAlreadyExists);
     }
+    let AccountAnchor {
+        prior_chain_state,
+        pending_birthday,
+    } = anchor;
     let birthday_height = prior_chain_state.block_height() + 1;
     let account_birthday = AccountBirthday::from_parts(prior_chain_state, None);
-    let account = match account_key {
-        AccountKey::Seed(secret) => {
-            let (account, _usk) = db
-                .import_account_hd(
+    db.transactionally_with_extension(|wdb, ext| {
+        let account = match account_key {
+            AccountKey::Seed(secret) => {
+                let (account, _usk) = wdb
+                    .import_account_hd(
+                        account_name,
+                        secret,
+                        zip32::AccountId::ZERO,
+                        &account_birthday,
+                        None,
+                    )
+                    .map_err(|e| map_sqlite_error(&e))?;
+                account
+            }
+            AccountKey::Ufvk(ufvk) => {
+                account_id_from_ufvk(network, ufvk)?;
+                wdb.import_account_ufvk(
                     account_name,
-                    secret,
-                    zip32::AccountId::ZERO,
+                    ufvk,
                     &account_birthday,
+                    AccountPurpose::Spending { derivation: None },
                     None,
                 )
-                .map_err(|e| map_sqlite_error(&e))?;
-            account
+                .map_err(|e| map_sqlite_error(&e))?
+            }
+        };
+        wdb.update_chain_tip(birthday_height)
+            .map_err(|e| map_sqlite_error(&e))?;
+        if let Some(pending_birthday) = &pending_birthday {
+            pending_birthday.record(ext)?;
         }
-        AccountKey::Ufvk(ufvk) => {
-            account_id_from_ufvk(network, ufvk)?;
-            db.import_account_ufvk(
-                account_name,
-                ufvk,
-                &account_birthday,
-                AccountPurpose::Spending { derivation: None },
-                None,
-            )
-            .map_err(|e| map_sqlite_error(&e))?
-        }
-    };
-    db.update_chain_tip(birthday_height)
-        .map_err(|e| map_sqlite_error(&e))?;
-    deterministic_account_id(network, &account)
+        deterministic_account_id(network, &account)
+    })
 }
 
 /// Refuses a UFVK rebuild of a database whose account is another identity or was derived
@@ -7306,7 +7427,6 @@ struct PreparedScan {
     from_height: zcash_protocol::consensus::BlockHeight,
     from_state: ChainState,
     source: InMemoryBlockSource,
-    block_count: u64,
     limit: usize,
 }
 
@@ -7327,7 +7447,6 @@ impl PreparedScan {
                 ),
             });
         }
-        let block_count = u64::try_from(request.blocks.len()).unwrap_or(u64::MAX);
         let limit = request.blocks.len().max(1);
         let blocks = request
             .blocks
@@ -7339,56 +7458,65 @@ impl PreparedScan {
             from_height: request.from_height.into(),
             from_state: tree_state_to_upstream(request.from_state, network)?,
             source: InMemoryBlockSource { blocks },
-            block_count,
             limit,
         })
     }
 
-    /// The scanner snapshots the transparent receivers at the start of a pass. Repeat
-    /// only when the expanded window includes another recipient paid in these blocks.
-    /// Each repeat therefore covers at least one previously unknown recipient.
     fn run(
         self,
         db: &mut Db,
         ledger: &rusqlite::Connection,
     ) -> Result<crate::wallet::ScanResult, StorageError> {
-        let summary = db.transactionally(|wdb| {
-            let mut known_receivers = self
-                .source
-                .has_transparent_outputs()
-                .then(|| list_transparent_receiver_addresses(wdb))
-                .transpose()?;
-            let mut batch_recipients = None;
-            loop {
-                let summary = zcash_client_backend::data_api::chain::scan_cached_blocks(
-                    &self.params,
-                    &self.source,
-                    wdb,
-                    self.from_height,
-                    &self.from_state,
-                    self.limit,
-                )
-                .map_err(|err| map_scan_error(&err))?;
-                let Some(known) = known_receivers.as_mut() else {
-                    return Ok::<_, StorageError>(summary);
-                };
-                let receivers = list_transparent_receiver_addresses(wdb)?;
-                let has_another_recipient = receivers.difference(known).any(|receiver| {
-                    batch_recipients
-                        .get_or_insert_with(|| self.source.list_transparent_recipients())
-                        .contains(receiver)
-                });
-                if !has_another_recipient {
-                    return Ok(summary);
-                }
-                known.extend(receivers);
-            }
-        })?;
+        let scanned = db.transactionally(|wdb| self.run_in_transaction(wdb))?;
         restore_pending_pczt_locks(db, ledger)?;
-        let scanned_to_u32 = u32::from(summary.scanned_range().end.saturating_sub(1));
+        Ok(scanned)
+    }
+
+    /// The scanner snapshots the transparent receivers at the start of a pass. Repeat
+    /// only when the expanded window includes another recipient paid in these blocks.
+    /// Each repeat therefore covers at least one previously unknown recipient.
+    fn run_in_transaction<DbT>(
+        self,
+        wdb: &mut DbT,
+    ) -> Result<crate::wallet::ScanResult, StorageError>
+    where
+        DbT: WalletWrite + WalletRead<Error = SqliteClientError, AccountId = AccountUuid>,
+    {
+        let mut known_receivers = self
+            .source
+            .has_transparent_outputs()
+            .then(|| list_transparent_receiver_addresses(wdb))
+            .transpose()?;
+        let mut batch_recipients = None;
+        let summary = loop {
+            let summary = zcash_client_backend::data_api::chain::scan_cached_blocks(
+                &self.params,
+                &self.source,
+                wdb,
+                self.from_height,
+                &self.from_state,
+                self.limit,
+            )
+            .map_err(|err| map_scan_error(&err))?;
+            let Some(known) = known_receivers.as_mut() else {
+                break summary;
+            };
+            let receivers = list_transparent_receiver_addresses(wdb)?;
+            let has_another_recipient = receivers.difference(known).any(|receiver| {
+                batch_recipients
+                    .get_or_insert_with(|| self.source.list_transparent_recipients())
+                    .contains(receiver)
+            });
+            if !has_another_recipient {
+                break summary;
+            }
+            known.extend(receivers);
+        };
+        let range = summary.scanned_range();
+        let end = u32::from(range.end);
         Ok(crate::wallet::ScanResult {
-            scanned_to_height: BlockHeight::from(scanned_to_u32),
-            block_count: self.block_count,
+            scanned_to_height: BlockHeight::from(end.saturating_sub(1)),
+            block_count: u64::from(end.saturating_sub(u32::from(range.start))),
         })
     }
 }
@@ -7400,6 +7528,233 @@ fn list_transparent_receiver_addresses(
         .get_transparent_receiver_accounts()
         .map(|receivers| receivers.into_keys().collect())
         .map_err(|err| map_sqlite_error(&err))
+}
+
+/// A prepared scan whose result the wallet keeps only if it ends at a caller-verified tree
+/// state.
+struct StateCheckedScan {
+    scan: PreparedScan,
+    expected: ChainState,
+}
+
+impl StateCheckedScan {
+    fn new(
+        request: crate::wallet::ScanRequest,
+        expected: TreeStateArtifact,
+        network: Network,
+    ) -> Result<Self, StorageError> {
+        check_blocks_span_states(&request, &expected)?;
+        Ok(Self {
+            expected: tree_state_to_upstream(expected, network)?,
+            scan: PreparedScan::new(request, network)?,
+        })
+    }
+
+    /// Scans into `db`, then checks the block and note commitment tree roots the wallet holds
+    /// at the expected height. Runs inside one storage transaction, so a failed check
+    /// discards the scan.
+    fn run<DbT>(self, db: &mut DbT) -> Result<crate::wallet::ScanResult, StorageError>
+    where
+        DbT: WalletWrite
+            + WalletRead<Error = SqliteClientError, AccountId = AccountUuid>
+            + WalletCommitmentTrees,
+        <DbT as WalletCommitmentTrees>::Error: std::fmt::Display,
+    {
+        let start = u32::from(self.scan.from_height);
+        let scanned = self.scan.run_in_transaction(db)?;
+        let height = self.expected.block_height();
+        let end = BlockHeight::from(u32::from(height));
+        if scanned.scanned_to_height != end
+            || scanned.block_count != u64::from(end.as_u32().saturating_sub(start)) + 1
+        {
+            return Err(StorageError::ScanStateMismatch {
+                height: end,
+                field: "expected.height",
+                reason: format!("scan did not cover the full range {start} through {end}"),
+            });
+        }
+        let expected_hash = self.expected.block_hash();
+        let metadata = db
+            .block_metadata(height)
+            .map_err(|err| map_sqlite_error(&err))?
+            .filter(|metadata| metadata.block_hash() == expected_hash)
+            .ok_or_else(|| StorageError::ScanStateMismatch {
+                height: end,
+                field: "expected.block_hash",
+                reason: format!("the wallet holds no block {expected_hash} at height {height}"),
+            })?;
+        check_tree_sizes(&metadata, &self.expected)?;
+        let wallet_roots = scanned_roots(db, RootAt::ScannedBlock(&metadata))?;
+        check_roots_match_state(wallet_roots, &self.expected)?;
+        Ok(scanned)
+    }
+}
+
+/// Checks that `request.blocks` runs from the block after `request.from_state` to the block
+/// `expected` describes.
+fn check_blocks_span_states(
+    request: &crate::wallet::ScanRequest,
+    expected: &TreeStateArtifact,
+) -> Result<(), StorageError> {
+    let Some(last) = request.blocks.last() else {
+        return Err(StorageError::ScanArtifactInvalid {
+            field: "scan_request.blocks",
+            reason: "a scan checked against a tree state needs at least one block".to_owned(),
+        });
+    };
+    let mut next = Some(request.from_height.as_u32());
+    let mut parent = request.from_state.block_hash;
+    for block in &request.blocks {
+        if next != Some(block.height.as_u32()) {
+            return Err(StorageError::ScanArtifactInvalid {
+                field: "scan_request.blocks.height",
+                reason: format!(
+                    "height {} breaks the contiguous range starting at {}",
+                    block.height, request.from_height
+                ),
+            });
+        }
+        if block.previous_block_hash != parent {
+            return Err(StorageError::ScanArtifactInvalid {
+                field: "scan_request.blocks.previous_block_hash",
+                reason: format!("block {} does not extend its predecessor", block.height),
+            });
+        }
+        next = block.height.as_u32().checked_add(1);
+        parent = block.block_hash;
+    }
+    let mismatch = if last.height != expected.height {
+        Some((
+            "expected.height",
+            format!(
+                "last block height {} differs from expected height {}",
+                last.height, expected.height
+            ),
+        ))
+    } else if last.block_hash != expected.block_hash {
+        Some((
+            "expected.block_hash",
+            format!(
+                "last block {} is not the expected block {}",
+                last.block_hash.to_rpc_hex(),
+                expected.block_hash.to_rpc_hex()
+            ),
+        ))
+    } else if last.block_time_seconds != expected.block_time_seconds {
+        Some((
+            "expected.block_time_seconds",
+            format!(
+                "last block time {} differs from expected time {}",
+                last.block_time_seconds, expected.block_time_seconds
+            ),
+        ))
+    } else {
+        None
+    };
+    mismatch.map_or(Ok(()), |(field, reason)| {
+        Err(StorageError::ScanStateMismatch {
+            height: expected.height,
+            field,
+            reason,
+        })
+    })
+}
+
+// Empty leaves can extend a frontier without changing its root. Compare the
+// stored positions before using them to read the wallet's tree prefixes.
+fn check_tree_sizes(block: &BlockMetadata, expected: &ChainState) -> Result<(), StorageError> {
+    for (field, stored, expected_size) in [
+        (
+            "expected.sapling_final_state_bytes",
+            block.sapling_tree_size(),
+            expected.final_sapling_tree().tree_size(),
+        ),
+        (
+            "expected.orchard_final_state_bytes",
+            block.orchard_tree_size(),
+            expected.final_orchard_tree().tree_size(),
+        ),
+        (
+            "expected.ironwood_final_state_bytes",
+            block.ironwood_tree_size(),
+            expected.final_ironwood_tree().tree_size(),
+        ),
+    ] {
+        let stored_size = u64::from(stored.unwrap_or_default());
+        if stored_size != expected_size {
+            return Err(StorageError::ScanStateMismatch {
+                height: BlockHeight::from(u32::from(expected.block_height())),
+                field,
+                reason: format!(
+                    "scanned tree size {stored_size} differs from frontier size {expected_size}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks each pool's wallet root at the expected height against the root of the expected
+/// final frontier. An empty frontier requires a pool with no note commitments.
+fn check_roots_match_state(
+    wallet_roots: crate::wallet::CommitmentTreeRoots,
+    expected: &ChainState,
+) -> Result<(), StorageError> {
+    let height = expected.block_height();
+    let pools = [
+        (
+            "Sapling",
+            "expected.sapling_final_state_bytes",
+            wallet_roots.sapling,
+            frontier_root(expected.final_sapling_tree()).map(|node| node.to_bytes()),
+        ),
+        (
+            "Orchard",
+            "expected.orchard_final_state_bytes",
+            wallet_roots.orchard,
+            frontier_root(expected.final_orchard_tree()).map(|node| node.to_bytes()),
+        ),
+        (
+            "Ironwood",
+            "expected.ironwood_final_state_bytes",
+            wallet_roots.ironwood,
+            frontier_root(expected.final_ironwood_tree()).map(|node| node.to_bytes()),
+        ),
+    ];
+    for (pool, field, wallet_root, expected_root) in pools {
+        let reason = match (wallet_root, expected_root) {
+            (Some(wallet_root), Some(expected_root)) if wallet_root != expected_root => format!(
+                "wallet {pool} root {} at height {height} differs from expected root {}",
+                hex::encode(wallet_root),
+                hex::encode(expected_root)
+            ),
+            (None, Some(_)) => format!(
+                "wallet holds no {pool} note commitments at height {height}, but the expected \
+                 {pool} tree is not empty"
+            ),
+            (Some(_), None) => format!(
+                "wallet holds {pool} note commitments at height {height}, but the expected \
+                 {pool} tree is empty"
+            ),
+            (Some(_), Some(_)) | (None, None) => continue,
+        };
+        return Err(StorageError::ScanStateMismatch {
+            height: BlockHeight::from(u32::from(height)),
+            field,
+            reason,
+        });
+    }
+    Ok(())
+}
+
+/// Returns the frontier's root, or `None` for a frontier with no leaves.
+fn frontier_root<H, const DEPTH: u8>(
+    frontier: &incrementalmerkletree::frontier::Frontier<H, DEPTH>,
+) -> Option<H>
+where
+    H: incrementalmerkletree::Hashable + Clone,
+{
+    frontier.value().map(|_| frontier.root())
 }
 
 fn update_upstream_chain_tip(db: &mut Db, tip_height: BlockHeight) -> Result<(), StorageError> {

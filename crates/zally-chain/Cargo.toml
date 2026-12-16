@@ -14,6 +14,7 @@ categories.workspace = true
 default = []
 serde = ["dep:serde", "zally-core/serde"]
 zinder = ["dep:zinder-client", "dep:zinder-core", "dep:tokio", "dep:serde_json"]
+zinder-history-proofs = ["zinder", "zinder-client/history-proofs"]
 
 [dependencies]
 async-trait.workspace = true
@@ -30,6 +31,8 @@ zinder-client = { workspace = true, default-features = false, features = ["remot
 zinder-core = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]
+prost.workspace = true
+zinder-proto.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 zally-testkit = { path = "../zally-testkit", version = "0.3" }

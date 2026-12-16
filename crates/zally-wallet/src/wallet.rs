@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
-use zally_chain::{ChainSource, MempoolSource};
+use zally_chain::{ChainSource, ChainSourceError, MempoolSource};
 use zally_core::{
     AccountId, BlockHeight, HoldId, IdempotencyKey, Network, TreeStateArtifact, TxId, Zatoshis,
 };
 use zally_keys::{Mnemonic, SealingError, SeedMaterial, SeedSealing, Ufvk, Uivk};
-use zally_storage::{ProposalRejectionKind, StorageError, WalletStorage};
+use zally_storage::{CheckedBirthdayStorage, ProposalRejectionKind, StorageError, WalletStorage};
 use zcash_keys::address::UnifiedAddress;
 
 use crate::capabilities::{Capability, SealingCapability, StorageCapability, WalletCapabilities};
@@ -21,10 +21,10 @@ use crate::hold::{Hold, LockedNotesSummary};
 use crate::idempotency_key_locks::IdempotencyKeyLocks;
 use crate::options::WalletOptions;
 use crate::pending_receive::PendingReceiveStream;
-use crate::retry::RetryPolicy;
+use crate::retry::{RetryPolicy, with_retry};
 use crate::source_halt::SourceHalt;
 use crate::source_reorg_window::SourceReorgWindowCheck;
-use crate::sync::fetch_prior_chain_state;
+use crate::sync::{fetch_prior_chain_state, read_chain_epoch};
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
@@ -227,7 +227,22 @@ impl Wallet {
     ///
     /// `requires_operator` when no sealed seed or account exists; `retryable` on transient
     /// I/O.
+    ///
+    /// With a history anchor above the birthday, call [`Self::scan_pending_birthday`]
+    /// on the same source after reset to install and check the frontiers.
+    /// Reset checks the network and honors [`Self::retry_policy`] with at most
+    /// two attempts to read the proven predecessor. An unanchored reset cannot
+    /// discard a pending verification.
     pub async fn reset_to_birthday(&self, chain: &dyn ChainSource) -> Result<(), WalletError> {
+        if self.network() != chain.network() {
+            return Err(WalletError::NetworkMismatch {
+                storage: self.network(),
+                requested: chain.network(),
+            });
+        }
+        if chain.history_anchor().is_none() {
+            self.require_birthday_complete().await?;
+        }
         let birthday = self.inner.storage.account_birthday().await?;
         let account_id = match &self.inner.authority {
             WalletAuthority::SealedSeed(sealing) => {
@@ -236,11 +251,23 @@ impl Wallet {
                     Err(SealingError::NoSealedSeed) => return Err(WalletError::NoSealedSeed),
                     Err(e) => return Err(WalletError::from(e)),
                 };
-                let prior_chain_state = birthday_chain_state(chain, birthday).await?;
-                self.inner
-                    .storage
-                    .recreate_with_account(&seed, prior_chain_state)
-                    .await?
+                let start = fetch_birthday_state(
+                    self.inner.storage.as_ref(),
+                    chain,
+                    birthday,
+                    self.retry_policy(),
+                )
+                .await?;
+                match start {
+                    BirthdayState::Verified(storage, prior) => {
+                        storage
+                            .recreate_with_verified_birthday(&seed, prior)
+                            .await?
+                    }
+                    BirthdayState::Ordinary(storage, prior) => {
+                        storage.recreate_with_account(&seed, prior).await?
+                    }
+                }
             }
             WalletAuthority::ImportedUfvk(ufvk) => {
                 let prior_chain_state = birthday_chain_state(chain, birthday).await?;
@@ -879,6 +906,36 @@ where
     /// the storage already holds an account, from a seed or a UFVK. Both checks run before a
     /// mnemonic is generated, so a refused create seals nothing and leaves the existing
     /// account as it was.
+    ///
+    /// To verify the starting state, enable `zinder-history-proofs` and supply
+    /// an independently trusted checkpoint above the birthday. Setup proves
+    /// the preceding block before sealing the seed. Back up the mnemonic
+    /// before the next network call. [`Wallet::scan_pending_birthday`] installs
+    /// the frontiers and checks the first block before live sync can start.
+    ///
+    /// ```no_run
+    /// # #[cfg(feature = "zinder-history-proofs")]
+    /// # async fn create(
+    /// #     builder: zally_wallet::WalletBuilder<impl zally_keys::SeedSealing, impl zally_storage::WalletStorage>,
+    /// #     proof_source: zally_chain::ZinderChainSource,
+    /// #     sync_source: zally_chain::ZinderChainSource,
+    /// #     birthday: zally_core::BlockHeight,
+    /// #     checkpoint: zally_chain::BlockId,
+    /// #     back_up: impl FnOnce(&zally_keys::Mnemonic) -> Result<(), zally_wallet::WalletError>,
+    /// # ) -> Result<(), zally_wallet::WalletError> {
+    /// let birthday_chain = proof_source.with_history_anchor(checkpoint)?;
+    /// let (wallet, account, mnemonic) = builder.create(&birthday_chain, birthday).await?;
+    /// back_up(&mnemonic)?;
+    /// wallet.scan_pending_birthday(&birthday_chain).await?;
+    /// wallet.sync(&sync_source).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// A chain-only endpoint can serve the first scan. Ordinary Zinder sync
+    /// also needs wallet capabilities. If one endpoint offers both, use an
+    /// unanchored clone of the same source for sync.
+    /// Only the starting state and the birthday block's final roots are proven.
+    /// On failure after creation, reopen the wallet and resume the pending scan.
     pub async fn create(
         self,
         chain: &dyn ChainSource,
@@ -898,13 +955,11 @@ where
             Err(SealingError::NoSealedSeed) => {}
             Err(e) => return Err(WalletError::from(e)),
         }
-        let prior_chain_state = birthday_chain_state(chain, birthday).await?;
+        let start = fetch_birthday_state(&storage, chain, birthday, RetryPolicy::default()).await?;
         let mnemonic = Mnemonic::generate();
         let seed = SeedMaterial::from_mnemonic(&mnemonic, "");
         sealing.seal_seed(&seed).await?;
-        let account_id = storage
-            .create_account_for_seed(&seed, prior_chain_state)
-            .await?;
+        let account_id = start.create_account(&seed).await?;
         let wallet = assemble_wallet_inner(
             network,
             WalletAuthority::SealedSeed(Box::new(sealing)),
@@ -953,6 +1008,11 @@ where
     /// Opens an existing wallet, or creates its single account from the sealed seed.
     /// Behaves like [`WalletBuilder::open`] when the account already exists; otherwise
     /// creates it at `birthday` from the unsealed seed.
+    ///
+    /// When setting up a verified birthday, call [`Wallet::scan_pending_birthday`]
+    /// with the anchored source after every open. It returns `None` if setup
+    /// already finished or the account was created without verification.
+    /// Passing an anchor here does not change an existing account's history.
     pub async fn open_or_create_account(
         self,
         chain: &dyn ChainSource,
@@ -975,9 +1035,9 @@ where
             existing
         } else {
             require_empty_storage(&storage).await?;
-            let prior_chain_state = birthday_chain_state(chain, birthday).await?;
-            storage
-                .create_account_for_seed(&seed, prior_chain_state)
+            fetch_birthday_state(&storage, chain, birthday, RetryPolicy::default())
+                .await?
+                .create_account(&seed)
                 .await?
         };
         let wallet = assemble_wallet_inner(
@@ -1084,8 +1144,68 @@ async fn birthday_chain_state(
     chain: &dyn ChainSource,
     birthday: BlockHeight,
 ) -> Result<TreeStateArtifact, WalletError> {
+    if chain.history_anchor().is_some() {
+        return Err(StorageError::ScanToStateUnsupported.into());
+    }
     let chain_epoch = chain.current_epoch().await?;
     fetch_prior_chain_state(chain, chain_epoch, birthday).await
+}
+
+enum BirthdayState<'a> {
+    Ordinary(&'a dyn WalletStorage, TreeStateArtifact),
+    Verified(&'a dyn CheckedBirthdayStorage, TreeStateArtifact),
+}
+
+impl BirthdayState<'_> {
+    async fn create_account(self, seed: &SeedMaterial) -> Result<AccountId, StorageError> {
+        match self {
+            Self::Ordinary(storage, prior) => storage.create_account_for_seed(seed, prior).await,
+            Self::Verified(storage, prior) => {
+                storage
+                    .create_account_for_verified_birthday(seed, prior)
+                    .await
+            }
+        }
+    }
+}
+
+async fn fetch_birthday_state<'a>(
+    storage: &'a dyn WalletStorage,
+    chain: &dyn ChainSource,
+    birthday: BlockHeight,
+    retry: RetryPolicy,
+) -> Result<BirthdayState<'a>, WalletError> {
+    let (checked, policy) = match chain.history_anchor() {
+        Some(anchor) if anchor.height <= birthday => {
+            return Err(ChainSourceError::HistoryAnchorNotAbove {
+                block_height: birthday,
+                anchor_height: anchor.height,
+            }
+            .into());
+        }
+        Some(_) => (
+            Some(
+                storage
+                    .checked_birthdays()
+                    .ok_or(StorageError::ScanToStateUnsupported)?,
+            ),
+            RetryPolicy {
+                max_attempts: retry.max_attempts.clamp(1, 2),
+                ..retry
+            },
+        ),
+        None => (None, RetryPolicy::none()),
+    };
+    // Retry only the two reads. No seed, account, or scan state has changed.
+    let prior = with_retry(policy, "wallet.birthday_state", || async {
+        let epoch = read_chain_epoch(chain).await?;
+        fetch_prior_chain_state(chain, epoch, birthday).await
+    })
+    .await?;
+    Ok(match checked {
+        Some(checked) => BirthdayState::Verified(checked, prior),
+        None => BirthdayState::Ordinary(storage, prior),
+    })
 }
 
 fn validate_construction_networks(

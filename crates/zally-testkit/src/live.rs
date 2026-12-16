@@ -8,7 +8,9 @@
 use std::env;
 use std::sync::Once;
 
-use zally_core::Network;
+use zally_chain::BlockId;
+use zally_core::{BlockHash, BlockHeight, Network};
+use zcash_protocol::local_consensus::LocalNetwork;
 
 /// Reason string for `#[ignore]` on live tests across Zally crates.
 pub const LIVE_TEST_IGNORE_REASON: &str = "live test; see CLAUDE.md §Live Node Tests";
@@ -24,6 +26,17 @@ pub const ZINDER_ENDPOINT_ENV: &str = "ZINDER_ENDPOINT";
 
 /// Environment variable that opts in to mainnet live tests on top of [`LIVE_TEST_ENV`].
 pub const ALLOW_MAINNET_ENV: &str = "ZALLY_TEST_ALLOW_MAINNET";
+
+/// Environment variable naming the height of a block trusted independently of the endpoint.
+pub const TRUSTED_ANCHOR_HEIGHT_ENV: &str = "ZALLY_TEST_TRUSTED_ANCHOR_HEIGHT";
+
+/// Environment variable naming that block's hash, in RPC byte order as `getblockhash`
+/// prints it.
+pub const TRUSTED_ANCHOR_HASH_ENV: &str = "ZALLY_TEST_TRUSTED_ANCHOR_HASH";
+
+/// Environment variable stating every Regtest activation as comma-separated
+/// `upgrade=height` pairs.
+pub const REGTEST_ACTIVATIONS_ENV: &str = "ZALLY_TEST_REGTEST_ACTIVATIONS";
 
 /// Installs a global `tracing_subscriber` if one is not already installed.
 ///
@@ -91,6 +104,145 @@ pub fn require_network() -> Result<Network, LiveTestError> {
     }
 }
 
+/// Returns the network under test, with a Regtest activation schedule stated by the operator.
+///
+/// Behaves like [`require_network`] on Mainnet and Testnet. On Regtest it replaces Zally's
+/// default schedule with `ZALLY_TEST_REGTEST_ACTIVATIONS`, so a history proof is checked
+/// against heights the operator trusts rather than a default that may differ from the node.
+/// Upgrade names are `overwinter`, `sapling`, `blossom`, `heartwood`, `canopy`, `nu5`,
+/// `nu6`, `nu6_1`, `nu6_2`, `nu6_3`, and `nu7`; an upgrade the list omits never activates.
+///
+/// `not_retryable`.
+///
+/// # Errors
+///
+/// Returns the [`require_network`] errors, [`LiveTestError::MissingEnv`] on Regtest without
+/// `ZALLY_TEST_REGTEST_ACTIVATIONS`, and [`LiveTestError::InvalidEnv`] for a malformed pair.
+pub fn require_trusted_network() -> Result<Network, LiveTestError> {
+    let network = require_network()?;
+    if !matches!(network, Network::Regtest(_)) {
+        return Ok(network);
+    }
+    let raw = env::var(REGTEST_ACTIVATIONS_ENV)
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
+        .ok_or(LiveTestError::MissingEnv {
+            var: REGTEST_ACTIVATIONS_ENV,
+        })?;
+    parse_regtest_activations(&raw)
+}
+
+fn parse_regtest_activations(raw: &str) -> Result<Network, LiveTestError> {
+    let mut local = LocalNetwork {
+        overwinter: None,
+        sapling: None,
+        blossom: None,
+        heartwood: None,
+        canopy: None,
+        nu5: None,
+        nu6: None,
+        nu6_1: None,
+        nu6_2: None,
+        nu6_3: None,
+        nu7: None,
+    };
+    for pair in raw.split(',').map(str::trim) {
+        let invalid = || LiveTestError::InvalidEnv {
+            var: REGTEST_ACTIVATIONS_ENV,
+            raw: pair.to_owned(),
+        };
+        let (upgrade, height) = pair.split_once('=').ok_or_else(invalid)?;
+        let slot = match upgrade.trim() {
+            "overwinter" => &mut local.overwinter,
+            "sapling" => &mut local.sapling,
+            "blossom" => &mut local.blossom,
+            "heartwood" => &mut local.heartwood,
+            "canopy" => &mut local.canopy,
+            "nu5" => &mut local.nu5,
+            "nu6" => &mut local.nu6,
+            "nu6_1" => &mut local.nu6_1,
+            "nu6_2" => &mut local.nu6_2,
+            "nu6_3" => &mut local.nu6_3,
+            "nu7" => &mut local.nu7,
+            _ => return Err(invalid()),
+        };
+        let height: u32 = height.trim().parse().map_err(|_| invalid())?;
+        if slot.replace(height.into()).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(Network::Regtest(local))
+}
+
+#[test]
+fn trusted_regtest_schedule_preserves_coactivation_and_rejects_repeated_keys() {
+    assert!(parse_regtest_activations("heartwood=1, canopy=1").is_ok());
+    for raw in ["heartwood=1, heartwood =2", "nu5=7,nu5=7", ",", "canopy=1,"] {
+        assert!(matches!(
+            parse_regtest_activations(raw),
+            Err(LiveTestError::InvalidEnv { .. })
+        ));
+    }
+}
+
+/// Returns the block trusted independently of the endpoint, from
+/// `ZALLY_TEST_TRUSTED_ANCHOR_HEIGHT` and `ZALLY_TEST_TRUSTED_ANCHOR_HASH`.
+///
+/// `not_retryable`.
+///
+/// # Errors
+///
+/// Returns [`LiveTestError::MissingEnv`] when either variable is unset or empty, and
+/// [`LiveTestError::InvalidEnv`] when either does not parse.
+pub fn require_trusted_anchor() -> Result<BlockId, LiveTestError> {
+    let height =
+        block_height_from_env(TRUSTED_ANCHOR_HEIGHT_ENV)?.ok_or(LiveTestError::MissingEnv {
+            var: TRUSTED_ANCHOR_HEIGHT_ENV,
+        })?;
+    let hash = block_hash_from_env(TRUSTED_ANCHOR_HASH_ENV)?.ok_or(LiveTestError::MissingEnv {
+        var: TRUSTED_ANCHOR_HASH_ENV,
+    })?;
+    Ok(BlockId { height, hash })
+}
+
+/// Reads an optional block height from `var`; `None` when it is unset or empty.
+///
+/// `not_retryable`.
+///
+/// # Errors
+///
+/// Returns [`LiveTestError::InvalidEnv`] when the value is not a `u32`.
+pub fn block_height_from_env(var: &'static str) -> Result<Option<BlockHeight>, LiveTestError> {
+    optional_env(var)
+        .map(|raw| {
+            raw.trim()
+                .parse::<u32>()
+                .map(BlockHeight::from)
+                .map_err(|_| LiveTestError::InvalidEnv { var, raw })
+        })
+        .transpose()
+}
+
+/// Reads an optional block hash in RPC byte order from `var`; `None` when it is unset or
+/// empty.
+///
+/// `not_retryable`.
+///
+/// # Errors
+///
+/// Returns [`LiveTestError::InvalidEnv`] when the value is not a 64-character hex hash.
+pub fn block_hash_from_env(var: &'static str) -> Result<Option<BlockHash>, LiveTestError> {
+    optional_env(var)
+        .map(|raw| {
+            BlockHash::from_rpc_hex(raw.trim()).map_err(|_| LiveTestError::InvalidEnv { var, raw })
+        })
+        .transpose()
+}
+
+fn optional_env(var: &str) -> Option<String> {
+    env::var(var).ok().filter(|raw| !raw.trim().is_empty())
+}
+
 /// Returns the zinder query endpoint URL from `ZINDER_ENDPOINT`.
 ///
 /// `not_retryable`.
@@ -145,6 +297,14 @@ pub enum LiveTestError {
         /// Name of the additional opt-in environment variable.
         var: &'static str,
     },
+    /// An environment variable holds a value the test cannot parse.
+    #[error("{var} has an invalid value: {raw}")]
+    InvalidEnv {
+        /// Name of the offending environment variable.
+        var: &'static str,
+        /// The value that did not parse.
+        raw: String,
+    },
 }
 
 impl LiveTestError {
@@ -155,7 +315,8 @@ impl LiveTestError {
             Self::NotConfigured { .. }
             | Self::MissingEnv { .. }
             | Self::UnknownNetwork { .. }
-            | Self::MainnetGated { .. } => false,
+            | Self::MainnetGated { .. }
+            | Self::InvalidEnv { .. } => false,
         }
     }
 }

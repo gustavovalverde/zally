@@ -1,10 +1,10 @@
-//! Live [`Submitter`] implementation backed by `zinder_client::EndpointBackedIndex::broadcast_transaction`.
+//! Live [`Submitter`] implementation backed by `zinder_client::ChainIndex::broadcast_transaction`.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use zally_core::{Network, TxId};
-use zinder_client::{Capability, EndpointBackedIndex};
+use zinder_client::{Capability, ChainIndex};
 use zinder_core::{RawTransactionBytes, TransactionBroadcastOutcome};
 
 use crate::error::SubmitterError;
@@ -12,12 +12,12 @@ use crate::submitter::{RejectionReason, SubmitOutcome, Submitter};
 use crate::transaction::parse_transaction_id;
 use crate::zinder_source::ZinderCapabilitySet;
 
-/// Live `Submitter` backed by a [`zinder_client::EndpointBackedIndex`].
+/// Live `Submitter` backed by a [`zinder_client::ChainIndex`].
 ///
 /// `ZinderSubmitter` is `Clone`; cloning shares the underlying gRPC channel via `Arc`.
 #[derive(Clone)]
 pub struct ZinderSubmitter {
-    inner: Arc<dyn EndpointBackedIndex>,
+    inner: Arc<dyn ChainIndex>,
     network: Network,
     capabilities: Arc<tokio::sync::OnceCell<ZinderCapabilitySet>>,
 }
@@ -31,9 +31,9 @@ impl std::fmt::Debug for ZinderSubmitter {
 }
 
 impl ZinderSubmitter {
-    /// Wraps an already-constructed [`EndpointBackedIndex`] as a submitter for `network`.
+    /// Wraps an already-constructed [`ChainIndex`] as a submitter for `network`.
     #[must_use]
-    pub fn from_chain_index(inner: Arc<dyn EndpointBackedIndex>, network: Network) -> Self {
+    pub fn from_chain_index(inner: Arc<dyn ChainIndex>, network: Network) -> Self {
         Self {
             inner,
             network,
@@ -42,7 +42,7 @@ impl ZinderSubmitter {
     }
 
     pub(crate) fn from_chain_index_with_capabilities(
-        inner: Arc<dyn EndpointBackedIndex>,
+        inner: Arc<dyn ChainIndex>,
         network: Network,
         capabilities: Arc<tokio::sync::OnceCell<ZinderCapabilitySet>>,
     ) -> Self {

@@ -19,6 +19,7 @@ use zally_chain::{
     SubmitOutcome, Submitter, SubmitterError, parse_transaction_header, parse_transaction_id,
 };
 use zally_core::{AccountId, BlockHeight, BranchId, IdempotencyKey, Network, TxId, Zatoshis};
+use zally_keys::{SeedMaterial, SeedSealing as _};
 use zally_storage::{Sqlite, SqliteOptions, StorageError, TransparentUtxoRow, WalletStorage as _};
 use zally_testkit::{
     InMemorySealing, MockChainSource, MockChainSourceHandle, MockTransactionStatusMode,
@@ -142,11 +143,15 @@ async fn wallet_with_pending_shielding_using(
     let chain = MockChainSource::new(network);
     let chain_handle = chain.handle();
     chain_handle.serve_compact_blocks();
-    let (wallet, account_id, _mnemonic) =
-        Wallet::builder(network, InMemorySealing::new(), storage.clone())
-            .with_options(options.with_pending_broadcast_window_ms(1))
-            .create(&chain, BlockHeight::from(1))
-            .await?;
+    // Both funding transactions need a usable transparent address within the gap limit.
+    let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+        .map_err(|_| TestError::Fixture("invalid fixture seed"))?;
+    let sealing = InMemorySealing::new();
+    sealing.seal_seed(&seed).await.map_err(WalletError::from)?;
+    let (wallet, account_id) = Wallet::builder(network, sealing, storage.clone())
+        .with_options(options.with_pending_broadcast_window_ms(1))
+        .open_or_create_account(&chain, BlockHeight::from(1))
+        .await?;
     sync_block_by_block(
         &wallet,
         &chain,

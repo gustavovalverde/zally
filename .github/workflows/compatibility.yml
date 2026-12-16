@@ -72,7 +72,9 @@ jobs:
       - name: Compare the workspace API with the base revision
         env:
           BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: cargo semver-checks --workspace --all-features --baseline-rev "$BASE_REVISION"
+        run: |
+          cargo semver-checks --workspace --all-features --baseline-rev "$BASE_REVISION"
+          cargo semver-checks -p zally-chain --default-features --baseline-rev "$BASE_REVISION"
 
   consumer:
     name: Zinder wallet consumer
@@ -85,7 +87,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ZcashFoundation/zinder
-          ref: 33ed92a19113050a26c5d133113a6cd2710dd142 # v0.29.0
+          ref: d9fceb301d66c332cd526d8d865a87d8cfdd40fc # v0.42.0
           path: zinder
           sparse-checkout: scripts/wallet-clients
           persist-credentials: false

@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+Zally uses the Zinder 0.42.0 SDK from crates.io for native `ChainIndex` reads.
+A Zinder endpoint must support native contract revision 20 or later. The chain source refuses an
+older endpoint before its first sync read. Hosts that pass their own handle to
+`ZinderChainSource::from_chain_index` or `ZinderSubmitter::from_chain_index`
+now pass an `Arc<dyn zinder_client::ChainIndex>` from `zinder-client = "=0.42.0"`.
+Hosts that connect with
+`ZinderChainSource::connect_remote` need no code change.
+
+A new wallet can start from a tree state proven against a block you trust,
+such as a checkpoint your host ships. Enable the new `zinder-history-proofs`
+feature on `zally-wallet` or `zally-chain`, and pass
+`ZinderChainSource::with_history_anchor(trusted_anchor)` to
+`WalletBuilder::create`, `WalletBuilder::open_or_create_account`, or
+`Wallet::reset_to_birthday`. That source returns a tree state only after a
+Zinder history proof links it to the anchor. Otherwise the call fails, and
+`WalletBuilder::create` seals no seed. Use an anchor above the birthday and
+pass that source to `Wallet::scan_pending_birthday` after setup or reopening.
+If the block, a pool root, or a tree size disagrees, the scan rolls back.
+SQLite keeps the birthday pending across restarts. If two calls overlap,
+only one can commit the scan. Until the check succeeds, the wallet refuses
+ordinary sync and transparent UTXO refresh. Use a separate source for live
+sync. Custom stores opt in through `WalletStorage::checked_birthdays` and
+implement `CheckedBirthdayStorage` and `WalletStorage::scan_blocks_to_state`.
+Unsupported stores refuse verified setup before any seed is sealed.
+`ZinderChainSource::verified_tree_state_at` proves a single tree state.
+
+On Regtest, proofs are checked against the activation heights in your
+`Network::Regtest` value.
+
+`ChainSourceError::HistoryAnchorNotAbove` reports a requested tree state at or
+above the anchor, and `ChainSourceError::HistoryAnchorUnavailable` an anchor the
+endpoint does not serve. A history proof or tree state that fails verification
+returns `ChainSourceError::Indexer` with a `requires_operator` posture. Sources
+without an anchor behave as before.
+
 ## 0.3.0
 
 Zally uses the Zinder 0.29.0 native WalletQuery SDK. Hosts that construct an

@@ -45,7 +45,8 @@ can write.
 
 Use the same [Git release tag](https://github.com/gustavovalverde/zally/releases)
 for each Zally crate in your application's `Cargo.toml`. Enable `zinder` on
-`zally-wallet` for the native Zinder wallet transport. The [live Testnet
+`zally-wallet` for the native Zinder wallet transport. Cargo pulls the Zinder 0.42.0 SDK
+from crates.io. The [live Testnet
 probe](docs/runbooks/live-test-setup.md#public-testnet) syncs an unfunded wallet
 and reads a settled tree state from a native `WalletQuery` endpoint that you
 supply. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
@@ -63,6 +64,18 @@ for your chosen tag before using them in a deployed application.
 | [Reconcile mined activity](docs/adrs/0010-account-transaction-history.md) | `list_transaction_history` | Use the page's scan height. Restart at the first page if a reorg invalidates the cursor. |
 | [Pay a batch](docs/adrs/0009-one-transaction-payment-requests.md) | `propose_payment_request`, then `send_payment_request` | Recipients share a transaction. Give each distinct request its own idempotency key. |
 | [Sweep a shielded pool](docs/adrs/0014-shielded-sweeps-pay-an-approved-quote.md) | `propose_shielded_sweep`, then `send_shielded_sweep` | Approve the complete quote. Active reservations block the sweep, and locked notes stay behind. |
+
+### Verify the first wallet scan
+
+Enable `zinder-history-proofs` on `zally-wallet` and supply a checkpoint
+from an independent source. Its height must be above the birthday. Use
+`with_history_anchor` for account setup, back up the mnemonic, and call
+`scan_pending_birthday` before ordinary sync. A pending scan survives a
+restart, so it is safe to repeat that call on reopen.
+
+The [verified setup guide](docs/runbooks/live-test-setup.md#verified-tree-states)
+covers both RocksDB and PostgreSQL. Ordinary Zally sync needs additional
+wallet capabilities.
 
 ## Documentation
 

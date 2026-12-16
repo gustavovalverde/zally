@@ -10,7 +10,9 @@ mod temp_wallet_path;
 pub use in_memory_sealing::InMemorySealing;
 pub use live::{
     ALLOW_MAINNET_ENV, LIVE_TEST_ENV, LIVE_TEST_IGNORE_REASON, LiveTestError, NETWORK_ENV,
-    ZINDER_ENDPOINT_ENV, init, require_live, require_network, require_zinder_endpoint,
+    REGTEST_ACTIVATIONS_ENV, TRUSTED_ANCHOR_HASH_ENV, TRUSTED_ANCHOR_HEIGHT_ENV,
+    ZINDER_ENDPOINT_ENV, block_hash_from_env, block_height_from_env, init, require_live,
+    require_network, require_trusted_anchor, require_trusted_network, require_zinder_endpoint,
 };
 pub use mock_chain_source::{
     MockChainSource, MockChainSourceHandle, MockCommitmentTrees, MockTransactionStatusMode,
