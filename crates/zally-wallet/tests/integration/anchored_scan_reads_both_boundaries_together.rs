@@ -124,6 +124,60 @@ async fn anchored_queued_scan_reads_both_boundaries_in_one_call() -> Result<(), 
 }
 
 #[tokio::test]
+async fn dense_anchored_scan_shrinks_under_one_pin_and_only_commits_the_verified_prefix()
+-> Result<(), TestError> {
+    let temp = TempWalletPath::create()?;
+    let network = Network::regtest();
+    let mock = Arc::new(MockChainSource::new(network));
+    let handle = mock.handle();
+    let recorded_tip = BlockHeight::from(20);
+    handle.advance_tip(recorded_tip);
+    let ordinary = RecordingChain::unanchored(&mock);
+    let storage = Sqlite::new(SqliteOptions::for_network(network, temp.db_path()));
+    let (wallet, _, _) = Wallet::builder(network, seed_sealing(&temp), storage.clone())
+        .create(&ordinary, birthday())
+        .await?;
+    wallet.set_retry_policy(RetryPolicy::none());
+    // Record the tip and queue its range without scanning it.
+    handle.expire_epoch_on_next_compact_read();
+    assert!(matches!(
+        wallet.sync(&ordinary).await,
+        Err(WalletError::ChainSource(
+            ChainSourceError::ChainEpochPinUnavailable
+        ))
+    ));
+    let anchor_height = BlockHeight::from(40);
+    handle.advance_tip(anchor_height);
+    let mut anchored = RecordingChain::anchored_at(&mock, anchor_height);
+    anchored.max_scan_blocks = Some(2);
+    let first = wallet.scan_queued_range(&anchored).await?;
+    assert!((1..=2).contains(&first.block_count));
+    let calls = anchored.boundary_reads();
+    assert!(calls.len() > 1);
+    assert!(calls.windows(2).all(|pair| {
+        pair[0].epoch_id == pair[1].epoch_id
+            && pair[0].prior_height == pair[1].prior_height
+            && pair[0].end_height > pair[1].end_height
+    }));
+    assert_eq!(
+        calls.last().map(|call| call.end_height),
+        Some(first.scanned_to_height)
+    );
+    let next = BlockHeight::from(first.scanned_to_height.as_u32() + 1);
+    assert_eq!(
+        storage
+            .find_scanned_block_hash(next)
+            .await
+            .map_err(WalletError::from)?,
+        None
+    );
+    let second = wallet.scan_queued_range(&anchored).await?;
+    assert_eq!(second.scanned_from_height, next);
+    assert_eq!(anchored.tree_state_reads(), []);
+    Ok(())
+}
+
+#[tokio::test]
 async fn lost_pin_reads_both_boundaries_again_under_a_fresh_epoch() -> Result<(), TestError> {
     let temp = TempWalletPath::create()?;
     let network = Network::regtest();
@@ -248,6 +302,7 @@ struct RecordingChain {
     inner: Arc<MockChainSource>,
     history_anchor: Option<BlockId>,
     is_swapping_boundaries: AtomicBool,
+    max_scan_blocks: Option<u32>,
     before_scan: Option<tokio::sync::Barrier>,
     tree_state_reads: Mutex<Vec<BlockHeight>>,
     boundary_reads: Mutex<Vec<BoundaryRead>>,
@@ -259,6 +314,7 @@ impl RecordingChain {
             inner: Arc::clone(inner),
             history_anchor: None,
             is_swapping_boundaries: AtomicBool::new(false),
+            max_scan_blocks: None,
             before_scan: None,
             tree_state_reads: Mutex::new(Vec::new()),
             boundary_reads: Mutex::new(Vec::new()),
@@ -326,6 +382,12 @@ impl ChainSource for RecordingChain {
             prior_height,
             end_height,
         });
+        if self
+            .max_scan_blocks
+            .is_some_and(|max| end_height.as_u32() - prior_height.as_u32() > max)
+        {
+            return Err(ChainSourceError::ScanRangeTooLarge);
+        }
         let (prior, end) = self
             .inner
             .scan_boundary_states(chain_epoch, prior_height, end_height)

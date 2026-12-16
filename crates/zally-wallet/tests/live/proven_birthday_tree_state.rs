@@ -28,6 +28,18 @@ const TREE_STATE_HEIGHT_ENV: &str = "ZALLY_TEST_TREE_STATE_HEIGHT";
 async fn account_starts_from_a_proven_birthday_tree_state() -> Result<(), TestError> {
     let _guard = init();
     require_live()?;
+    check_account(false).await
+}
+
+#[tokio::test]
+#[ignore = "live test; see CLAUDE.md §Live Node Tests"]
+async fn account_authenticates_the_birthday_block_before_scanning() -> Result<(), TestError> {
+    let _guard = init();
+    require_live()?;
+    check_account(true).await
+}
+
+async fn check_account(is_scan_authenticated: bool) -> Result<(), TestError> {
     let network = require_trusted_network()?;
     let endpoint = require_zinder_endpoint()?;
     let trusted_anchor = require_trusted_anchor()?;
@@ -40,7 +52,14 @@ async fn account_starts_from_a_proven_birthday_tree_state() -> Result<(), TestEr
     );
 
     let chain = ZinderChainSource::connect_remote(ZinderRemoteOptions { endpoint, network })?;
-    let birthday_chain = chain.clone().with_history_anchor(trusted_anchor)?;
+    let anchored = |anchor| {
+        if is_scan_authenticated {
+            chain.clone().with_authenticated_scans(anchor)
+        } else {
+            chain.clone().with_history_anchor(anchor)
+        }
+    };
+    let birthday_chain = anchored(trusted_anchor)?;
     let temp = TempWalletPath::create()?;
     let storage = Sqlite::new(SqliteOptions::for_network(network, temp.db_path()));
     let builder = || {
@@ -62,7 +81,7 @@ async fn account_starts_from_a_proven_birthday_tree_state() -> Result<(), TestEr
     }
 
     let forged_anchor = forged(trusted_anchor);
-    let forged_chain = chain.clone().with_history_anchor(forged_anchor)?;
+    let forged_chain = anchored(forged_anchor)?;
     assert!(matches!(
         builder().create(&forged_chain, birthday).await,
         Err(WalletError::ChainSource(ChainSourceError::HistoryAnchorUnavailable {

@@ -79,6 +79,7 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `MalformedCompactBlock` | `requires_operator` | The source returned bytes that did not decode; investigate the upstream version. |
 | `CompactBlockStreamOrder` | `requires_operator` | A compact-block range was incomplete, duplicated, or out of order. |
 | `TreeStateAnchorHeightMismatch` | `requires_operator` | A tree-state artifact did not match the exact requested anchor height. |
+| `ScanRangeTooLarge` | `not_retryable` | The SDK could not buffer this authenticated range. The wallet retries a shorter prefix under the same pin. Direct callers must shorten the range. If a single block exceeds the limit, stop the scan. |
 | `HistoryAnchorNotAbove` | `not_retryable` | The requested height reached the trusted block. Use a checkpoint strictly above the birthday or the last block of a queued scan. A fixed checkpoint cannot prove the live tip. |
 | `HistoryAnchorUnavailable` | `not_retryable` | The source does not serve the trusted history anchor: the anchor is wrong, the source follows another chain, or it has not reached the anchor height. Check the anchor against a source you trust. If this source is still below the anchor height, retry after it passes it. |
 | `MalformedSubtreeRootPage` | `requires_operator` | A subtree-root page exceeded its requested count or violated index or height ordering. |

@@ -549,6 +549,8 @@ mod tests {
             inner: Arc::clone(&index) as Arc<dyn ChainIndex>,
             #[cfg(feature = "zinder-history-proofs")]
             history_anchor: None,
+            #[cfg(feature = "zinder-history-proofs")]
+            is_scan_authenticated: false,
             network: Network::regtest(),
             capabilities: Arc::new(tokio::sync::OnceCell::from(
                 capabilities.into_iter().collect::<ZinderCapabilitySet>(),

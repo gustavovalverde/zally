@@ -495,6 +495,55 @@ async fn expired_wallet_epoch_restarts_the_birthday_read() -> Result<(), ChainSo
 }
 
 #[tokio::test]
+async fn authenticated_scans_require_witnesses_and_never_downgrade_on_pin_loss()
+-> Result<(), ChainSourceError> {
+    let mut capabilities = BIRTHDAY_CAPABILITIES.to_vec();
+    capabilities.push(Capability::CompactBlockScan);
+    let limited = Arc::new(FakeChainIndex::serving(&capabilities, tree_state_rejected));
+    let source = limited
+        .chain_source()
+        .with_authenticated_scans(trusted_anchor())?;
+    assert!(matches!(source.current_epoch().await,
+        Err(ChainSourceError::CapabilitiesUnavailable { capabilities })
+            if capabilities == [Capability::CompactBlockWitnesses.as_str().to_owned()]));
+    capabilities.push(Capability::CompactBlockWitnesses);
+    let index = Arc::new(FakeChainIndex::serving(&capabilities, tree_state_rejected));
+    let source = index
+        .chain_source()
+        .with_authenticated_scans(trusted_anchor())?;
+    let epoch = source.current_epoch().await?;
+    let range = BlockHeightRange::new(
+        BlockHeight::from(BIRTHDAY_STATE_HEIGHT + 1),
+        BlockHeight::from(SCAN_END_HEIGHT),
+    )
+    .ok_or(ChainSourceError::UnsupportedResponse {
+        response: "test range",
+    })?;
+    let dense = BlockHeightRange::new(
+        BlockHeight::from(BIRTHDAY_STATE_HEIGHT + 1),
+        BlockHeight::from(SCAN_END_HEIGHT - 1),
+    )
+    .ok_or(ChainSourceError::UnsupportedResponse {
+        response: "dense test range",
+    })?;
+    assert!(matches!(
+        source.anchored_scan(epoch, dense).await,
+        Err(ChainSourceError::ScanRangeTooLarge)
+    ));
+    assert!(matches!(
+        source.anchored_scan(epoch, range).await,
+        Err(ChainSourceError::ChainEpochPinUnavailable)
+    ));
+    assert!(matches!(
+        source.compact_blocks(epoch, range).await,
+        Err(ChainSourceError::ChainEpochPinUnavailable)
+    ));
+    assert_eq!(index.batch_reads(), [] as [BatchRead; 0]);
+    assert_eq!(index.unverified_tree_state_reads.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn endpoint_without_history_proofs_is_refused() -> Result<(), ChainSourceError> {
     let without_proofs = [
         Capability::VisibleTipBlock,
@@ -801,6 +850,22 @@ impl ChainIndex for FakeChainIndex {
         descriptor.capabilities.clone_from(&self.capabilities);
         descriptor.contract_revision = self.contract_revision;
         Ok(descriptor)
+    }
+
+    async fn authenticated_scan(
+        &self,
+        range: ZinderBlockHeightRange,
+        anchor: &HistoryAnchor,
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<zinder_client::AuthenticatedScan, IndexerError> {
+        assert_eq!(at_epoch, Some(Self::epoch().pin()));
+        assert_eq!(anchor.block(), zinder_anchor());
+        assert_eq!(range.start.value(), BIRTHDAY_STATE_HEIGHT + 1);
+        if range.end.value() == SCAN_END_HEIGHT - 1 {
+            return Err(IndexerError::AuthenticatedScanTooLarge);
+        }
+        assert_eq!(range.end.value(), SCAN_END_HEIGHT);
+        Err(IndexerError::ChainEpochPinUnavailable)
     }
 
     async fn verified_tree_state_at(

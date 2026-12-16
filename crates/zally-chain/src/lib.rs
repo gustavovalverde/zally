@@ -28,10 +28,11 @@ pub use mempool_source::{
     MempoolSource, MempoolTransaction,
 };
 pub use source::{
-    BlockHeightRange, BlockId, ChainEpoch, ChainEpochCommitted, ChainEpochId, ChainEvent,
-    ChainEventCursor, ChainEventCursorRecovery, ChainEventEnvelope, ChainEventEnvelopeStream,
-    ChainEventStreamStart, ChainRangeReverted, ChainSource, CompactBlockStream, MinedTransaction,
-    ShieldedPool, SubtreeIndex, SubtreeRoot, TransactionStatus, TransparentUtxo,
+    AnchoredScan, BlockHeightRange, BlockId, ChainEpoch, ChainEpochCommitted, ChainEpochId,
+    ChainEvent, ChainEventCursor, ChainEventCursorRecovery, ChainEventEnvelope,
+    ChainEventEnvelopeStream, ChainEventStreamStart, ChainRangeReverted, ChainSource,
+    CompactBlockStream, MinedTransaction, ShieldedPool, SubtreeIndex, SubtreeRoot,
+    TransactionStatus, TransparentUtxo,
 };
 pub use submitter::{RejectionReason, SubmitOutcome, Submitter};
 pub use transaction::{
