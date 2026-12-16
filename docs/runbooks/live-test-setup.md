@@ -15,20 +15,17 @@ The default validation gate (`cargo nextest run --profile=ci`) only runs in-proc
 
 ## Native wallet lifecycle conformance
 
-Zally reads the native `ChainIndex` gRPC service through `zinder-client`.
-[Select the development SDK](../../README.md#build-with-the-development-zinder-sdk)
-before running the Cargo commands below. The published 0.41.0 packages
-lack the proof interface.
+Zally reads the native `ChainIndex` gRPC service through `zinder-client` 0.42.0.
 Use Rust 1.100 or later and a server at native contract revision 20 or later.
 Hosts that connect with `ZinderChainSource::connect_remote` supply the endpoint
 and network. The endpoint must serve native `WalletQuery`. The Zcash Foundation
 does not host a native `WalletQuery` endpoint, and its [public Zinder
-hosts](https://github.com/ZcashFoundation/zinder/blob/v0.41.0/docs/reference/public-endpoints.md)
+hosts](https://github.com/ZcashFoundation/zinder/blob/v0.42.0/docs/reference/public-endpoints.md)
 serve only the lightwalletd protocol, which Zally does not use. Run your own
 Zinder deployment with the `wallet` preset or use another operator's native
 endpoint. Hosts that pass their own
 `ChainIndex` handle to `from_chain_index` on the chain source or submitter must
-use the same SDK checkout as the adapter.
+pin `zinder-client = "=0.42.0"` to match the adapter.
 
 Run the funded conformance test only against a disposable Regtest node. It spends
 one mature coinbase derived from the harness's public test seed `[0x42; 32]`
@@ -129,7 +126,7 @@ The repo defines two nextest profiles:
 
 The probe needs a native `WalletQuery` Testnet endpoint. To run your own node
 and indexer, follow the [Zinder Testnet deployment
-guide](https://github.com/ZcashFoundation/zinder/blob/v0.29.0/docs/runbooks/deploying.md#quickstart-with-docker-compose).
+guide](https://github.com/ZcashFoundation/zinder/blob/v0.42.0/docs/runbooks/deploying.md#quickstart-with-docker-compose).
 Wait for the native query reader to become ready. Its native address is
 `http://127.0.0.1:19102` in the Compose quickstart. To use another operator's
 endpoint, use its native `WalletQuery` address instead.

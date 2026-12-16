@@ -1,2 +1,0 @@
-# scripts/prepare-zinder-sdk.py selects an unpublished SDK for this checkout.
-include = [{ path = "../.tmp/zinder-sdk.toml", optional = true }]

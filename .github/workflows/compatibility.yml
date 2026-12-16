@@ -29,15 +29,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - &checkout-zinder-sdk
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ZcashFoundation/zinder
-          ref: 3f198cdaf20dbd00f521bf97928df437dbb7f55a # ZcashFoundation/zinder#1307
-          path: .tmp/zinder-sdk
-          persist-credentials: false
-      - &select-zinder-sdk
-        run: python3 scripts/prepare-zinder-sdk.py .tmp/zinder-sdk
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.152
@@ -59,8 +50,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - *checkout-zinder-sdk
-      - *select-zinder-sdk
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-machete@0.10.1,cargo-deny@0.22.2
@@ -77,8 +66,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - *checkout-zinder-sdk
-      - *select-zinder-sdk
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-semver-checks@0.51.0
@@ -97,12 +84,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - *checkout-zinder-sdk
-      - *select-zinder-sdk
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ZcashFoundation/zinder
-          ref: 33ed92a19113050a26c5d133113a6cd2710dd142 # v0.29.0
+          ref: d9fceb301d66c332cd526d8d865a87d8cfdd40fc # v0.42.0
           path: zinder
           sparse-checkout: scripts/wallet-clients
           persist-credentials: false
@@ -121,8 +106,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - *checkout-zinder-sdk
-      - *select-zinder-sdk
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.152
