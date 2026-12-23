@@ -54,7 +54,9 @@ A transparent output found below the wallet's birthday now lowers the birthday t
 output's height. This can happen during the upgrade, or later whenever the wallet
 refreshes its transparent outputs. The next syncs scan the added blocks. Until they
 finish, the fully scanned height drops, transaction history omits newer entries, and
-pending broadcasts wait longer for a verdict. Shielded notes stay spendable. See
+pending broadcasts wait longer for a verdict. Shielded notes stay spendable, except for
+short periods while the wallet scans the newest blocks. The balance then reads 0 and
+payments fail; retry them after the next syncs. See
 [rescans below the birthday](docs/runbooks/upgrade-wallet-database.md#rescans-below-the-birthday).
 
 These behaviors also change with the new librustzcash releases:

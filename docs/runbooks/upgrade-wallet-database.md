@@ -19,7 +19,14 @@ The next syncs scan every block from the new birthday up to the old one, includi
 - Transaction history omits everything mined above that height.
 - A pending broadcast gets no verdict above that height, so its idempotency key and its inputs stay reserved for longer.
 
-Shielded notes the wallet could already spend stay spendable. Do not reset the wallet. Wait for the scanned height to reach the tip. To avoid a surprise rescan, create or restore a wallet with a birthday at or below its first transparent payment.
+Shielded notes the wallet could already spend stay spendable, except for short periods while the wallet scans the newest blocks. During such a period the shielded spendable balance reads 0. Payments fail with `WalletError::InsufficientBalance`, or with `WalletError::ProposalRejected` of kind `Other` and the reason `ScanRequired`. Both report `not_retryable`, so a host that follows the posture does not retry them. The period can start in two ways:
+
+- The old birthday was within about 100 blocks of the tip. It lasts until the next syncs scan those newest blocks.
+- During the rescan, three or more blocks arrive between two sync steps. It lasts until the wallet scans them.
+
+The notes become spendable again before the rescan of the older blocks finishes. Let sync continue, then retry the payment. Do not reset the wallet.
+
+The rescan is complete when the scanned height reaches the tip. To avoid a surprise rescan, create or restore a wallet with a birthday at or below its first transparent payment.
 
 ## Outstanding signing requests
 
