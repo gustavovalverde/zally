@@ -54,7 +54,7 @@ impl TransactionParseError {
 /// Parses serialized Zcash transaction bytes and returns the committed expiry height.
 ///
 /// The linked librustzcash reader dispatches on the version header carried in
-/// the bytes. Zcash v5 and v6 transactions carry the consensus branch id and
+/// the bytes. Zcash v5 and later transactions carry the consensus branch id and
 /// expiry height in their own header fragments, so the parser does not accept a
 /// caller-selected network or version.
 ///
@@ -432,6 +432,30 @@ mod tests {
             ),
             Err(UnmineableReason::ConsensusBranchMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn mainnet_nu8_activation_comes_from_zcash_protocol() {
+        const MAINNET_NU8_ACTIVATION_HEIGHT: u32 = 3_685_000;
+        let last_nu7_parent = BlockHeight::from(MAINNET_NU8_ACTIVATION_HEIGHT - 2);
+        let last_nu7_block = BlockHeight::from(MAINNET_NU8_ACTIVATION_HEIGHT - 1);
+        let signed_under_nu7 = header_of(&build_v6_on(BranchId::Nu7, 3_685_100));
+        assert_eq!(
+            signed_under_nu7.check_mineable(Network::Mainnet, last_nu7_parent),
+            Ok(())
+        );
+        assert_eq!(
+            signed_under_nu7.check_mineable(Network::Mainnet, last_nu7_block),
+            Err(UnmineableReason::ConsensusBranchMismatch {
+                signed_branch_id: BranchId::Nu7,
+                next_branch_id: BranchId::Nu8,
+            })
+        );
+        let signed_under_nu8 = header_of(&build_v6_on(BranchId::Nu8, 3_685_100));
+        assert_eq!(
+            signed_under_nu8.check_mineable(Network::Mainnet, last_nu7_block),
+            Ok(())
+        );
     }
 
     #[test]

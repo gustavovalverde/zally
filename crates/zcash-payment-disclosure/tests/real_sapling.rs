@@ -12,27 +12,42 @@ use zcash_payment_disclosure::{
     verify_disclosure,
 };
 use zcash_primitives::transaction::{
+    TxVersion,
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317,
 };
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
-    consensus::{NetworkUpgrade, Parameters, TEST_NETWORK},
+    consensus::{BranchId, NetworkUpgrade, Parameters, TEST_NETWORK},
     memo::MemoBytes,
     value::Zatoshis,
 };
 use zcash_transparent::builder::{NoPqKeys, TransparentSigningSet};
 
 const INPUT_AMOUNT_ZAT: u64 = 100_000;
-const OUTPUT_AMOUNT_ZAT: u64 = 90_000;
 
 #[test]
 #[ignore = "requires Sapling proving parameters in the platform default location"]
+fn real_sapling_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    sapling_round_trip(NetworkUpgrade::Nu5, TxVersion::V5)
+}
+
+/// ZIP 219 still allows a Sapling output at NU8 when the transaction spends more from Sapling
+/// than it pays into it.
+#[test]
+#[ignore = "requires Sapling proving parameters in the platform default location"]
+fn sapling_round_trip_in_a_version_7_nu8_transaction() -> Result<(), Box<dyn std::error::Error>> {
+    sapling_round_trip(NetworkUpgrade::Nu8, TxVersion::V7)
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "the single end-to-end test keeps the note, transaction, disclosure, and evidence chain visible"
 )]
-fn real_sapling_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+fn sapling_round_trip(
+    upgrade: NetworkUpgrade,
+    tx_version: TxVersion,
+) -> Result<(), Box<dyn std::error::Error>> {
     let prover = LocalTxProver::with_default_location().ok_or("Sapling parameters unavailable")?;
     let (spend_verifying_key, _) = prover.verifying_keys();
     let prepared_spend_verifying_key = spend_verifying_key.prepare();
@@ -52,8 +67,11 @@ fn real_sapling_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let merkle_path = witness.path().ok_or("synthetic witness has no path")?;
 
     let target_height = TEST_NETWORK
-        .activation_height(NetworkUpgrade::Nu5)
-        .ok_or("NU5 activation height missing")?;
+        .activation_height(upgrade)
+        .ok_or("upgrade activation height missing")?;
+    let output_amount = (Zatoshis::const_from_u64(INPUT_AMOUNT_ZAT)
+        - zip317::minimum_fee(&TEST_NETWORK, target_height))
+    .ok_or("the fee exceeds the input")?;
     let mut builder = Builder::new(
         TEST_NETWORK,
         target_height,
@@ -65,6 +83,7 @@ fn real_sapling_round_trip() -> Result<(), Box<dyn std::error::Error>> {
             ironwood_padding: BundlePadding::DEFAULT,
         },
     );
+    builder.propose_version::<Infallible>(tx_version)?;
     builder.add_sapling_spend::<Infallible>(
         full_viewing_key.fvk().clone(),
         input_note,
@@ -73,7 +92,7 @@ fn real_sapling_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     builder.add_sapling_output::<Infallible>(
         Some(*spending_key.expsk().ovk()),
         recipient,
-        Zatoshis::const_from_u64(OUTPUT_AMOUNT_ZAT),
+        output_amount,
         MemoBytes::empty(),
     )?;
     let built = builder.build(
@@ -87,6 +106,11 @@ fn real_sapling_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         &zip317::FeeRule::standard(),
     )?;
     let transaction = built.transaction();
+    assert_eq!(transaction.version(), tx_version);
+    assert_eq!(
+        transaction.consensus_branch_id(),
+        BranchId::for_height(&TEST_NETWORK, target_height)
+    );
     let sapling_bundle = transaction
         .sapling_bundle()
         .ok_or("synthetic transaction has no Sapling bundle")?;
@@ -152,7 +176,7 @@ fn real_sapling_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(evidence.sapling_outputs()[0].recipient(), recipient);
     assert_eq!(
         evidence.sapling_outputs()[0].amount_zat(),
-        OUTPUT_AMOUNT_ZAT
+        output_amount.into_u64()
     );
     let mut empty_memo = [0; 512];
     empty_memo[0] = 0xf6;

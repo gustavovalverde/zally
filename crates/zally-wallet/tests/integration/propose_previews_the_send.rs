@@ -14,6 +14,7 @@ use zcash_protocol::consensus::BranchId;
 use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_transparent::address::{Script, TransparentAddress};
 
+use super::ironwood_note_fixtures::{foreign_sapling_address, regtest_with_nu8_at};
 use super::reorg_fixtures::{
     ChainWallet, FixtureError, PRE_FUNDING_TIP_HEIGHT, SPEND_TIP_HEIGHT, funded_chain_on,
     paid_fee_zat, regtest_with_nu7_from_height_one, spent_output_zat, sync_to_tip,
@@ -139,6 +140,36 @@ async fn a_preview_takes_the_expiry_delta_of_the_upgrade_its_target_height_activ
         "the first NU7 height takes the NU7 delta, not the delta of the tip's branch"
     );
     assert_eq!(at_activation.expiry_height(), expiry_of(paying));
+    Ok(())
+}
+
+/// ZIP 219 closes the Sapling pool to new value from NU8. Notes already in it stay spendable,
+/// also to another Sapling address, because such a payment only takes value out of the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sapling_note_pays_sapling_and_transparent_recipients_at_nu8() -> Result<(), FixtureError>
+{
+    let nu8_activation_height = SPEND_TIP_HEIGHT + 1;
+    let network = regtest_with_nu8_at(nu8_activation_height);
+    for recipient in [transparent_recipient(network), sapling_recipient(network)?] {
+        let base = wallet_with_spendable_note(network, SPEND_TIP_HEIGHT).await?;
+
+        let preview = preview(&base, recipient.clone()).await?;
+        let sent = send(&base, recipient).await?;
+
+        let [paying] = sent.transactions.as_slice() else {
+            return Err(FixtureError::Fixture("the payment is one transaction"));
+        };
+        assert_eq!(paying.consensus_branch_id(), BranchId::Nu8);
+        let sapling_balance_zat = paying
+            .sapling_bundle()
+            .map(|bundle| i64::from(*bundle.value_balance()));
+        assert!(
+            sapling_balance_zat.is_some_and(|balance_zat| balance_zat >= 0),
+            "the payment adds nothing to the Sapling pool: {sapling_balance_zat:?}"
+        );
+        assert_eq!(preview.fee_zat().as_u64(), sent.fee_zat()?);
+        assert_eq!(preview.expiry_height(), expiry_of(paying));
+    }
     Ok(())
 }
 
@@ -276,6 +307,14 @@ fn transparent_recipient(network: Network) -> PaymentRecipient {
         .encode(&network.to_parameters()),
         network,
     }
+}
+
+fn sapling_recipient(network: Network) -> Result<PaymentRecipient, FixtureError> {
+    Ok(PaymentRecipient::SaplingAddress {
+        encoded: foreign_sapling_address(network)
+            .ok_or(FixtureError::Fixture("Sapling recipient"))?,
+        network,
+    })
 }
 
 fn zatoshis(zat: u64) -> Result<Zatoshis, FixtureError> {

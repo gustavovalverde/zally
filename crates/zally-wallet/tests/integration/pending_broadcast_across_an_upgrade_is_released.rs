@@ -1,15 +1,14 @@
-//! A broadcast built under NU6.3 and still pending when NU7 activates is reported as unmineable
+//! A broadcast still pending when the next network upgrade activates is reported as unmineable
 //! exactly once, its recorded inputs are released, and its idempotency key then creates one
 //! replacement.
 //!
-//! The wallet runs on a Regtest chain where every upgrade through NU6.3 activates at height 1
-//! and NU7 at height 120. At tip 110 it shields a transparent UTXO through
-//! `Wallet::shield_transparent_funds`, which builds a version 6 transaction on the NU6.3 branch
-//! that expires at height 151 and records its transparent input as pending. The chain never
-//! mines it. Each `Wallet::sync` judges the broadcast at the lower of the scanned height and the
-//! settled tip; once the block after that height is an NU7 block, the broadcast can never be
-//! mined. The wallet flags pending inputs as stale after one millisecond, which must never
-//! retire them.
+//! The wallet runs on a Regtest chain whose next upgrade, NU7 or NU8, activates at height 120.
+//! At tip 110 it shields a transparent UTXO through `Wallet::shield_transparent_funds`, which
+//! builds a version 6 transaction on the earlier branch that expires after the activation, and
+//! records its transparent input as pending. The chain never mines it. Each `Wallet::sync`
+//! judges the broadcast at the lower of the scanned height and the settled tip; once the block
+//! after that height follows the later branch, the broadcast can never be mined. The wallet
+//! flags pending inputs as stale after one millisecond, which must never retire them.
 
 use std::time::Duration;
 
@@ -18,7 +17,7 @@ use tempfile::TempDir;
 use zally_chain::{
     SubmitOutcome, Submitter, SubmitterError, parse_transaction_header, parse_transaction_id,
 };
-use zally_core::{AccountId, BlockHeight, BranchId, IdempotencyKey, Network, TxId, Zatoshis};
+use zally_core::{AccountId, BlockHeight, IdempotencyKey, Network, TxId, Zatoshis};
 use zally_keys::{SeedMaterial, SeedSealing as _};
 use zally_storage::{Sqlite, SqliteOptions, StorageError, TransparentUtxoRow, WalletStorage as _};
 use zally_testkit::{
@@ -28,38 +27,20 @@ use zally_wallet::{
     SendOutcome, ShieldTransparentPlan, Wallet, WalletError, WalletEvent, WalletEventStream,
     WalletOptions,
 };
-use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_transparent::address::Script;
 
-const NU7_ACTIVATION_HEIGHT: u32 = 120;
+use super::ironwood_note_fixtures::UpgradeCrossing;
+
+const UPGRADE_HEIGHT: u32 = 120;
 const BUILD_TIP_HEIGHT: u32 = 110;
 const ANCHOR_WINDOW_START_HEIGHT: u32 = 100;
 const TRANSPARENT_FUNDING_TX_ID: [u8; 32] = [0x77; 32];
 const REPLACEMENT_FUNDING_TX_ID: [u8; 32] = [0x78; 32];
 /// Blocks the settled tip trails the visible tip by when Zinder's reorg window is 1000.
 const SETTLED_LAG_BLOCKS: u32 = 1_000;
-const SHIELD_KEY: &str = "shield-before-nu7";
+const SHIELD_KEY: &str = "shield-before-upgrade";
 const TRANSPARENT_UTXO_ZAT: u64 = 1_000_000;
 const SHIELDING_THRESHOLD_ZAT: u64 = 1_000;
-
-#[allow(
-    clippy::expect_used,
-    reason = "the activation table is a literal in upgrade order"
-)]
-fn regtest_with_nu7_at_one_hundred_twenty() -> Network {
-    let local = LocalNetwork::new(&[
-        (
-            zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
-            1u32.into(),
-        ),
-        (
-            zcash_protocol::consensus::NetworkUpgrade::Nu7,
-            NU7_ACTIVATION_HEIGHT.into(),
-        ),
-    ])
-    .expect("the Regtest activation table is ordered");
-    Network::Regtest(local)
-}
 
 /// Moves the mock chain to `visible`/`settled` and syncs until the wallet reports no blocks.
 async fn sync_to(
@@ -129,7 +110,15 @@ async fn wallet_with_pending_shielding() -> Result<PendingShieldingWallet, TestE
 async fn wallet_with_pending_shielding_using(
     options: WalletOptions,
 ) -> Result<PendingShieldingWallet, TestError> {
-    let network = regtest_with_nu7_at_one_hundred_twenty();
+    wallet_crossing(UpgradeCrossing::Nu6_3ToNu7, options).await
+}
+
+/// Same as [`wallet_with_pending_shielding_using`], crossing a caller-supplied upgrade.
+async fn wallet_crossing(
+    crossing: UpgradeCrossing,
+    options: WalletOptions,
+) -> Result<PendingShieldingWallet, TestError> {
+    let network = crossing.network(UPGRADE_HEIGHT);
     let temp = TempDir::new()?;
     let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
     let spend_path = temp.path().join(zcash_proofs::SAPLING_SPEND_NAME);
@@ -244,6 +233,16 @@ async fn shield(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broadcast_signed_before_nu7_is_reported_once_across_a_long_settled_lag()
 -> Result<(), TestError> {
+    crossed_broadcast_is_reported_once(UpgradeCrossing::Nu6_3ToNu7).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broadcast_signed_before_nu8_is_reported_once_across_a_long_settled_lag()
+-> Result<(), TestError> {
+    crossed_broadcast_is_reported_once(UpgradeCrossing::Nu7ToNu8).await
+}
+
+async fn crossed_broadcast_is_reported_once(crossing: UpgradeCrossing) -> Result<(), TestError> {
     let PendingShieldingWallet {
         wallet,
         account_id,
@@ -252,7 +251,7 @@ async fn broadcast_signed_before_nu7_is_reported_once_across_a_long_settled_lag(
         pending_tx_id,
         temp: _temp,
         ..
-    } = wallet_with_pending_shielding().await?;
+    } = wallet_crossing(crossing, WalletOptions::default()).await?;
     assert_eq!(
         pending_inputs_of(&wallet, account_id).await?,
         vec![pending_tx_id],
@@ -261,9 +260,9 @@ async fn broadcast_signed_before_nu7_is_reported_once_across_a_long_settled_lag(
     let mut events = wallet.observe();
     tokio::time::sleep(Duration::from_millis(10)).await;
 
-    // The chain runs far past NU7 while the settled tip stays on the last block whose
-    // successor is still an NU6.3 block, as it does behind Zinder's reorg window.
-    let lagging_settled = NU7_ACTIVATION_HEIGHT - 2;
+    // The chain runs far past the upgrade while the settled tip stays on the last block whose
+    // successor is still on the earlier branch, as it does behind Zinder's reorg window.
+    let lagging_settled = UPGRADE_HEIGHT - 2;
     sync_to(
         &wallet,
         &chain,
@@ -280,8 +279,8 @@ async fn broadcast_signed_before_nu7_is_reported_once_across_a_long_settled_lag(
     assert_eq!(snapshot.inputs.len(), 1, "an old, unjudged input is kept");
     assert!(snapshot.inputs[0].is_stale, "and flagged as stale");
 
-    // The settled tip reaches the last NU6.3 block, so the next block is an NU7 block.
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    // The block after the settled tip is the first one of the later upgrade.
+    let settled = UPGRADE_HEIGHT - 1;
     sync_to(
         &wallet,
         &chain,
@@ -295,7 +294,8 @@ async fn broadcast_signed_before_nu7_is_reported_once_across_a_long_settled_lag(
     let (reported_tx_id, reason) = &reports[0];
     assert_eq!(*reported_tx_id, pending_tx_id);
     assert!(
-        reason.contains("Nu6_3") && reason.contains("Nu7"),
+        reason.contains(&format!("{:?}", crossing.branch_before()))
+            && reason.contains(&format!("{:?}", crossing.branch_after())),
         "the reason names both consensus branches: {reason}"
     );
     assert!(
@@ -315,6 +315,16 @@ async fn broadcast_signed_before_nu7_is_reported_once_across_a_long_settled_lag(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unmineable_broadcast_frees_its_idempotency_key_for_one_replacement()
 -> Result<(), TestError> {
+    crossed_broadcast_frees_its_key(UpgradeCrossing::Nu6_3ToNu7).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broadcast_crossing_nu8_frees_its_idempotency_key_for_one_replacement()
+-> Result<(), TestError> {
+    crossed_broadcast_frees_its_key(UpgradeCrossing::Nu7ToNu8).await
+}
+
+async fn crossed_broadcast_frees_its_key(crossing: UpgradeCrossing) -> Result<(), TestError> {
     let PendingShieldingWallet {
         wallet,
         account_id,
@@ -324,7 +334,7 @@ async fn unmineable_broadcast_frees_its_idempotency_key_for_one_replacement()
         submitter,
         pending_tx_id,
         temp: _temp,
-    } = wallet_with_pending_shielding().await?;
+    } = wallet_crossing(crossing, WalletOptions::default()).await?;
 
     // While the broadcast can still be mined, its key answers with it, submitted again.
     assert_eq!(
@@ -334,7 +344,7 @@ async fn unmineable_broadcast_frees_its_idempotency_key_for_one_replacement()
     assert_eq!(submitter.distinct_transaction_count(), 1);
 
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     sync_to(&wallet, &chain, &chain_handle, settled + 6, settled).await?;
     assert_eq!(unmineable_reports(&mut events).await.len(), 1);
 
@@ -366,7 +376,7 @@ async fn unmineable_broadcast_frees_its_idempotency_key_for_one_replacement()
         parse_transaction_header(&replacement_bytes)
             .map_err(|_| TestError::Fixture("replacement does not parse"))?
             .consensus_branch_id(),
-        Some(BranchId::Nu7)
+        Some(crossing.branch_after())
     );
 
     assert_eq!(
@@ -393,7 +403,7 @@ async fn a_sync_without_a_driver_holds_verdicts_under_a_shallow_source_reorg_win
     } = wallet_with_pending_shielding().await?;
     chain_handle.set_reorg_window_blocks(100);
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     sync_to(&wallet, &chain, &chain_handle, settled + 6, settled).await?;
     assert!(
         unmineable_reports(&mut events).await.is_empty(),
@@ -450,7 +460,7 @@ async fn a_verdict_the_source_cannot_check_waits_and_is_reported_once() -> Resul
     } = wallet_with_pending_shielding().await?;
     chain_handle.set_transaction_status_mode(MockTransactionStatusMode::CapabilityMissing);
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     sync_to(&wallet, &chain, &chain_handle, settled + 6, settled).await?;
     wallet.sync(&chain).await?;
 
@@ -490,7 +500,7 @@ async fn an_absence_the_source_cannot_prove_never_frees_the_key() -> Result<(), 
         first_available_height: BlockHeight::from(ANCHOR_WINDOW_START_HEIGHT),
     });
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     sync_to(&wallet, &chain, &chain_handle, settled + 6, settled).await?;
     wallet.sync(&chain).await?;
 
@@ -547,7 +557,7 @@ async fn a_hung_status_lookup_neither_hangs_the_sync_nor_frees_the_key() -> Resu
     .await?;
     chain_handle.set_transaction_status_mode(MockTransactionStatusMode::Hanging);
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     tokio::time::timeout(
         Duration::from_mins(1),
         sync_to(&wallet, &chain, &chain_handle, settled + 6, settled),
@@ -576,7 +586,7 @@ async fn a_verdict_waits_for_a_source_epoch_that_covers_the_judged_height() -> R
         ..
     } = wallet_with_pending_shielding().await?;
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     // The wallet records the settled tip while the source cannot check the broadcast.
     chain_handle.set_transaction_status_mode(MockTransactionStatusMode::CapabilityMissing);
     sync_to(&wallet, &chain, &chain_handle, settled + 6, settled).await?;
@@ -625,7 +635,7 @@ async fn a_shallow_source_window_a_sync_read_lifts_once_the_source_meets_the_min
     } = wallet_with_pending_shielding().await?;
     chain_handle.set_reorg_window_blocks(100);
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     sync_to(&wallet, &chain, &chain_handle, settled + 6, settled).await?;
     record_transparent_utxo(&wallet, &storage, account_id, REPLACEMENT_FUNDING_TX_ID).await?;
     let replacement_key = IdempotencyKey::try_from("shield-after-window-lifts")
@@ -686,7 +696,7 @@ async fn concurrent_syncs_report_an_unmineable_broadcast_once() -> Result<(), Te
         ..
     } = wallet_with_pending_shielding().await?;
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     if !chain_handle.set_chain_tips(BlockHeight::from(settled + 6), BlockHeight::from(settled)) {
         return Err(TestError::Fixture("settled tip above visible tip"));
     }
@@ -729,7 +739,7 @@ async fn a_birthday_rebuild_keeps_judging_an_in_flight_broadcast() -> Result<(),
     );
 
     let mut events = wallet.observe();
-    let settled = NU7_ACTIVATION_HEIGHT - 1;
+    let settled = UPGRADE_HEIGHT - 1;
     sync_to(&wallet, &chain, &chain_handle, settled + 6, settled).await?;
     let reports = unmineable_reports(&mut events).await;
     assert_eq!(

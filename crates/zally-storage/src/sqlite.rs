@@ -9380,6 +9380,34 @@ mod tests {
         assert_eq!(mapped.posture(), FailurePosture::NotRetryable);
     }
 
+    /// Upstream reports a tree conflict as a continuity error, but only a rebuild cures it.
+    #[test]
+    fn map_scan_error_separates_a_scanner_tree_conflict_from_a_reorg() {
+        use zcash_client_backend::data_api::chain::error::Error as ChainError;
+        use zcash_client_backend::scanning::ScanError;
+
+        let at_height = zcash_protocol::consensus::BlockHeight::from_u32(7);
+        let conflict: TestChainError = ChainError::Scan(ScanError::CommitmentTreeConflict {
+            pool: zcash_protocol::ShieldedPool::Ironwood,
+            at_height,
+            address: incrementalmerkletree::Address::from_parts(0.into(), 0),
+        });
+        assert!(matches!(
+            map_scan_error(&conflict),
+            StorageError::CommitmentTreeConflict { .. }
+        ));
+
+        let replaced_block: TestChainError = ChainError::Scan(ScanError::BlockHashMismatch {
+            at_height,
+            stored: zcash_primitives::block::BlockHash([1; 32]),
+            scanned: zcash_primitives::block::BlockHash([2; 32]),
+        });
+        assert!(matches!(
+            map_scan_error(&replaced_block),
+            StorageError::ChainReorgDetected { at_height } if at_height.as_u32() == 7
+        ));
+    }
+
     #[test]
     fn map_scan_error_leaves_other_insertion_errors_opaque() {
         let err: TestChainError = zcash_client_backend::data_api::chain::error::Error::Wallet(

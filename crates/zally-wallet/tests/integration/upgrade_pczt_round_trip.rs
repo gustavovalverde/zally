@@ -1,35 +1,52 @@
-//! A PCZT created at an NU7 target height round-trips through Zally's PCZT roles and extracts
-//! to a version 6 transaction on the NU7 consensus branch with the NU7 default expiry.
+//! A PCZT created at an NU7 or NU8 target height round-trips through Zally's PCZT roles and
+//! extracts to a version 6 transaction on that upgrade's consensus branch, with its default
+//! expiry.
 //!
 //! The wallet runs on the [`ironwood_note_fixtures`](super::ironwood_note_fixtures) chain and
 //! creates (storage `create_pczt`), proves (`Prover`), signs (`Signer`), and extracts (storage
 //! `extract_and_store_pczt`, the wallet's extraction path) a payment PCZT spending its note.
 //!
-//! On a chain where NU7 activates after the PCZT is created, the PCZT is bound to the NU6.3
-//! branch, and the wallet refuses it once NU7 is the next block, releasing the note it held.
+//! When the next upgrade activates after the PCZT is created, the PCZT stays bound to the
+//! earlier branch. The wallet refuses it once the upgrade's first block is next, and releases
+//! the note it held.
 
 use super::fixtures::CountingSealing;
 use tempfile::TempDir;
 use zally_chain::{SubmitterError, UnmineableReason};
-use zally_core::{BlockHeight, PaymentRecipient, TxId};
+use zally_core::{BlockHeight, IdempotencyKey, PaymentRecipient, TxId};
 use zally_keys::{SeedMaterial, SeedSealing as _};
 use zally_pczt::{Combiner, PcztBytes, Prover, Redactor, Signer};
-use zally_storage::{ProposalPaymentRequest, ScanRequest, WalletStorage};
+use zally_storage::{ProposalPaymentRequest, ProposalRejectionKind, ScanRequest, WalletStorage};
 use zally_testkit::{InMemorySealing, MockChainSource, MockSubmitter};
-use zally_wallet::{ProposalPlan, RetryPolicy, Wallet, WalletError};
+use zally_wallet::{
+    ExportPaymentDisclosurePlan, ProposalPlan, RetryPolicy, SendPaymentPlan, Wallet, WalletError,
+};
+use zcash_payment_disclosure::{PaymentDisclosureProfile, verify_disclosure};
 use zcash_primitives::transaction::builder::default_tx_expiry_delta;
 use zcash_primitives::transaction::{Transaction, TxVersion};
 use zcash_protocol::consensus::BranchId;
 
 use super::ironwood_note_fixtures::{
-    IronwoodNoteWallet, PAYMENT_ZAT, PCZT_CHAIN_TIP_HEIGHT, TestError, block, empty_tree_state,
-    nu7_transaction_id, open_storage, open_wallet, regtest_with_nu7_at, scan_empty_chain,
-    scan_ironwood_note, shield_into_ironwood, wallet_with_ironwood_note, zatoshis,
+    IronwoodNoteWallet, PAYMENT_ZAT, PCZT_CHAIN_TIP_HEIGHT, TestError, UpgradeCrossing, block,
+    empty_tree_state, foreign_sapling_address, nu7_transaction_id, open_storage, open_wallet,
+    regtest_with_nu7_at, regtest_with_nu8_at, scan_empty_chain, scan_ironwood_note,
+    shield_into_ironwood, wallet_with_ironwood_note, zatoshis,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pczt_at_nu7_round_trips_through_prover_signer_and_extractor() -> Result<(), TestError> {
-    let network = regtest_with_nu7_at(1);
+    pczt_round_trips(regtest_with_nu7_at(1), BranchId::Nu7).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pczt_at_nu8_round_trips_through_prover_signer_and_extractor() -> Result<(), TestError> {
+    pczt_round_trips(regtest_with_nu8_at(1), BranchId::Nu8).await
+}
+
+async fn pczt_round_trips(
+    network: zally_core::Network,
+    branch_id: BranchId,
+) -> Result<(), TestError> {
     let temp = TempDir::new()?;
     let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
         .map_err(|err| TestError::fixture(err.to_string()))?;
@@ -62,7 +79,7 @@ async fn pczt_at_nu7_round_trips_through_prover_signer_and_extractor() -> Result
     let extracted_by_role = zally_pczt::Extractor::new().extract(signed.clone())?;
     let extracted = storage.extract_and_store_pczt(signed.into_bytes()).await?;
 
-    let transaction = Transaction::read(extracted.raw_bytes.as_slice(), BranchId::Nu7)?;
+    let transaction = Transaction::read(extracted.raw_bytes.as_slice(), branch_id)?;
     assert!(transaction.sapling_bundle().is_none());
     assert_eq!(
         extracted_by_role.tx_id, extracted.tx_id,
@@ -77,18 +94,17 @@ async fn pczt_at_nu7_round_trips_through_prover_signer_and_extractor() -> Result
     assert_eq!(
         transaction_fee_zat(&Transaction::read(
             extracted_by_role.raw_bytes.as_slice(),
-            BranchId::Nu7
+            branch_id
         )?)?,
         fee_zat
     );
     let target_height = PCZT_CHAIN_TIP_HEIGHT + 1;
     assert_eq!(transaction.version(), TxVersion::V6);
-    assert_eq!(transaction.consensus_branch_id(), BranchId::Nu7);
-    assert_eq!(u32::from(transaction.consensus_branch_id()), 0x7719_0AD9);
+    assert_eq!(transaction.consensus_branch_id(), branch_id);
     assert!(transaction.ironwood_bundle().is_some());
     assert_eq!(
         u32::from(transaction.expiry_height()),
-        target_height + default_tx_expiry_delta(BranchId::Nu7)
+        target_height + default_tx_expiry_delta(branch_id)
     );
     Ok(())
 }
@@ -185,7 +201,6 @@ async fn spending_wallet(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_note_a_pczt_holds_stays_out_of_an_ironwood_sweep() -> Result<(), TestError> {
     use zally_chain::ShieldedPool;
-    use zally_core::IdempotencyKey;
     use zally_wallet::{SendShieldedSweepPlan, ShieldedSweepPlan};
 
     let network = regtest_with_nu7_at(1);
@@ -246,7 +261,7 @@ fn target_expiry_payment<'a>(
 ) -> Result<zally_wallet::SendPaymentPlan<'a>, TestError> {
     Ok(zally_wallet::SendPaymentPlan::conventional(
         account_id,
-        zally_core::IdempotencyKey::try_from("pczt-target-expiry-0001")
+        IdempotencyKey::try_from("pczt-target-expiry-0001")
             .map_err(|err| TestError::fixture(err.to_string()))?,
         recipient.clone(),
         zatoshis(PAYMENT_ZAT)?,
@@ -255,13 +270,25 @@ fn target_expiry_payment<'a>(
     .with_target_expiry_height(target_expiry_height))
 }
 
-/// NU7 activation height for the chain on which a PCZT is created just before NU7.
-const LATE_NU7_ACTIVATION_HEIGHT: u32 = PCZT_CHAIN_TIP_HEIGHT + 3;
+/// Activation height of the later upgrade, just after the PCZT is created.
+const LATE_ACTIVATION_HEIGHT: u32 = PCZT_CHAIN_TIP_HEIGHT + 3;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pczt_created_before_nu7_is_refused_once_nu7_is_next_and_releases_its_note()
 -> Result<(), TestError> {
-    let network = regtest_with_nu7_at(LATE_NU7_ACTIVATION_HEIGHT);
+    crossing_refuses_the_pczt_and_releases_its_note(UpgradeCrossing::Nu6_3ToNu7).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pczt_created_before_nu8_is_refused_once_nu8_is_next_and_releases_its_note()
+-> Result<(), TestError> {
+    crossing_refuses_the_pczt_and_releases_its_note(UpgradeCrossing::Nu7ToNu8).await
+}
+
+async fn crossing_refuses_the_pczt_and_releases_its_note(
+    crossing: UpgradeCrossing,
+) -> Result<(), TestError> {
+    let network = crossing.network(LATE_ACTIVATION_HEIGHT);
     let temp = TempDir::new()?;
     let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
         .map_err(|err| TestError::fixture(err.to_string()))?;
@@ -291,11 +318,11 @@ async fn pczt_created_before_nu7_is_refused_once_nu7_is_next_and_releases_its_no
         None,
     );
 
-    // Created, proved, and signed while the next block is still an NU6.3 block.
+    // Created, proved, and signed while the next block is still on the earlier branch.
     let created = wallet.propose_pczt(payment.clone(), None).await?;
     assert_eq!(
         *created.parse()?.global().consensus_branch_id(),
-        u32::from(BranchId::Nu6_3)
+        u32::from(crossing.branch_before())
     );
     let signed = wallet
         .sign_pczt(&wallet.prove_pczt(&created).await?)
@@ -305,8 +332,8 @@ async fn pczt_created_before_nu7_is_refused_once_nu7_is_next_and_releases_its_no
         "the PCZT holds the wallet's only note"
     );
 
-    // The chain reaches the last NU6.3 block, so the next block is an NU7 block.
-    let stale_tip = LATE_NU7_ACTIVATION_HEIGHT - 1;
+    // The next block is the first one of the later upgrade.
+    let stale_tip = LATE_ACTIVATION_HEIGHT - 1;
     storage
         .update_chain_tip(BlockHeight::from(stale_tip))
         .await?;
@@ -322,10 +349,7 @@ async fn pczt_created_before_nu7_is_refused_once_nu7_is_next_and_releases_its_no
     let stale_tip = BlockHeight::from(stale_tip);
     storage.record_chain_tips(stale_tip, stale_tip).await?;
 
-    let crossed = Some(UnmineableReason::ConsensusBranchMismatch {
-        signed_branch_id: BranchId::Nu6_3,
-        next_branch_id: BranchId::Nu7,
-    });
+    let crossed = Some(crossed_branch(crossing));
     assert_eq!(
         unmineable_reason(&wallet.extract_pczt(&signed).await),
         crossed,
@@ -343,10 +367,137 @@ async fn pczt_created_before_nu7_is_refused_once_nu7_is_next_and_releases_its_no
     let recreated = wallet.propose_pczt(payment, None).await?;
     assert_eq!(
         *recreated.parse()?.global().consensus_branch_id(),
-        u32::from(BranchId::Nu7),
-        "the released note funds a PCZT for the NU7 branch"
+        u32::from(crossing.branch_after()),
+        "the released note funds a PCZT for the later branch"
     );
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_sent_at_nu8_can_be_disclosed_and_verified() -> Result<(), TestError> {
+    let network = regtest_with_nu8_at(1);
+    let temp = TempDir::new()?;
+    let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+        .map_err(|err| TestError::fixture(err.to_string()))?;
+    let (wallet, storage, account_id) = spending_wallet(network, &temp, &seed).await?;
+    let recipient = PaymentRecipient::UnifiedAddress {
+        encoded: storage
+            .derive_next_address(account_id)
+            .await?
+            .encode(&network.to_parameters()),
+        network,
+    };
+    let created = wallet
+        .propose_pczt(
+            ProposalPlan::conventional(account_id, recipient.clone(), zatoshis(PAYMENT_ZAT)?, None),
+            None,
+        )
+        .await?;
+    let signed = wallet
+        .sign_pczt(&wallet.prove_pczt(&created).await?)
+        .await?;
+    let extracted = storage.extract_and_store_pczt(signed.into_bytes()).await?;
+
+    let disclosure = wallet
+        .export_payment_disclosure(ExportPaymentDisclosurePlan::new(
+            extracted.tx_id,
+            recipient,
+            zatoshis(PAYMENT_ZAT)?,
+            b"nu8-disclosure".to_vec(),
+            PaymentDisclosureProfile::ZallyIronwood,
+        ))
+        .await?;
+    let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
+    let (spend_verifying_key, _) =
+        zcash_proofs::prover::LocalTxProver::from_bytes(&spend_bytes, &output_bytes)
+            .verifying_keys();
+    let evidence = verify_disclosure(
+        disclosure.portable(),
+        &extracted.raw_bytes,
+        (PCZT_CHAIN_TIP_HEIGHT + 1).into(),
+        &network.to_parameters(),
+        &spend_verifying_key.prepare(),
+    )
+    .map_err(|err| TestError::fixture(err.to_string()))?;
+    assert_eq!(
+        evidence.transaction_id().as_ref(),
+        extracted.tx_id.as_bytes()
+    );
+    assert_eq!(
+        evidence
+            .ironwood_outputs()
+            .iter()
+            .map(zcash_payment_disclosure::IronwoodOutputEvidence::amount_zat)
+            .collect::<Vec<_>>(),
+        [PAYMENT_ZAT]
+    );
+    Ok(())
+}
+
+/// An Ironwood note cannot fund a Sapling payment once ZIP 219 closes the Sapling pool to new
+/// value, so the preview, the PCZT, and the send all refuse it with the same kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sapling_deposit_is_refused_by_the_preview_the_pczt_and_the_send() -> Result<(), TestError>
+{
+    let network = regtest_with_nu8_at(1);
+    let temp = TempDir::new()?;
+    let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+        .map_err(|err| TestError::fixture(err.to_string()))?;
+    let (wallet, storage, account_id) = spending_wallet(network, &temp, &seed).await?;
+    let recipient = PaymentRecipient::SaplingAddress {
+        encoded: foreign_sapling_address(network)
+            .ok_or_else(|| TestError::fixture("Sapling recipient"))?,
+        network,
+    };
+    let payment =
+        ProposalPlan::conventional(account_id, recipient.clone(), zatoshis(PAYMENT_ZAT)?, None);
+    let submitter = MockSubmitter::accepting(network);
+    let idempotency_key = IdempotencyKey::try_from("sapling-deposit-0001")
+        .map_err(|_| TestError::fixture("idempotency key"))?;
+
+    let unlocked_zat = storage.get_account_balance(account_id).await?.ironwood_zat;
+    let previewed = wallet.propose(payment.clone()).await.map(|_| ());
+    let proposed = wallet.propose_pczt(payment, None).await.map(|_| ());
+    let sent = wallet
+        .send_payment(SendPaymentPlan::conventional(
+            account_id,
+            idempotency_key.clone(),
+            recipient,
+            zatoshis(PAYMENT_ZAT)?,
+            &submitter,
+        ))
+        .await
+        .map(|_| ());
+    for outcome in [previewed, proposed, sent] {
+        assert!(
+            matches!(
+                &outcome,
+                Err(WalletError::ProposalRejected {
+                    kind: ProposalRejectionKind::SaplingDepositForbidden,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(submitter.handle().submission_count(), 0);
+    assert_eq!(
+        storage.find_idempotent_submission(&idempotency_key).await?,
+        None
+    );
+    assert_eq!(
+        storage.get_account_balance(account_id).await?.ironwood_zat,
+        unlocked_zat,
+        "a refused payment leaves the note unlocked"
+    );
+    Ok(())
+}
+
+const fn crossed_branch(crossing: UpgradeCrossing) -> UnmineableReason {
+    UnmineableReason::ConsensusBranchMismatch {
+        signed_branch_id: crossing.branch_before(),
+        next_branch_id: crossing.branch_after(),
+    }
 }
 
 fn unmineable_reason<T>(outcome: &Result<T, WalletError>) -> Option<UnmineableReason> {
