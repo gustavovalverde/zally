@@ -87,7 +87,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ZcashFoundation/zinder
-          ref: 77f9ddd2a8600244486706f6c5aa93b01419e661 # v1.0.0-beta.1
+          ref: edb08d91fd067823bc87234632968edcf4dbec06 # main, after v1.0.0-beta.1
           path: zinder
           sparse-checkout: scripts/wallet-clients
           persist-credentials: false
