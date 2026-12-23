@@ -222,7 +222,10 @@ impl ZinderChainSource {
             zinder_client::IndexerError::RemoteFailure {
                 reason: zinder_client::ErrorReason::ChainEventCursorInvalid,
                 ..
-            } => ChainSourceError::ChainEventCursorInvalid,
+            }
+            | zinder_client::IndexerError::StoreReplaced { .. } => {
+                ChainSourceError::ChainEventCursorInvalid
+            }
             other => ChainSourceError::Indexer(other),
         }
     }
@@ -1576,6 +1579,12 @@ mod tests {
                 reason: zinder_client::ErrorReason::ChainEventCursorInvalid,
                 message: "cursor issued by another store".to_owned(),
                 retry_policy: zinder_client::RetryPolicy::ClientError,
+            }),
+            ChainSourceError::ChainEventCursorInvalid
+        ));
+        assert!(matches!(
+            ZinderChainSource::map_indexer_error(zinder_client::IndexerError::StoreReplaced {
+                reason: "cursor was issued by another store lineage".to_owned(),
             }),
             ChainSourceError::ChainEventCursorInvalid
         ));

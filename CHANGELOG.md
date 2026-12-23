@@ -28,6 +28,11 @@ that left the chain. Hosts that read chain events and store the cursor
 themselves receive `ChainSourceError::ChainEventCursorInvalid`. Discard the
 cursor and subscribe from `ChainEventStreamStart::EarliestRetained`.
 
+The sync driver also recovers when an operator rebuilds the endpoint's Zinder
+store. Zinder reports this as `STORE_REPLACED`, which Zally now returns as
+`ChainSourceError::ChainEventCursorInvalid` instead of an `Indexer` error with a
+`requires_operator` posture.
+
 A new wallet can start from a tree state proven against a block you trust,
 such as a checkpoint your host ships. Enable the new `zinder-history-proofs`
 feature on `zally-wallet` or `zally-chain`, and pass
