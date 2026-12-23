@@ -65,6 +65,21 @@ for your chosen tag before using them in a deployed application.
 | [Pay a batch](docs/adrs/0009-one-transaction-payment-requests.md) | `propose_payment_request`, then `send_payment_request` | Recipients share a transaction. Give each distinct request its own idempotency key. |
 | [Sweep a shielded pool](docs/adrs/0014-shielded-sweeps-pay-an-approved-quote.md) | `propose_shielded_sweep`, then `send_shielded_sweep` | Approve the complete quote. Active reservations block the sweep, and locked notes stay behind. |
 
+### Network upgrade support
+
+Zally supports network upgrades through NU7. NU8 is active on Mainnet from
+height 3,685,000 and on Testnet from height 4,726,000. From those heights, this
+version can scan compact blocks, but the following calls do not work:
+
+- Spends, shielding, sweeps, and PCZTs commit to the NU7 consensus branch, so
+  the network rejects them.
+- `sync_shielded_receive_memo` fails with `ChainSourceError::MalformedTransaction`
+  for a payment mined under NU8.
+- `observe_pending_receives` ends with `WalletError::MempoolTransactionUnverified`
+  at the first NU8 transaction in the mempool. Use canonical sync to find payments.
+- Payment disclosures cannot be created or verified for a transaction mined
+  under NU8.
+
 ### Verify the first wallet scan
 
 Enable `zinder-history-proofs` on `zally-wallet` and supply a checkpoint

@@ -90,7 +90,7 @@ impl MempoolSource for ZinderChainSource {
             .mempool_events(zinder_start)
             .await
             .map_err(map_mempool_error)?;
-        // Zinder 0.29 retains 65,536 cursors or 8 MiB per stream. End early so a consumer
+        // The Zinder client retains 65,536 cursors or 8 MiB per stream. End early so a consumer
         // can resume normally before the client reports capacity as a malformed response.
         Ok(bounded_event_stream(
             stream,

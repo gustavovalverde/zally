@@ -19,7 +19,15 @@ native API at `https://wallet.zfnd.org` for Mainnet and
 `ZinderChainSource::from_chain_index` or `ZinderSubmitter::from_chain_index`
 now pass an `Arc<dyn zinder_client::ChainIndex>` from `zinder-client = "=1.0.0-beta.1"`.
 Hosts that connect with
-`ZinderChainSource::connect_remote` need no code change.
+`ZinderChainSource::connect_remote` need no code change. A type that implements
+`ChainIndex` must also provide `network_upgrade_schedule`.
+
+This version does not support NU8, which is active on Mainnet from height
+3,685,000 and on Testnet from height 4,726,000. From those heights, Zally still
+scans compact blocks, but it cannot build a transaction the network accepts,
+fetch a memo from a mined transaction, observe pending receives, or create or
+verify a payment disclosure. See
+[network upgrade support](README.md#network-upgrade-support).
 
 Existing wallet databases need no migration or rescan. The chain-event cursor
 that a wallet saved from a Zinder 0.x endpoint is not valid on a 1.0 endpoint. The sync driver
@@ -27,6 +35,13 @@ discards it, replays the events the endpoint retains, and rewinds only blocks
 that left the chain. Hosts that read chain events and store the cursor
 themselves receive `ChainSourceError::ChainEventCursorInvalid`. Discard the
 cursor and subscribe from `ChainEventStreamStart::EarliestRetained`.
+
+Hosts that store mempool-event cursors must discard them when they move from a
+Zinder 0.x endpoint. Zinder reports a cursor it does not recognize without a
+typed reason, so Zally returns a retryable `ChainSourceError::Indexer` error
+instead of `MempoolCursorInvalid`, and retrying never succeeds. Read a fresh
+mempool snapshot and subscribe from its start. `Wallet::observe_pending_receives`
+keeps its cursor in memory and needs no change.
 
 The sync driver also recovers when an operator rebuilds the endpoint's Zinder
 store. Zinder reports this as `STORE_REPLACED`, which Zally now returns as

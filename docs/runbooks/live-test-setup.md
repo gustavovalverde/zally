@@ -13,6 +13,10 @@ The default validation gate (`cargo nextest run --profile=ci`) only runs in-proc
 - Credentials wired through environment variables (sensitive leaves never come from `ZALLY_*` env vars on the wallet side; the live-test runner is the only consumer).
 - An additional `--run-ignored=all` flag so `#[ignore]` tests execute.
 
+Public Mainnet and Testnet run NU8, which this version does not support. Live
+runs there cover compact-block sync and tree states, not spends, memos, or
+pending receives. See [network upgrade support](../../README.md#network-upgrade-support).
+
 ## Native wallet lifecycle conformance
 
 Zally reads the native `ChainIndex` and `WalletIndex` gRPC services through
