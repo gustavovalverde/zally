@@ -319,9 +319,9 @@ impl Wallet {
     ///
     /// For an account with a transparent key, this consumes an unused index in the external
     /// address window. Zally's SQLite default is 20 indices. Some indices cannot produce
-    /// every requested receiver, so fewer than 20 addresses may be available. A payment to an
-    /// address advances the window once it has 100 confirmations, even if its output was later
-    /// spent.
+    /// every requested receiver, so fewer than 20 addresses may be available. A payment is
+    /// settled once it has 100 confirmations, even if its output was later spent. Only a settled
+    /// payment to an address issued after the last settled one advances the window.
     ///
     /// Use [`Wallet::derive_next_address`] for shielded addresses without this limit.
     ///

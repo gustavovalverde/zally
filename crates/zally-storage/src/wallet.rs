@@ -842,7 +842,8 @@ pub trait WalletStorage: Send + Sync + 'static {
     ///
     /// For accounts with a P2PKH key, SQLite selects an unexposed index in the configured
     /// external window that can derive every requested receiver. The window advances
-    /// once a payment to an issued address has 100 confirmations. [`Self::derive_next_address`] omits transparent receivers.
+    /// once a payment to an address issued after the last settled one has 100 confirmations.
+    /// [`Self::derive_next_address`] omits transparent receivers.
     ///
     /// `not_retryable` on gap-limit exhaustion ([`StorageError::TransparentGapLimitReached`]) or
     /// unknown account; `retryable` on transient I/O.

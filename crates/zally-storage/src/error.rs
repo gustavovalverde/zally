@@ -253,15 +253,17 @@ pub enum StorageError {
     /// Every transparent address of one scope that the gap limit allows is in use, so the wallet
     /// cannot issue another yet.
     ///
-    /// A payment to one of those addresses frees room only once it has 100 confirmations.
+    /// A payment is settled once it has 100 confirmations. Only a settled payment to an address
+    /// issued after the last settled one frees room; one to an older address does not.
     /// Address issuance returns this for the `external` scope, and a ZIP 320 TEX payment for
     /// the `ephemeral` scope.
     ///
-    /// Posture: [`FailurePosture::NotRetryable`] until an earlier payment settles. Raising that
+    /// Posture: [`FailurePosture::NotRetryable`] until such a payment settles. Raising that
     /// scope's [`zally_core::TransparentGapLimit`] or issuing a shielded address avoids the wait.
     #[error(
         "the {scope} transparent gap limit is reached at address index {next_index}; the wallet \
-         can use another address once a payment to an earlier one has 100 confirmations"
+         can use another address once a payment to an address issued after the last settled \
+         one has 100 confirmations"
     )]
     TransparentGapLimitReached {
         /// The [`zally_core::TransparentGapLimit`] field that is exhausted: `external`,

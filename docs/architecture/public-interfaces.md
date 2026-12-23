@@ -93,7 +93,7 @@ A name must survive a change of its implementation.
 | `IdempotencyKey` | `zally-core` | Caller-supplied identifier for send-idempotency. `AsRef<str>` newtype. |
 | `HoldId` | `zally-core` | Wallet-issued opaque identifier for a `Hold`. UUID v4 by construction; safe to log. |
 | `Memo` | `zally-core` | ZIP-302 memo wrapper. Refuses construction over 512 bytes. |
-| `TransparentGapLimit` | `zally-core` | BIP-44 gap-limit policy (`external`, `internal`, `ephemeral`). Zally raises the external/ephemeral defaults above the upstream `GapLimits::default()` to avoid Sapling-diversifier-driven first-reservation failures on a randomly-seeded fresh wallet. A payment to an address frees room in its scope only at 100 confirmations; until then issuance fails with `StorageError::TransparentGapLimitReached`. |
+| `TransparentGapLimit` | `zally-core` | BIP-44 gap-limit policy (`external`, `internal`, `ephemeral`). Zally raises the external/ephemeral defaults above the upstream `GapLimits::default()` to avoid Sapling-diversifier-driven first-reservation failures on a randomly-seeded fresh wallet. Only a payment with 100 confirmations to an address issued after the last settled one frees room in its scope; until then issuance fails with `StorageError::TransparentGapLimitReached`. |
 | `Wallet` | `zally-wallet` | The operator-facing handle. Async API. |
 | `ShieldedReceiveMemo` | `zally-wallet` | The memo the wallet holds for a shielded receive: `NotRetrieved`, `Empty`, `Text`, or `Opaque` (SYNC-15). `Debug` names the variant only. |
 | `AccountBalance` | `zally-wallet` | Per-pool balance snapshot anchored to the persisted visible tip; network-tagged with mature/immature transparent split. |
