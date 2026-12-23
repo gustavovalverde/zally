@@ -112,6 +112,17 @@ pub(crate) async fn chain_wallet_on(
     options: WalletOptions,
     gap_limit: TransparentGapLimit,
 ) -> Result<ChainWallet, FixtureError> {
+    chain_wallet_from_birthday(network, 1, tip_height, options, gap_limit).await
+}
+
+/// Same as [`chain_wallet_on`], with the account's birthday at `birthday_height`.
+pub(crate) async fn chain_wallet_from_birthday(
+    network: Network,
+    birthday_height: u32,
+    tip_height: u32,
+    options: WalletOptions,
+    gap_limit: TransparentGapLimit,
+) -> Result<ChainWallet, FixtureError> {
     let temp = TempWalletPath::create()?;
     let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
     let spend_path = temp.dir().join(zcash_proofs::SAPLING_SPEND_NAME);
@@ -128,7 +139,7 @@ pub(crate) async fn chain_wallet_on(
     chain_handle.advance_tip(BlockHeight::from(tip_height));
     let (wallet, account_id, mnemonic) = Wallet::builder(network, sealing, storage.clone())
         .with_options(options)
-        .create(chain.as_ref(), BlockHeight::from(1))
+        .create(chain.as_ref(), BlockHeight::from(birthday_height))
         .await?;
     Ok(ChainWallet {
         temp,
@@ -236,13 +247,27 @@ pub(crate) async fn funded_chain_on(
         gap_limit,
     )
     .await?;
+    fund_chain_wallet(base, pre_funding_tip, 1, funding_zat).await
+}
+
+/// Shields a transparent UTXO worth `funding_zat`, mined at `utxo_height`, and mines the
+/// shielding transaction at `pre_funding_tip + 1` with the tip two blocks above it.
+///
+/// `base` is a fresh wallet on a chain whose tip is `pre_funding_tip - 100`.
+pub(crate) async fn fund_chain_wallet(
+    base: ChainWallet,
+    pre_funding_tip: u32,
+    utxo_height: u32,
+    funding_zat: u64,
+) -> Result<FundedChain, FixtureError> {
     // A scan chunk ends at a checkpoint; the one at `pre_funding_tip - 100` anchors the
     // shielding proposal's 100-confirmation policy.
     sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
     base.chain_handle
         .advance_tip(BlockHeight::from(pre_funding_tip));
     sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
-    record_transparent_utxo_worth(&base, TRANSPARENT_FUNDING_TX_ID, 1, funding_zat).await?;
+    record_transparent_utxo_worth(&base, TRANSPARENT_FUNDING_TX_ID, utxo_height, funding_zat)
+        .await?;
 
     let submitter = Arc::new(transaction_id_submitter(base.network));
     let shielding_key = IdempotencyKey::try_from(SHIELDING_KEY.to_owned())
@@ -320,6 +345,30 @@ pub(crate) async fn record_transparent_utxo_worth(
     mined_height: u32,
     funding_zat: u64,
 ) -> Result<Vec<u8>, FixtureError> {
+    let utxo = serve_transparent_utxo_worth(base, funding_tx_id, mined_height, funding_zat).await?;
+    base.storage
+        .record_transparent_utxos(
+            None,
+            vec![TransparentUtxoRow::new(
+                utxo.tx_id,
+                utxo.output_index,
+                utxo.value_zat,
+                utxo.confirmed_at_height,
+                utxo.script_pub_key_bytes.clone(),
+            )],
+        )
+        .await?;
+    Ok(utxo.script_pub_key_bytes)
+}
+
+/// Serves a transparent UTXO at a fresh receiver of the wallet without recording it, so only
+/// `Wallet::refresh_transparent_utxos` can find it.
+pub(crate) async fn serve_transparent_utxo_worth(
+    base: &ChainWallet,
+    funding_tx_id: [u8; 32],
+    mined_height: u32,
+    funding_zat: u64,
+) -> Result<TransparentUtxo, FixtureError> {
     let address = base
         .storage
         .derive_next_address_with_transparent(base.account_id)
@@ -335,32 +384,16 @@ pub(crate) async fn record_transparent_utxo_worth(
     )
     .0
     .0;
-    let tx_id = TxId::from_bytes(funding_tx_id);
-    let funding_zat = zatoshis(funding_zat)?;
-    let mined_height = BlockHeight::from(mined_height);
-    base.chain_handle.serve_transparent_utxos(
-        script_pub_key_bytes.clone(),
-        vec![TransparentUtxo {
-            tx_id,
-            output_index: 0,
-            value_zat: funding_zat,
-            confirmed_at_height: mined_height,
-            script_pub_key_bytes: script_pub_key_bytes.clone(),
-        }],
-    );
-    base.storage
-        .record_transparent_utxos(
-            None,
-            vec![TransparentUtxoRow::new(
-                tx_id,
-                0,
-                funding_zat,
-                mined_height,
-                script_pub_key_bytes.clone(),
-            )],
-        )
-        .await?;
-    Ok(script_pub_key_bytes)
+    let utxo = TransparentUtxo {
+        tx_id: TxId::from_bytes(funding_tx_id),
+        output_index: 0,
+        value_zat: zatoshis(funding_zat)?,
+        confirmed_at_height: BlockHeight::from(mined_height),
+        script_pub_key_bytes: script_pub_key_bytes.clone(),
+    };
+    base.chain_handle
+        .serve_transparent_utxos(script_pub_key_bytes, vec![utxo.clone()]);
+    Ok(utxo)
 }
 
 /// Records a hold in the wallet's ledger, as a dispense reservation would.

@@ -81,6 +81,7 @@ mod tex_payment_mined_after_a_rebuild;
 mod to_uri_round_trips_through_propose;
 mod transaction_history_pages_mined_activity;
 mod transparent_recovery_crosses_spent_windows;
+mod transparent_utxo_below_the_birthday_is_rescanned;
 mod transparent_utxo_refresh_decoupled_from_sync;
 mod transparent_utxo_refresh_resumes_after_retries;
 mod transparent_utxo_refresh_retires_unreported_outputs;

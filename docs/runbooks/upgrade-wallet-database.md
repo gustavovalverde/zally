@@ -4,7 +4,22 @@
 
 A Zally release that moves to a newer `zcash_client_sqlite` migrates the wallet database the first time it opens it. The migrations are one-way. Rolling back to an older Zally afterwards is not supported; the way back is to restore a backup taken before the upgrade.
 
-Moving from Zally 0.3.0, which uses `zcash_client_sqlite 0.23.0`, to a release on `0.24.0` applies 13 wallet migrations. A database from `0.22.0-rc.4` gets 31. Accounts, addresses, notes, dispense holds, PCZT input locks, and idempotency keys stay as they were. Most wallets need no rescan. If a stored transaction shows transparent activity below the wallet's birthday, the migration to `0.24.0` lowers the birthday, and the next sync scans the added blocks, including any it scanned before. Most migrations return `CannotRevert` when asked to roll back, and Zally has no rollback path.
+Moving from Zally 0.3.0, which uses `zcash_client_sqlite 0.23.0`, to a release on `0.24.0` applies 13 wallet migrations. A database from `0.22.0-rc.4` gets 31. Accounts, addresses, notes, dispense holds, PCZT input locks, and idempotency keys stay as they were. Most wallets need no rescan; [Rescans below the birthday](#rescans-below-the-birthday) covers the exception. Most migrations return `CannotRevert` when asked to roll back, and Zally has no rollback path.
+
+## Rescans below the birthday
+
+From `0.24.0`, a transparent output found below the wallet's birthday lowers the birthday to that output's height. This can happen at any time:
+
+- During the upgrade, if a stored transaction shows such an output or a spend.
+- After the upgrade, whenever `Wallet::refresh_transparent_utxos` or the sync driver finds such an output.
+
+The next syncs scan every block from the new birthday up to the old one, including any scanned before. Until they finish:
+
+- The fully scanned height, `WalletStatus::scanned_height`, stays below the old birthday.
+- Transaction history omits everything mined above that height.
+- A pending broadcast gets no verdict above that height, so its idempotency key and its inputs stay reserved for longer.
+
+Shielded notes the wallet could already spend stay spendable. Do not reset the wallet. Wait for the scanned height to reach the tip. To avoid a surprise rescan, create or restore a wallet with a birthday at or below its first transparent payment.
 
 ## Outstanding signing requests
 

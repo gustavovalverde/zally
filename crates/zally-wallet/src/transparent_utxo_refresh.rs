@@ -101,6 +101,10 @@ impl Wallet {
     /// the transaction rejected for a missing input. A retired output leaves every balance and
     /// proposal; a later walk that sees it again records it again.
     ///
+    /// An output mined below the account birthday lowers the birthday to its height. The fully
+    /// scanned height then drops below the output until sync has scanned the added blocks.
+    /// Later receivers in the walk resume from the lower height.
+    ///
     /// The scanned-frontier floor means a reorg rewind landing on the block-scan loop between
     /// one receiver's fetch and its commit surfaces as `StorageError::ScanFrontierReceded`
     /// (`Restartable`) instead of writing UTXOs against blocks the wallet no longer attests.
