@@ -57,7 +57,7 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `SyncDriverFailed` | Carries `FailurePosture` | The sync driver failed outside a wallet operation. Cancellation surfaces `Retryable`; panic surfaces `RequiresOperator`. |
 | `ShieldedReceiveNotFound` | `not_retryable` | The account received no note in the receive's pool at its output index of the transaction, mined at its height. Pass a receive the account's `Wallet::list_shielded_receives` returns. |
 | `ShieldedReceiveBlockDiverged` | `restartable` | `Wallet::sync_shielded_receive_memo` found the transaction outside the block the wallet recorded for the receive, or the wallet's block at that height changed during the lookup. Nothing was stored. Sync, list the receives again, and retry. |
-| `MempoolTransactionUnverified` | `requires_operator` | A transaction the mempool source served failed verification before trial decryption, so `Wallet::observe_pending_receives` ended; `defect` is the [`MempoolTransactionDefect`](#mempooltransactiondefect). The source served bytes its node could not have accepted under that ID and network. Observing again reads the same transaction until it leaves the mempool. |
+| `MempoolTransactionUnverified` | `requires_operator` | A transaction the mempool source served failed verification before trial decryption, so `Wallet::observe_pending_receives` ended; `defect` is the [`MempoolTransactionDefect`](#mempooltransactiondefect). The source served bytes its node could not have accepted under that ID and network. Observing again reads the same transaction until it leaves the mempool. A valid transaction from a network upgrade this version does not support also produces this error. See [network upgrade support](../../README.md#network-upgrade-support). |
 | `BlockingTaskFailed` | `requires_operator` | Work the wallet ran on a blocking thread, such as trial decryption of mempool transactions, panicked or was cancelled. A panic indicates a Zally bug or an upstream invariant violation, and retrying repeats it. |
 
 ## ChainSourceError
@@ -90,7 +90,7 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `Indexer(IndexerError)` | Mirrors `IndexerError::retry_policy` | Lossless pass-through of a `zinder-client` error. A history proof or tree state that fails verification (`HistoryVerificationFailed`, `TreeStateVerificationFailed`) is `requires_operator`. |
 | `OperationUnsupported` | `requires_operator` | The source does not implement the named `ChainSource` method, such as `mined_transaction`; use a source that does. |
 | `TransactionBytesUnavailable` | `requires_operator` | The source holds the transaction in a canonical block but keeps no bytes for it. A Zinder deployment keeps them only when its ingest `raw_blob_policy` retains transactions. |
-| `MalformedTransaction` | `requires_operator` | The source served bytes that are not exactly the requested transaction; `source` is the `TransactionParseError`. |
+| `MalformedTransaction` | `requires_operator` | The source served bytes that are not exactly the requested transaction; `source` is the `TransactionParseError`. A valid transaction from a network upgrade this version does not support also produces this error. See [network upgrade support](../../README.md#network-upgrade-support). |
 
 ## SubmitterError
 

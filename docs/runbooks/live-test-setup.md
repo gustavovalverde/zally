@@ -326,6 +326,8 @@ ZALLY_TEST_LIVE=1 \
 To test the authenticated scan on the same endpoint, use
 `-E 'test(account_authenticates_the_birthday_block_before_scanning)'` in the
 wallet command above. It exercises account creation, reopen, scan, and reset.
+Choose a birthday below the NU8 height. From NU8, the scan stops at a block that
+has both shielded activity and a version 7 transaction.
 
 A pool with no commitments at the birthday has no root to compare. The test
 logs `proven_birthday_roots_empty` when no pool had one.

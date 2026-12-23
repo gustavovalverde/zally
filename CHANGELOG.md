@@ -20,13 +20,15 @@ native API at `https://wallet.zfnd.org` for Mainnet and
 now pass an `Arc<dyn zinder_client::ChainIndex>` from `zinder-client = "=1.0.0-beta.1"`.
 Hosts that connect with
 `ZinderChainSource::connect_remote` need no code change. A type that implements
-`ChainIndex` must also provide `network_upgrade_schedule`.
+`ChainIndex` must also provide `network_upgrade_schedule` and the methods of the former
+`EndpointBackedIndex` trait, and take `VisibleTipPin` where it took `ChainEpochPin`.
 
 This version does not support NU8, which is active on Mainnet from height
 3,685,000 and on Testnet from height 4,726,000. From those heights, Zally still
 scans compact blocks, but it cannot build a transaction the network accepts,
 fetch a memo from a mined transaction, observe pending receives, or create or
-verify a payment disclosure. See
+verify a payment disclosure. `with_authenticated_scans` stops at a block that has
+both shielded activity and a version 7 transaction. See
 [network upgrade support](README.md#network-upgrade-support).
 
 Existing wallet databases need no migration or rescan. The chain-event cursor

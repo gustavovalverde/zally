@@ -69,7 +69,7 @@ for your chosen tag before using them in a deployed application.
 
 Zally supports network upgrades through NU7. NU8 is active on Mainnet from
 height 3,685,000 and on Testnet from height 4,726,000. From those heights, this
-version can scan compact blocks, but the following calls do not work:
+version can still sync compact blocks, but the following calls do not work:
 
 - Spends, shielding, sweeps, and PCZTs commit to the NU7 consensus branch, so
   the network rejects them.
@@ -79,6 +79,10 @@ version can scan compact blocks, but the following calls do not work:
   at the first NU8 transaction in the mempool. Use canonical sync to find payments.
 - Payment disclosures cannot be created or verified for a transaction mined
   under NU8.
+- A source with `with_authenticated_scans` stops at a block that has both
+  shielded activity and a version 7 transaction, because Zinder 1.0.0-beta.1
+  cannot prove that block's contents. `with_history_anchor` still works there. It
+  checks the tree states around the scan, but not each transaction.
 
 ### Verify the first wallet scan
 
