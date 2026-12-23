@@ -64,8 +64,8 @@ These behaviors also change with the new librustzcash releases:
 - Fees are lower. The ZIP 317 marginal fee is 1,000 zatoshis instead of 5,000 from
   Mainnet height 3,590,000 and Testnet height 4,465,026. Read the fee from the
   proposal or the send outcome instead of assuming an amount.
-- `ProposalRejectionKind::TransactionTooLarge` now applies from 320,000 bytes, the
-  size nodes relay by default (ZIP 273). It applied from the 2,000,000-byte block
+- `ProposalRejectionKind::TransactionTooLarge` now applies above 320,000 bytes, the
+  size nodes relay by default (ZIP 273). It applied above the 2,000,000-byte block
   size before. Sweep a pool with many notes only after consolidating them.
 - The wallet runs out of transparent addresses sooner. A payment now settles only
   after 100 confirmations; before, mining it was enough. Only a settled payment to an
