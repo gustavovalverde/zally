@@ -161,7 +161,8 @@ Carried by `WalletError::MempoolTransactionUnverified`. No variant carries trans
 | `ChainReorgDetected` | `retryable` | The source block history diverged from persisted wallet state and needs rollback. |
 | `TransparentOutputNotRecognized` | `not_retryable` | A chain source returned a transparent output script Zally cannot map. |
 | `TransparentOutputValueOutOfRange` | `not_retryable` | A chain source returned a transparent output value outside the zatoshis range. |
-| `ProposalRejected` | Follows `ProposalRejectionKind` | librustzcash refused to build a proposal or transaction; `kind` says why. |
+| `TransparentGapLimitReached` | `not_retryable` | The wallet has no transparent address left to use within the gap limit. `scope` names the exhausted `TransparentGapLimit` field: `external` for `derive_next_address_with_transparent`, `ephemeral` for a TEX payment. The same call works once a payment to an earlier address has 100 confirmations. To avoid the wait, issue shielded addresses or raise that limit. |
+| `ProposalRejected` | Follows `ProposalRejectionKind` | librustzcash or Zally refused to build a proposal or transaction; `kind` says why. |
 | `ProposalBuildFailed` | Carries `FailurePosture` | Zally could not finish a proposal artifact librustzcash built, such as serializing a PCZT. |
 | `ShieldedPoolUnsupported` | `requires_operator` | The requested shielded pool has no subtree-root write path in this storage backend. |
 | `ShieldedReceiveNotFound` | `not_retryable` | No note the account received matches the requested pool, output index, and mined height of the transaction. |

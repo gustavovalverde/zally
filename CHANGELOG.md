@@ -58,10 +58,16 @@ These behaviors also change with the new librustzcash releases:
 - `ProposalRejectionKind::TransactionTooLarge` now applies from 320,000 bytes, the
   size nodes relay by default (ZIP 273). It applied from the 2,000,000-byte block
   size before. Sweep a pool with many notes only after consolidating them.
-- A TEX payment uses a fresh one-time address. The wallet reuses room in its
-  address window only after 100 confirmations. A wallet that sends more TEX
-  payments than its ephemeral gap limit within about 100 blocks gets an error
-  until earlier ones settle.
+- The wallet runs out of transparent addresses sooner. A payment to an address now
+  makes room for another only after 100 confirmations; before, mining it was enough.
+  When the gap limit is reached, `derive_next_address_with_transparent` and TEX
+  payments, which each use a one-time address, fail with the new
+  `StorageError::TransparentGapLimitReached`. The call works again once an earlier
+  payment has 100 confirmations. If you give each deposit its own transparent address,
+  use shielded addresses from `derive_next_address`, which have no such limit, or raise
+  `TransparentGapLimit::external`. Raise `TransparentGapLimit::ephemeral` if you send
+  many TEX payments. Keep a raised limit when you restore the wallet from its seed, or
+  the restore can miss funds on later addresses.
 
 Custom stores should implement the new `WalletStorage::commitment_tree_roots_at`. Its
 default checks only the newest scanned blocks against the chain, not older ranges

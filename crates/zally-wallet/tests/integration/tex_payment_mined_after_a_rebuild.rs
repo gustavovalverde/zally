@@ -14,7 +14,7 @@ use zally_core::{
     BlockHeight, CompactTransaction, CompactTransparentOutput, IdempotencyKey, TransparentGapLimit,
     TxId, Zatoshis,
 };
-use zally_storage::WalletStorage as _;
+use zally_storage::{StorageError, WalletStorage as _};
 use zally_testkit::{MockSubmitter, MockTransactionStatusMode};
 use zally_wallet::{RetryPolicy, WalletError, WalletEvent, WalletEventStream};
 use zcash_keys::keys::transparent::NonHardenedChildIndex;
@@ -31,6 +31,8 @@ const PAYMENT_KEY: &str = "tex-payout-0001";
 /// Blocks a test advances past each block it mines before the wallet builds again. The wallet
 /// reserves ephemeral addresses past a used one only once that use is settled.
 const BLOCKS_AFTER_EACH_MINED_BLOCK: u32 = zcash_keys::keys::transparent::window::SETTLEMENT_DEPTH;
+/// Blocks past a payment that make its change spendable but leave the payment unsettled.
+const BLOCKS_TO_SPEND_CHANGE: u32 = 20;
 /// Blocks past the payment's mined height where the verdict judges it, beyond its expiry.
 const BLOCKS_PAST_EXPIRY: u32 = 200;
 /// An ephemeral gap of one: the rebuilt account knows only the first ephemeral address until
@@ -204,6 +206,39 @@ async fn a_payment_the_scan_passed_without_its_funding_output_is_never_judged_un
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tex_payment_past_the_ephemeral_gap_reports_the_gap_limit() -> Result<(), FixtureError> {
+    let mut wallet = TexWallet::new(EPHEMERAL_GAP_OF_ONE).await?;
+    let (funding_step, paying_step) = wallet.pay(PAYMENT_KEY, TEX_RECIPIENT_HASH).await?;
+    let block = vec![
+        compact_transaction(&funding_step, 1)?,
+        compact_transaction(&paying_step, 2)?,
+    ];
+    wallet.sapling_history.push(funding_step);
+    wallet
+        .mine_next_block_and_sync(block, BLOCKS_TO_SPEND_CHANGE)
+        .await?;
+    let base = &wallet.funded.base;
+    let submitter =
+        MockSubmitter::accepting(base.network).with_tx_id_derivation(nu7_transaction_id);
+
+    let refused = pay_tex(base, "tex-payout-0002", [0x40; 20], &submitter).await;
+    assert!(
+        matches!(
+            refused,
+            Err(WalletError::Storage(
+                StorageError::TransparentGapLimitReached {
+                    scope: "ephemeral",
+                    next_index: 1,
+                }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(submitter.handle().submission_count(), 0);
+    Ok(())
+}
+
 /// How the mock serves the paying step to the wallet's scan.
 #[derive(Clone, Copy)]
 enum PayingStepForm {
@@ -250,7 +285,8 @@ impl TexWallet {
             compact_transaction(&paying_step, 2)?,
         ];
         self.sapling_history.push(funding_step);
-        self.mine_next_block_and_sync(block).await
+        self.mine_next_block_and_sync(block, BLOCKS_AFTER_EACH_MINED_BLOCK)
+            .await
     }
 
     /// Mines a payment from outside the wallet to its ephemeral address at `index`, which
@@ -272,12 +308,14 @@ impl TexWallet {
                 script_pub_key_bytes: ephemeral_script(&self.funded, index)?,
             }],
         };
-        self.mine_next_block_and_sync(vec![receipt]).await
+        self.mine_next_block_and_sync(vec![receipt], BLOCKS_AFTER_EACH_MINED_BLOCK)
+            .await
     }
 
     async fn mine_next_block_and_sync(
         &mut self,
         block: Vec<CompactTransaction>,
+        blocks_after: u32,
     ) -> Result<(), FixtureError> {
         let base = &self.funded.base;
         let mined_height = self.tip_height + 1;
@@ -286,7 +324,7 @@ impl TexWallet {
             block,
             sapling_trees_after(&self.sapling_history.iter().collect::<Vec<_>>())?,
         );
-        self.tip_height = mined_height + BLOCKS_AFTER_EACH_MINED_BLOCK;
+        self.tip_height = mined_height + blocks_after;
         base.chain_handle
             .advance_tip(BlockHeight::from(self.tip_height));
         sync_to_tip(&base.wallet, base.chain.as_ref()).await?;

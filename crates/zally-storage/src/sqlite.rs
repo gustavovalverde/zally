@@ -62,6 +62,7 @@ use zcash_client_sqlite::error::SqliteClientError;
 use zcash_client_sqlite::util::SystemClock;
 use zcash_client_sqlite::wallet::init::WalletMigrator;
 use zcash_keys::address::UnifiedAddress;
+use zcash_keys::keys::transparent::TransparentKeyScope;
 use zcash_keys::keys::transparent::gap_limits::GapLimits;
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey};
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters as _};
@@ -1913,7 +1914,7 @@ impl WalletStorage for Sqlite {
             let sqlite_uuid = resolve_account_uuid(db, network, account_id)?;
             let outcome = db
                 .get_next_available_address(sqlite_uuid, UnifiedAddressRequest::AllAvailableKeys)
-                .map_err(|e| map_sqlite_error(&e))?;
+                .map_err(|e| gap_limit_reached(&e).unwrap_or_else(|| map_sqlite_error(&e)))?;
             let (address, _diversifier) = outcome.ok_or(StorageError::AccountNotFound)?;
             Ok(address)
         })
@@ -6795,16 +6796,40 @@ fn compute_source_lag_blocks(
 /// keeps the upstream `Debug` rendering, because `data_api::error::Error` implements
 /// `Display` only for a `Display` note reference.
 pub(crate) fn classify_proposal_build_error<E: ProposalFailure>(err: &E) -> StorageError {
-    StorageError::ProposalRejected {
-        kind: err.rejection_kind(),
-        reason: format!("{err:?}"),
-    }
+    err.gap_limit_reached()
+        .unwrap_or_else(|| StorageError::ProposalRejected {
+            kind: err.rejection_kind(),
+            reason: format!("{err:?}"),
+        })
+}
+
+/// [`StorageError::TransparentGapLimitReached`] when `err` says so.
+fn gap_limit_reached(err: &SqliteClientError) -> Option<StorageError> {
+    let SqliteClientError::ReachedGapLimit(key_scope, next_index) = err else {
+        return None;
+    };
+    let scope = if *key_scope == TransparentKeyScope::EXTERNAL {
+        "external"
+    } else if *key_scope == TransparentKeyScope::EPHEMERAL {
+        "ephemeral"
+    } else {
+        "internal"
+    };
+    Some(StorageError::TransparentGapLimitReached {
+        scope,
+        next_index: *next_index,
+    })
 }
 
 /// An upstream error raised while proposing or building a transaction.
 pub(crate) trait ProposalFailure: std::fmt::Debug {
     /// Why the proposal was rejected.
     fn rejection_kind(&self) -> ProposalRejectionKind;
+
+    /// The typed storage error, when no transparent address was left to build with.
+    fn gap_limit_reached(&self) -> Option<StorageError> {
+        None
+    }
 }
 
 /// `Infallible` has no values, so this is never called.
@@ -6825,7 +6850,7 @@ impl<DataSourceErrT, CommitmentTreeErrT, SelectionErrT, FeeErrT, ChangeErrT, Not
         NoteRefT,
     >
 where
-    DataSourceErrT: std::fmt::Debug,
+    DataSourceErrT: ProposalFailure,
     CommitmentTreeErrT: std::fmt::Debug,
     SelectionErrT: ProposalFailure,
     FeeErrT: std::fmt::Debug,
@@ -6852,6 +6877,14 @@ where
             }
             Self::RecipientAddressExpiry { .. } => ProposalRejectionKind::RecipientAddressExpired,
             _ => ProposalRejectionKind::Other,
+        }
+    }
+
+    fn gap_limit_reached(&self) -> Option<StorageError> {
+        if let Self::DataSource(source) = self {
+            source.gap_limit_reached()
+        } else {
+            None
         }
     }
 }
@@ -6885,6 +6918,10 @@ impl ProposalFailure for GreedyInputSelectorError {
 impl ProposalFailure for SqliteClientError {
     fn rejection_kind(&self) -> ProposalRejectionKind {
         ProposalRejectionKind::Other
+    }
+
+    fn gap_limit_reached(&self) -> Option<StorageError> {
+        gap_limit_reached(self)
     }
 }
 
