@@ -82,6 +82,12 @@ pub enum ProposalRejectionKind {
     /// Posture: [`FailurePosture::NotRetryable`]; spend from the Sapling pool, or ask the
     /// recipient for an address with an Orchard receiver.
     SaplingDepositForbidden,
+    /// The recipient's unified address has no receiver Zally can pay, such as an address whose
+    /// only receiver is post-quantum.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]; ask the recipient for an address with an
+    /// Orchard receiver.
+    RecipientAddressUnsupported,
     /// Any other rejection; the accompanying reason carries the detail.
     ///
     /// Posture: [`FailurePosture::NotRetryable`].
@@ -151,6 +157,7 @@ impl ProposalRejectionKind {
             | Self::OrchardRecipientNeedsIronwood
             | Self::ShieldedLimitExceeded { .. }
             | Self::SaplingDepositForbidden
+            | Self::RecipientAddressUnsupported
             | Self::Other
             | Self::HoldsOutstanding { .. }
             | Self::QuoteChanged { .. } => FailurePosture::NotRetryable,

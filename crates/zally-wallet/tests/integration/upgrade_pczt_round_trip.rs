@@ -493,6 +493,177 @@ async fn a_sapling_deposit_is_refused_by_the_preview_the_pczt_and_the_send() -> 
     Ok(())
 }
 
+/// Unified address with the Bonsai post-quantum receiver of a fixed commitment, and with the
+/// Orchard receiver `orchard` if given.
+fn post_quantum_recipient(
+    network: zally_core::Network,
+    orchard: Option<orchard::Address>,
+) -> PaymentRecipient {
+    use zcash_address::unified::{PqP2shReceiver, PqScheme};
+
+    let address = zcash_keys::address::UnifiedAddress::from_pq_p2sh_receiver(
+        orchard,
+        PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x5a; 32]),
+        None,
+        None,
+    );
+    PaymentRecipient::UnifiedAddress {
+        encoded: address.encode(&network.to_parameters()),
+        network,
+    }
+}
+
+/// librustzcash would pay the address with a version 7 transaction from NU8, and refuses it
+/// before NU8. Zally refuses it the same way at both heights, on every path that pays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recipient_with_only_a_post_quantum_receiver_is_refused_on_every_path()
+-> Result<(), TestError> {
+    for network in [regtest_with_nu7_at(1), regtest_with_nu8_at(1)] {
+        let temp = TempDir::new()?;
+        let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+            .map_err(|err| TestError::fixture(err.to_string()))?;
+        let (wallet, storage, account_id) = spending_wallet(network, &temp, &seed).await?;
+        let unlocked_zat = storage.get_account_balance(account_id).await?.ironwood_zat;
+        let submitter = MockSubmitter::accepting(network);
+        let key = IdempotencyKey::try_from("post-quantum-0001")
+            .map_err(|_| TestError::fixture("idempotency key"))?;
+        let recipient = post_quantum_recipient(network, None);
+
+        let single = single_payment_outcomes(&wallet, account_id, &recipient, &key, &submitter);
+        let mut outcomes = single.await?;
+        outcomes.extend(
+            batch_and_sweep_outcomes(&wallet, account_id, &recipient, &key, &submitter).await?,
+        );
+        for (path, outcome) in outcomes {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(WalletError::ProposalRejected {
+                        kind: ProposalRejectionKind::RecipientAddressUnsupported,
+                        ..
+                    })
+                ),
+                "{path}: {outcome:?}"
+            );
+        }
+        assert_eq!(submitter.handle().submission_count(), 0);
+        assert_eq!(storage.find_idempotent_submission(&key).await?, None);
+        assert_eq!(
+            storage.get_account_balance(account_id).await?.ironwood_zat,
+            unlocked_zat,
+            "a refused payment leaves the note unlocked"
+        );
+    }
+    Ok(())
+}
+
+type PathOutcome = (&'static str, Result<(), WalletError>);
+
+async fn single_payment_outcomes(
+    wallet: &Wallet,
+    account_id: zally_core::AccountId,
+    recipient: &PaymentRecipient,
+    key: &IdempotencyKey,
+    submitter: &MockSubmitter,
+) -> Result<Vec<PathOutcome>, TestError> {
+    let payment =
+        ProposalPlan::conventional(account_id, recipient.clone(), zatoshis(PAYMENT_ZAT)?, None);
+    let sent = wallet
+        .send_payment(SendPaymentPlan::conventional(
+            account_id,
+            key.clone(),
+            recipient.clone(),
+            zatoshis(PAYMENT_ZAT)?,
+            submitter,
+        ))
+        .await;
+    Ok(vec![
+        ("preview", wallet.propose(payment.clone()).await.map(|_| ())),
+        ("PCZT", wallet.propose_pczt(payment, None).await.map(|_| ())),
+        ("send", sent.map(|_| ())),
+    ])
+}
+
+async fn batch_and_sweep_outcomes(
+    wallet: &Wallet,
+    account_id: zally_core::AccountId,
+    recipient: &PaymentRecipient,
+    key: &IdempotencyKey,
+    submitter: &MockSubmitter,
+) -> Result<Vec<PathOutcome>, TestError> {
+    use zally_chain::ShieldedPool;
+    use zally_wallet::{
+        ParsedPayment, PaymentRequest, SendPaymentRequestPlan, SendShieldedSweepPlan,
+        ShieldedSweepPlan, ShieldedSweepQuote,
+    };
+
+    let batch = PaymentRequest::from_payments(
+        vec![ParsedPayment::new(
+            recipient.clone(),
+            zatoshis(PAYMENT_ZAT)?,
+        )],
+        recipient.network(),
+    )?;
+    let sweep = ShieldedSweepPlan::new(account_id, ShieldedPool::Ironwood, recipient.clone());
+    let approved = ShieldedSweepQuote::new(sweep.clone(), zatoshis(PAYMENT_ZAT)?, zatoshis(1_000)?);
+    let batch_previewed = wallet.propose_payment_request(account_id, &batch).await;
+    let batch_sent = wallet
+        .send_payment_request(SendPaymentRequestPlan::new(
+            account_id,
+            key.clone(),
+            batch,
+            submitter,
+        ))
+        .await;
+    let sweep_sent = wallet
+        .send_shielded_sweep(SendShieldedSweepPlan::new(approved, key.clone(), submitter))
+        .await;
+    Ok(vec![
+        ("batch preview", batch_previewed.map(|_| ())),
+        ("batch send", batch_sent.map(|_| ())),
+        (
+            "sweep preview",
+            wallet.propose_shielded_sweep(&sweep).await.map(|_| ()),
+        ),
+        ("sweep send", sweep_sent.map(|_| ())),
+    ])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recipient_with_orchard_and_post_quantum_receivers_is_paid_in_ironwood()
+-> Result<(), TestError> {
+    let network = regtest_with_nu8_at(1);
+    let temp = TempDir::new()?;
+    let seed = SeedMaterial::from_raw_bytes(vec![0x5a; 32])
+        .map_err(|err| TestError::fixture(err.to_string()))?;
+    let (wallet, storage, account_id) = spending_wallet(network, &temp, &seed).await?;
+    let orchard_receiver = *storage
+        .derive_next_address(account_id)
+        .await?
+        .orchard()
+        .ok_or_else(|| TestError::fixture("the address has an Orchard receiver"))?;
+    let created = wallet
+        .propose_pczt(
+            ProposalPlan::conventional(
+                account_id,
+                post_quantum_recipient(network, Some(orchard_receiver)),
+                zatoshis(PAYMENT_ZAT)?,
+                None,
+            ),
+            None,
+        )
+        .await?;
+    let signed = wallet
+        .sign_pczt(&wallet.prove_pczt(&created).await?)
+        .await?;
+    let extracted = storage.extract_and_store_pczt(signed.into_bytes()).await?;
+    let transaction = Transaction::read(extracted.raw_bytes.as_slice(), BranchId::Nu8)?;
+    assert_eq!(transaction.version(), TxVersion::V6);
+    assert!(transaction.transparent_bundle().is_none());
+    assert!(transaction.ironwood_bundle().is_some());
+    Ok(())
+}
+
 const fn crossed_branch(crossing: UpgradeCrossing) -> UnmineableReason {
     UnmineableReason::ConsensusBranchMismatch {
         signed_branch_id: crossing.branch_before(),

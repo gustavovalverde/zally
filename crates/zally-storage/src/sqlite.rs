@@ -72,6 +72,7 @@ use zcash_transparent::address::{Script, TransparentAddress};
 use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
 
 use crate::error::StorageError;
+use crate::post_quantum_recipient::{refuse_post_quantum_payments, refuse_post_quantum_recipient};
 use crate::wallet::{ChainTips, CheckedBirthdayStorage, WalletStorage};
 use crate::zip218::shielded_limit_rejection_kind;
 use crate::zip219::refuse_sapling_deposits;
@@ -6408,6 +6409,7 @@ where
             Error = zcash_client_sqlite::error::SqliteClientError,
         >,
 {
+    refuse_post_quantum_payments(params, &transaction_request)?;
     let change_pool =
         fallback_change_pool(params, db.chain_height().map_err(|e| map_sqlite_error(&e))?);
     let input_selector = GreedyInputSelector::<DbT>::new();
@@ -6458,6 +6460,7 @@ fn propose_shielded_sweep_proposal(
     zcash_client_backend::proposal::Proposal<StandardFeeRule, zcash_client_sqlite::ReceivedNoteId>,
     StorageError,
 > {
+    refuse_post_quantum_recipient(params, &request.recipient)?;
     zcash_client_backend::data_api::wallet::propose_send_max_transfer::<_, _, _, SqliteClientError>(
         db,
         params,
@@ -6872,6 +6875,7 @@ impl ProposalFailure for GreedyInputSelectorError {
             | Self::DustInputsNotGiven
             | Self::ExcludedNoteSelected
             | Self::UnrequestedPoolSelected => ProposalRejectionKind::SelectionContractViolated,
+            Self::UnsupportedAddress(_) => ProposalRejectionKind::RecipientAddressUnsupported,
             _ => ProposalRejectionKind::Other,
         }
     }

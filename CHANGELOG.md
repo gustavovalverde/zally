@@ -32,8 +32,15 @@ under NU8.
 From the NU8 heights, the network does not allow new value into the Sapling pool
 (ZIP 219). Zally refuses such a payment, sweep, or shielding with the new
 `ProposalRejectionKind::SaplingDepositForbidden`. Sapling notes stay spendable,
-also to a Sapling address. `with_authenticated_scans` still stops at a block that
-has both shielded activity and a version 7 transaction. See
+also to a Sapling address.
+
+Zally cannot pay, receive, or spend the post-quantum outputs that NU8 adds. It
+refuses a payment to a unified address whose only receiver is post-quantum with the
+new `ProposalRejectionKind::RecipientAddressUnsupported`. An address that also has an
+Orchard receiver is paid in Ironwood.
+
+`with_authenticated_scans` still stops at a block that has both shielded activity and
+a version 7 transaction. See
 [network upgrade support](README.md#network-upgrade-support).
 
 The first open migrates the wallet database, and you cannot downgrade. An older

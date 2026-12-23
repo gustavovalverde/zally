@@ -443,6 +443,7 @@ Unified Address strings are encoded at ZIP-316 Revision 0 when Revision 0 can re
 
   See [ADR-0014](../adrs/0014-shielded-sweeps-pay-an-approved-quote.md).
 - **SPEND-15**: Once NU8 is active at a proposal's target height, a proposal step that pays more into the Sapling pool than it spends from it fails with `ProposalRejectionKind::SaplingDepositForbidden` (ZIP 219), and its input locks are released. Previews, payments, batches, sweeps, shielding, and PCZTs refuse alike. A step funded by enough Sapling notes passes.
+- **SPEND-16**: Zally does not pay post-quantum receivers. A payment, batch, sweep, or PCZT to a unified address with a post-quantum receiver and no shielded one fails with `ProposalRejectionKind::RecipientAddressUnsupported` before any input is selected or locked, at every height. An address that also has an Orchard receiver is paid through that receiver. See [ADR-0006](../adrs/0006-librustzcash-ironwood-version-floor.md) decision 7.
 
 ### PCZT and external signing (PCZT)
 

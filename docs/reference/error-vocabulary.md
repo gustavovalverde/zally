@@ -183,7 +183,7 @@ Returned by `Ufvk` and `Uivk` construction, decoding, and derivation. No variant
 
 ## ProposalRejectionKind
 
-Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`. Kinds are matched from the typed librustzcash error variants, never from error text; an unrecognized upstream variant is `Other`. `SaplingDepositForbidden` is the exception: Zally checks each proposal against ZIP 219 itself, because librustzcash proposes a deposit and refuses it only when it builds the transaction.
+Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`. Kinds are matched from the typed librustzcash error variants, never from error text; an unrecognized upstream variant is `Other`. Zally makes two checks itself. It returns `SaplingDepositForbidden` because librustzcash proposes a Sapling deposit and refuses it only when it builds the transaction. It returns `RecipientAddressUnsupported` for a post-quantum recipient that librustzcash would pay with a version 7 transaction.
 
 | Kind | Posture | Meaning |
 |------|---------|---------|
@@ -196,6 +196,7 @@ Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`.
 | `SelectionContractViolated` | `requires_operator` | librustzcash reported a broken internal contract while selecting inputs or building a step, such as a selected note it was asked to exclude or an Orchard-pool payment after Ironwood activation. |
 | `ShieldedLimitExceeded` | `not_retryable` | Once NU7 is active, a transaction of the proposal would carry more shielded components than ZIP 218 allows in one block, so no block could include it. `limit` names the bound (`ShieldedBlockLimit`: Orchard actions, Ironwood actions, Sapling spends and outputs, or all shielded pools together) and `component_count` the padded count. Send a smaller amount, or consolidate notes first. |
 | `SaplingDepositForbidden` | `not_retryable` | Once NU8 is active, the transaction would add value to the Sapling pool, which ZIP 219 forbids. Fund the payment from Sapling notes with `with_source_pool`, or ask the recipient for a unified address with an Orchard receiver. Shield transparent funds into Ironwood. |
+| `RecipientAddressUnsupported` | `not_retryable` | The recipient's unified address has no receiver Zally can pay, such as an address whose only receiver is post-quantum. Ask the recipient for an address with an Orchard receiver. |
 | `HoldsOutstanding` | `not_retryable` | A shielded sweep was refused because active dispense holds reserve `reserved_zat` of the account, and the sweep would spend that value. Release or finalize the holds, then sweep. |
 | `QuoteChanged` | `not_retryable` | A shielded sweep would no longer pay the approved amount and fee, because the wallet's notes changed after the quote. `total_zat` and `fee_zat` carry what the sweep pays now. The input locks are released and nothing is recorded. Have the new amount approved, then send it. |
 | `Other` | `not_retryable` | Any other rejection; the reason carries the detail. |

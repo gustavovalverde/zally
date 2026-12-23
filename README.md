@@ -80,8 +80,11 @@ those heights:
   shielded activity and a version 7 transaction, because Zinder 1.0.0-beta.1
   cannot prove that block's contents. `with_history_anchor` still works there. It
   checks the tree states around the scan, but not each transaction.
-- Zally reads version 7 transactions but builds version 6 ones. It cannot
-  receive or spend post-quantum outputs.
+- Zally reads version 7 transactions but builds version 6 ones. It cannot pay,
+  receive, or spend post-quantum outputs. A payment to a unified address whose only
+  receiver is post-quantum fails with
+  `ProposalRejectionKind::RecipientAddressUnsupported`. Ask the recipient for an
+  address that also has an Orchard receiver.
 
 A transaction signed before an upgrade activates cannot be mined after it. The
 wallet reports a pending one as unmineable and frees its idempotency key, so you

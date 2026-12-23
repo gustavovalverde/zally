@@ -6,6 +6,7 @@ mod error;
 mod exposed_address_row;
 mod hold_row;
 mod pending_broadcast_input_row;
+mod post_quantum_recipient;
 mod proposal_rejection_kind;
 mod received_shielded_note_id;
 mod reverted_broadcast_row;
