@@ -73,21 +73,6 @@ pub enum ProposalRejectionKind {
         /// The transaction's components counted against that limit, padding included.
         component_count: usize,
     },
-    /// The transaction would add value to the Sapling pool, which ZIP 219 forbids once NU8 is
-    /// active.
-    ///
-    /// A payment to a Sapling address must be funded by at least as much value in Sapling
-    /// notes. Funds cannot be shielded into the Sapling pool.
-    ///
-    /// Posture: [`FailurePosture::NotRetryable`]; spend from the Sapling pool, or ask the
-    /// recipient for an address with an Orchard receiver.
-    SaplingDepositForbidden,
-    /// The recipient's unified address has no receiver Zally can pay, such as an address whose
-    /// only receiver is post-quantum.
-    ///
-    /// Posture: [`FailurePosture::NotRetryable`]; ask the recipient for an address with an
-    /// Orchard receiver.
-    RecipientAddressUnsupported,
     /// Any other rejection; the accompanying reason carries the detail.
     ///
     /// Posture: [`FailurePosture::NotRetryable`].
@@ -115,6 +100,21 @@ pub enum ProposalRejectionKind {
         /// Fee the transaction would pay now.
         fee_zat: Zatoshis,
     },
+    /// The transaction would add value to the Sapling pool, which ZIP 219 forbids once NU8 is
+    /// active.
+    ///
+    /// A payment to a Sapling address must be funded by at least as much value in Sapling
+    /// notes. Funds cannot be shielded into the Sapling pool.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]; spend from the Sapling pool, or ask the
+    /// recipient for an address with an Orchard receiver.
+    SaplingDepositForbidden,
+    /// The recipient's unified address has no receiver Zally can pay, such as an address whose
+    /// only receiver is post-quantum.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]; ask the recipient for an address with an
+    /// Orchard receiver.
+    RecipientAddressUnsupported,
 }
 
 /// A ZIP 218 limit on the shielded components of one block where NU7 is active.
