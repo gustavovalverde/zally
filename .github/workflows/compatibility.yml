@@ -72,9 +72,7 @@ jobs:
       - name: Compare the workspace API with the base revision
         env:
           BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          cargo semver-checks --workspace --all-features --baseline-rev "$BASE_REVISION"
-          cargo semver-checks -p zally-chain --default-features --baseline-rev "$BASE_REVISION"
+        run: python3 scripts/check-public-api.py "$BASE_REVISION"
 
   consumer:
     name: Zinder wallet consumer
