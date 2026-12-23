@@ -924,6 +924,8 @@ enum CommittedChunk {
     Checked,
     /// The attempt committed a chunk and the comparison never ran.
     Unchecked,
+    /// The attempt stopped where the driver cannot tell whether a chunk was committed.
+    Unknown,
 }
 
 /// The wallet's persisted scan frontier at one point in time.
@@ -1503,8 +1505,9 @@ async fn run_sync_wakeup(
                 let frontier_after =
                     scan_frontier(ctx.wallet.status_snapshot().await.ok().as_ref());
                 let blocks_advanced = height_delta(frontier_before, frontier_after);
-                chain_tip = chain_tip_after_fault(chain_tip, blocks_advanced);
-                if is_slow_progress(fault.repair, blocks_advanced) {
+                let blocks_committed = min_blocks_committed(committed, blocks_advanced);
+                chain_tip = chain_tip_after_fault(chain_tip, blocks_committed);
+                if is_slow_progress(fault.repair, blocks_committed) {
                     state.observe_committed_chunk(committed, frontier_after);
                     note_slow_progress(
                         ctx,
@@ -1590,7 +1593,7 @@ async fn complete_sync(
     should_continue
 }
 
-/// Handles an environment fault whose iteration still advanced the wallet's scanned height.
+/// Handles an environment fault whose iteration still committed blocks.
 ///
 /// Presents the driver as healthy again without applying a repair or backoff. Ladder
 /// memory survives dormant unless the advance passed the recovery's fault boundary.
@@ -1635,13 +1638,24 @@ fn height_delta(before: ScanFrontier, after: ScanFrontier) -> u32 {
     }
 }
 
+/// Fewest blocks a faulted iteration is known to have committed.
+///
+/// The scan queue takes the blocks at the chain tip before older ones, so a chunk can land
+/// above a gap and leave the frontier where it was.
+fn min_blocks_committed(committed: CommittedChunk, blocks_advanced: u32) -> u32 {
+    match committed {
+        CommittedChunk::Unchecked => blocks_advanced.max(1),
+        CommittedChunk::Checked | CommittedChunk::Unknown => blocks_advanced,
+    }
+}
+
 /// Whether a faulted iteration counts as slow progress instead of a ladder strike.
 ///
 /// Only environment faults (classified [`SyncRepair::Retry`]) are excused by forward
 /// progress. A state fault after a committed chunk still proves divergence; skipping its
 /// repair would scan the next chunk on top of the corrupt state.
-const fn is_slow_progress(repair: SyncRepair, blocks_advanced: u32) -> bool {
-    matches!(repair, SyncRepair::Retry) && blocks_advanced > 0
+const fn is_slow_progress(repair: SyncRepair, blocks_committed: u32) -> bool {
+    matches!(repair, SyncRepair::Retry) && blocks_committed > 0
 }
 
 /// Whether a completed iteration leaves this wakeup's chain-tip record standing.
@@ -1663,8 +1677,8 @@ const fn chain_tip_after_scan(outcome: SyncOutcome) -> ChainTipRecord {
 /// queued ranges. A source that expires its epoch pin during every chunk's tail would
 /// otherwise re-record on every iteration, re-queueing the `Verify` lookahead each time and
 /// capping a far-behind wallet at ten blocks per chunk.
-const fn chain_tip_after_fault(recorded: ChainTipRecord, blocks_advanced: u32) -> ChainTipRecord {
-    if blocks_advanced > 0 {
+const fn chain_tip_after_fault(recorded: ChainTipRecord, blocks_committed: u32) -> ChainTipRecord {
+    if blocks_committed > 0 {
         ChainTipRecord::Current
     } else {
         recorded
@@ -1926,7 +1940,7 @@ async fn run_one_sync(
             wallet
                 .verify_persisted_tip(chain, outcome.scanned_to_height)
                 .await
-                .map_err(|error| (CommittedChunk::Unchecked, error))?
+                .map_err(|error| (CommittedChunk::Unknown, error))?
         } else {
             None
         };
@@ -1945,7 +1959,7 @@ async fn run_one_sync(
         // A deadline can cut between a chunk reaching storage and the comparison checking it.
         Err(_elapsed) => SyncRunAttempt::Faulted {
             fault: ClassifiedFault::timed_out("sync", timeout_seconds),
-            committed: CommittedChunk::Unchecked,
+            committed: CommittedChunk::Unknown,
         },
     }
 }
@@ -2944,7 +2958,7 @@ impl Wallet {
         ];
         let storage = &self.inner.storage;
         let chain_roots = storage.tree_state_roots(tree_state).await?;
-        let wallet_roots = storage.commitment_tree_roots().await?;
+        let wallet_roots = storage.commitment_tree_roots_at(height).await?;
         if self.find_scanned_tip_hash(height).await? != Some(scanned_hash) {
             return Ok(None);
         }
@@ -2989,18 +3003,18 @@ impl Wallet {
     ///
     /// A mismatch proves the wallet assembled a corrupt note-commitment tree, which the
     /// network rejects at spend time as an invalid shielded proof; a match clears the tree as
-    /// the suspect and points at the proving inputs instead. The wallet roots are anchored at
-    /// the latest retained checkpoint, which each scan creates at its final block, so they
-    /// correspond to exactly `height`. Both sides decode roots little-endian, so the
-    /// comparison is exact. Empty trees skip the comparison, but storage and chain-source
-    /// failures propagate so an expired epoch pin restarts the complete sync attempt.
+    /// the suspect and points at the proving inputs instead. The scan queue visits the chain
+    /// tip before older blocks, so the wallet roots are read at `height` and not at the end of
+    /// the tree. Both sides decode roots little-endian, so the comparison is exact. A pool
+    /// without a wallet root skips the comparison, but storage and chain-source failures
+    /// propagate so an expired epoch pin restarts the complete sync attempt.
     async fn verify_tree_roots(
         &self,
         chain: &dyn ChainSource,
         chain_epoch: zally_chain::ChainEpoch,
         height: BlockHeight,
     ) -> Result<Option<BlockHeight>, WalletError> {
-        let wallet_roots = self.inner.storage.commitment_tree_roots().await?;
+        let wallet_roots = self.inner.storage.commitment_tree_roots_at(height).await?;
         let chain_state = chain_state_at(chain, chain_epoch, height).await?;
         let chain_roots = self.inner.storage.tree_state_roots(chain_state).await?;
         let sapling_match = wallet_roots
@@ -3022,8 +3036,8 @@ impl Wallet {
                     target: "zally::sync",
                     event = "wallet_tree_root_check_skipped",
                     height = height.as_u32(),
-                    reason = "wallet_trees_empty",
-                    "wallet commitment trees are empty"
+                    reason = "no_comparable_root",
+                    "the wallet holds no commitment-tree root at this height to compare"
                 );
                 Ok(None)
             }
@@ -3098,6 +3112,7 @@ const fn scan_priority_label(priority: ScanPriority) -> &'static str {
         ScanPriority::OpenAdjacent => "open_adjacent",
         ScanPriority::FoundNote => "found_note",
         ScanPriority::ChainTip => "chain_tip",
+        ScanPriority::Anchor => "anchor",
         ScanPriority::Verify => "verify",
     }
 }
@@ -3642,6 +3657,21 @@ mod tests {
         );
         assert!(is_slow_progress(SyncRepair::Retry, 1_000));
         assert!(!is_slow_progress(SyncRepair::Retry, 0));
+    }
+
+    #[test]
+    fn a_chunk_committed_above_a_gap_is_progress() {
+        assert_eq!(min_blocks_committed(CommittedChunk::Unchecked, 0), 1);
+        assert_eq!(
+            min_blocks_committed(CommittedChunk::Unchecked, 1_000),
+            1_000
+        );
+        assert_eq!(min_blocks_committed(CommittedChunk::Checked, 0), 0);
+        assert_eq!(
+            min_blocks_committed(CommittedChunk::Unknown, 0),
+            0,
+            "a timed-out attempt may have committed nothing"
+        );
     }
 
     fn outcome_scanning(block_count: u64) -> SyncOutcome {

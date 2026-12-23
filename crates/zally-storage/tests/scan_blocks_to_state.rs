@@ -44,6 +44,43 @@ async fn scan_reaching_expected_state_commits() -> Result<(), TestError> {
     assert_scanned_to_expected(&storage, &expected).await
 }
 
+/// The scan queue visits the chain tip before older blocks, so a checked scan can end where a
+/// range scanned earlier begins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checked_scan_can_meet_a_range_scanned_earlier() -> Result<(), TestError> {
+    let (storage, _temp) = fresh_wallet().await?;
+    storage
+        .scan_blocks_to_state(
+            range_request(RANGE_SPLIT, RANGE_END)?,
+            chain_state_at(RANGE_END)?,
+        )
+        .await?;
+    let split = chain_state_at(RANGE_SPLIT)?;
+    let mut wrong_split = split.clone();
+    wrong_split
+        .orchard_final_state_bytes
+        .clone_from(&chain_state_at(ANCHOR_HEIGHT)?.orchard_final_state_bytes);
+
+    let refused = storage
+        .scan_blocks_to_state(range_request(ANCHOR_HEIGHT, RANGE_SPLIT)?, wrong_split)
+        .await;
+    assert_eq!(
+        invalid_field(refused)?,
+        "expected.orchard_final_state_bytes"
+    );
+
+    storage
+        .scan_blocks_to_state(range_request(ANCHOR_HEIGHT, RANGE_SPLIT)?, split.clone())
+        .await?;
+    let split_roots = storage
+        .commitment_tree_roots_at(BlockHeight::from(RANGE_SPLIT))
+        .await?;
+    let chain_roots = storage.tree_state_roots(split).await?;
+    assert_eq!(split_roots.sapling, chain_roots.sapling);
+    assert_eq!(split_roots.orchard, chain_roots.orchard);
+    assert_scanned_to_expected(&storage, &chain_state_at(RANGE_END)?).await
+}
+
 /// An inactive pool's empty frontier may arrive as no bytes or as an encoded empty tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encoded_empty_frontier_matches_unused_pool() -> Result<(), TestError> {
@@ -314,10 +351,15 @@ async fn fresh_wallet() -> Result<(Sqlite, TempDir), TestError> {
 }
 
 fn full_range_request() -> Result<ScanRequest, TestError> {
+    range_request(ANCHOR_HEIGHT, RANGE_END)
+}
+
+/// The fixture blocks above `anchor_height`, up to `end_height`.
+fn range_request(anchor_height: u32, end_height: u32) -> Result<ScanRequest, TestError> {
     Ok(ScanRequest::new(
-        scan_artifact::testnet_compact_blocks(u64::from(ANCHOR_HEIGHT) + 1, u64::from(RANGE_END))?,
-        BlockHeight::from(ANCHOR_HEIGHT + 1),
-        chain_state_at(ANCHOR_HEIGHT)?,
+        scan_artifact::testnet_compact_blocks(u64::from(anchor_height) + 1, u64::from(end_height))?,
+        BlockHeight::from(anchor_height + 1),
+        chain_state_at(anchor_height)?,
     ))
 }
 

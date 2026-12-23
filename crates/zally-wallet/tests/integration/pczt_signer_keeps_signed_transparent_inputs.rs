@@ -17,15 +17,16 @@ use zally_core::Network;
 use zally_keys::SeedMaterial;
 use zally_pczt::{Combiner, PcztBytes, PcztError, Signer};
 use zcash_keys::keys::UnifiedSpendingKey;
+use zcash_keys::keys::transparent::NonHardenedChildIndex;
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     fees::zip317,
 };
+use zcash_protocol::consensus::NetworkType;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::{
     address::TransparentAddress,
     bundle::{OutPoint, TxOut},
-    keys::NonHardenedChildIndex,
 };
 
 const TARGET_HEIGHT: u32 = 40_000;
@@ -165,10 +166,12 @@ impl TransparentParty {
         .map_err(|err| TestError::Fixture(err.to_string()))?;
         let external_key = usk
             .transparent()
+            .ok_or_else(|| TestError::fixture("the account key lacks a pool"))?
             .derive_external_secret_key(NonHardenedChildIndex::ZERO)
             .map_err(|err| TestError::Fixture(err.to_string()))?;
         let change_key = usk
             .transparent()
+            .ok_or_else(|| TestError::fixture("the account key lacks a pool"))?
             .derive_internal_secret_key(NonHardenedChildIndex::ZERO)
             .map_err(|err| TestError::Fixture(err.to_string()))?;
         Ok(Self {
@@ -254,7 +257,7 @@ fn two_party_transparent_pczt(
         .build_for_pczt(StdRng::from_seed([1; 32]), &zip317::FeeRule::standard())
         .map_err(|err| TestError::Fixture(err.to_string()))?;
     let created = Creator::build_from_parts(built.pczt_parts)
-        .ok_or_else(|| TestError::fixture("builder parts do not form a PCZT"))?;
+        .map_err(|_| TestError::fixture("builder parts do not form a PCZT"))?;
     let finalized = IoFinalizer::new(created)
         .finalize_io(StdRng::from_seed([2; 32]))
         .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
@@ -283,6 +286,7 @@ fn sign_externally(
 ) -> Result<PcztBytes, TestError> {
     let pubkey = key.public_key().serialize().to_vec();
     let updated = Updater::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .update_transparent_with(|mut bundle| {
             bundle.update_input_with(index, |mut input| {
                 input.set_hash160_preimage(pubkey);
@@ -291,8 +295,8 @@ fn sign_externally(
         })
         .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .finish();
-    let mut signer =
-        UpstreamSigner::new(updated).map_err(|err| TestError::Fixture(format!("{err:?}")))?;
+    let mut signer = UpstreamSigner::new(updated, NetworkType::Regtest)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
     let sighash = signer
         .transparent_sighash(index)
         .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
@@ -310,8 +314,8 @@ fn sign_again_upstream(
     index: usize,
     key: &SecretKey,
 ) -> Result<PcztBytes, TestError> {
-    let mut signer =
-        UpstreamSigner::new(pczt.parse()?).map_err(|err| TestError::Fixture(format!("{err:?}")))?;
+    let mut signer = UpstreamSigner::new(pczt.parse()?, NetworkType::Regtest)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
     signer
         .sign_transparent(index, key)
         .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
@@ -351,7 +355,7 @@ fn has_valid_signature(pczt: &PcztBytes, index: usize, key: &SecretKey) -> Resul
         .ok_or_else(|| TestError::fixture("a transparent signature is empty"))?;
     let signature =
         ecdsa::Signature::from_der(der).map_err(|err| TestError::Fixture(err.to_string()))?;
-    let sighash = UpstreamSigner::new(pczt.parse()?)
+    let sighash = UpstreamSigner::new(pczt.parse()?, NetworkType::Regtest)
         .and_then(|signer| signer.transparent_sighash(index))
         .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
     Ok(ecdsa::verify(&signature, Message::from_digest(sighash), &pubkey).is_ok())
@@ -368,6 +372,7 @@ fn signature_by(pczt: &PcztBytes, index: usize, key: &SecretKey) -> Result<Vec<u
 fn transparent_signatures(pczt: &PcztBytes) -> Result<Vec<PartialSignatures>, TestError> {
     let mut signatures = Vec::new();
     Verifier::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .with_transparent::<Infallible, _>(|bundle| {
             signatures.extend(
                 bundle

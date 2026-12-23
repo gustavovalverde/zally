@@ -53,21 +53,15 @@ pub(crate) const TEX_RECIPIENT_HASH: [u8; 20] = [0x5e; 20];
 const TEX_PAYMENT_ZAT: u64 = 50_000;
 
 /// Every upgrade through NU7 activates at height 1.
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 pub(crate) fn regtest_with_nu7_from_height_one() -> Network {
-    let height_one = Some(zcash_protocol::consensus::BlockHeight::from_u32(1));
-    Network::Regtest(LocalNetwork {
-        overwinter: height_one,
-        sapling: height_one,
-        blossom: height_one,
-        heartwood: height_one,
-        canopy: height_one,
-        nu5: height_one,
-        nu6: height_one,
-        nu6_1: height_one,
-        nu6_2: height_one,
-        nu6_3: height_one,
-        nu7: height_one,
-    })
+    Network::Regtest(
+        LocalNetwork::new(&[(zcash_protocol::consensus::NetworkUpgrade::Nu7, 1u32.into())])
+            .expect("the Regtest activation table is ordered"),
+    )
 }
 
 /// A wallet with its storage handle on a mock chain, before any funding.
@@ -333,7 +327,14 @@ pub(crate) async fn record_transparent_utxo_worth(
     let transparent = address.transparent().copied().ok_or(FixtureError::Fixture(
         "derived address has no transparent receiver",
     ))?;
-    let script_pub_key_bytes = Script::from(transparent.script()).0.0;
+    let script_pub_key_bytes = Script::from(
+        transparent
+            .legacy()
+            .ok_or(FixtureError::Fixture("the receiver is not a legacy one"))?
+            .script(),
+    )
+    .0
+    .0;
     let tx_id = TxId::from_bytes(funding_tx_id);
     let funding_zat = zatoshis(funding_zat)?;
     let mined_height = BlockHeight::from(mined_height);
@@ -591,7 +592,7 @@ pub(crate) fn compact_transaction(
     let (transparent_inputs, transparent_outputs) = match transaction.transparent_bundle() {
         Some(bundle) => (
             bundle
-                .vin
+                .vin()
                 .iter()
                 .map(|input| CompactTransparentInput {
                     previous_tx_id: TxId::from_bytes(*input.prevout().hash()),
@@ -599,7 +600,7 @@ pub(crate) fn compact_transaction(
                 })
                 .collect(),
             bundle
-                .vout
+                .vout()
                 .iter()
                 .map(|output| {
                     Ok(CompactTransparentOutput {
@@ -666,13 +667,13 @@ pub(crate) fn paid_fee_zat(
 ) -> Result<u64, FixtureError> {
     let mut balance_zat = 0_i128;
     if let Some(bundle) = transaction.transparent_bundle() {
-        for input in &bundle.vin {
+        for input in bundle.vin() {
             let spent_zat = prevout_zat(input.prevout()).ok_or(FixtureError::Fixture(
                 "a transparent input spends an unknown output",
             ))?;
             balance_zat += i128::from(spent_zat);
         }
-        for output in &bundle.vout {
+        for output in bundle.vout() {
             balance_zat -= i128::from(output.value().into_u64());
         }
     }
@@ -696,7 +697,7 @@ pub(crate) fn spent_output_zat(funding: &Transaction, outpoint: &OutPoint) -> Op
     let index = usize::try_from(outpoint.n()).ok()?;
     funding
         .transparent_bundle()?
-        .vout
+        .vout()
         .get(index)
         .map(|output| output.value().into_u64())
 }

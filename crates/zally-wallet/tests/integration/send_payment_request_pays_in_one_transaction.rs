@@ -334,7 +334,7 @@ impl PaidOutputs {
         let transparent: Vec<(Vec<u8>, u64)> = transaction
             .transparent_bundle()
             .ok_or(FixtureError::Fixture("no transparent outputs"))?
-            .vout
+            .vout()
             .iter()
             .map(|output| {
                 (

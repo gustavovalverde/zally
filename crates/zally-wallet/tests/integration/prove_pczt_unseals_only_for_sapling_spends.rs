@@ -37,6 +37,7 @@ use sapling::{
     builder::{Builder as SaplingBuilder, BundleType as SaplingBundleType},
     note_encryption::Zip212Enforcement,
     value::NoteValue,
+    zip32::DiversifiableFullViewingKey,
 };
 use secp256k1::{PublicKey, SecretKey};
 use zally_core::{BlockHeight, Network};
@@ -56,12 +57,10 @@ use zcash_transparent::{
     bundle::{OutPoint, TxOut},
 };
 
-use super::fixtures::CountingSealing;
+use super::fixtures::{CountingSealing, with_sapling_witness_replaced};
 use super::ironwood_note_fixtures::regtest_with_nu7_at;
 
 const INPUT_ZAT: u64 = 100_000;
-/// ZIP 317 fee for up to two Sapling spends and two Sapling outputs after padding.
-const SAPLING_FEE_ZAT: u64 = 10_000;
 const SAPLING_OUTPUT_ZAT: u64 = 40_000;
 /// ZIP 317 fee for one transparent input, two Sapling outputs after padding, and two Orchard
 /// actions after padding.
@@ -100,10 +99,17 @@ async fn seed_free_proving_refuses_a_sapling_spend_without_its_proof_generation_
         Err(PcztError::SaplingProofGenerationKeyMissing { spend_index: 0 })
     ));
 
-    let keyed =
-        with_proof_generation_key(&unkeyed, 0, usk.sapling().expsk().proof_generation_key())?;
+    let keyed = with_proof_generation_key(
+        &unkeyed,
+        0,
+        usk.sapling()
+            .ok_or_else(|| TestError::fixture("the account key lacks a pool"))?
+            .expsk()
+            .proof_generation_key(),
+    )?;
     let redacted = PcztBytes::from_pczt(
         Redactor::new(keyed.parse()?)
+            .map_err(|err| TestError::Fixture(format!("{err:?}")))?
             .redact_sapling_with(|mut sapling| {
                 sapling.redact_spends(|mut spend| spend.clear_proof_generation_key());
             })
@@ -122,6 +128,7 @@ async fn seed_free_proving_refuses_a_sapling_spend_without_its_proof_generation_
         Ok(proven) => {
             let proven_and_redacted = PcztBytes::from_pczt(
                 Redactor::new(proven.parse()?)
+                    .map_err(|err| TestError::Fixture(format!("{err:?}")))?
                     .redact_sapling_with(|mut sapling| {
                         sapling.redact_spends(|mut spend| spend.clear_proof_generation_key());
                     })
@@ -345,7 +352,11 @@ async fn proving_reports_a_wrong_spend_key_before_a_missing_key_without_unsealin
     let wrongly_keyed = with_proof_generation_key(
         &unkeyed,
         wrongly_keyed_index,
-        foreign_usk.sapling().expsk().proof_generation_key(),
+        foreign_usk
+            .sapling()
+            .ok_or_else(|| TestError::fixture("the account key lacks a pool"))?
+            .expsk()
+            .proof_generation_key(),
     )?;
     let pczt_prover = Prover::new(network);
     let prior_unseal_count = sealing.unseal_attempt_count();
@@ -398,13 +409,10 @@ async fn proving_reports_a_witness_past_the_anchor_before_a_missing_key_without_
     let sealing = CountingSealing::new();
     let (wallet, seed) = wallet_with_counted_unsealing(network, &sealing, &temp).await?;
     let usk = account_spending_key(network, &seed)?;
-    let witness_past_anchor = PcztBytes::from_pczt(
-        Updater::new(sapling_spend_pczt(network, &usk)?.parse()?)
-            .set_sapling_spend_witnesses([(0, witness_past_the_anchor(&usk)?)])
-            .map_err(|err| TestError::Fixture(format!("{err:?}")))?
-            .finish(),
-        network,
-    )?;
+    let original = sapling_spend_pczt(network, &usk)?;
+    let [at_anchor, past_anchor] = witnesses_at_and_past_the_anchor(&usk)?;
+    let witness_past_anchor = with_sapling_witness_replaced(&original, &at_anchor, &past_anchor)
+        .ok_or_else(|| TestError::fixture("the PCZT encodes the spend's witness once"))?;
     let pczt_prover = Prover::new(network);
     let prior_unseal_count = sealing.unseal_attempt_count();
 
@@ -693,12 +701,12 @@ fn sapling_spends_pczt_authorized_by(
         .iter()
         .zip(FIRST_NOTE_RSEED_BYTE..)
         .map(|(&(recipient, authorizer), rseed_byte)| {
-            (
-                authorizer.sapling().to_diversifiable_full_viewing_key(),
-                synthetic_note(recipient, rseed_byte),
-            )
+            Ok((
+                sapling_viewing_key(authorizer)?,
+                synthetic_note(recipient, rseed_byte)?,
+            ))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, TestError>>()?;
     let mut tree = CommitmentTree::<Node, 32>::empty();
     let mut witnesses: Vec<IncrementalWitness<Node, 32>> = Vec::new();
     for (_, note) in &spends {
@@ -735,15 +743,18 @@ fn sapling_spends_pczt_authorized_by(
             .add_sapling_spend::<Infallible>(viewing_key.fvk().clone(), note, merkle_path)
             .map_err(|err| TestError::Fixture(err.to_string()))?;
     }
-    let output_zat = INPUT_ZAT * key_pairs.len() as u64 - SAPLING_FEE_ZAT;
+    // Up to two spends and two outputs after padding.
+    let fee_zat = zip317::minimum_fee(
+        &network.to_parameters(),
+        zcash_protocol::consensus::BlockHeight::from_u32(TARGET_HEIGHT),
+    )
+    .into_u64();
+    let output_zat = INPUT_ZAT * key_pairs.len() as u64 - fee_zat;
+    let payee_key = sapling_viewing_key(payee)?;
     builder
         .add_sapling_output::<Infallible>(
-            Some(*payee.sapling().expsk().ovk()),
-            payee
-                .sapling()
-                .to_diversifiable_full_viewing_key()
-                .default_address()
-                .1,
+            Some(payee_key.fvk().ovk),
+            payee_key.default_address().1,
             Zatoshis::from_u64(output_zat).map_err(|err| TestError::Fixture(err.to_string()))?,
             MemoBytes::empty(),
         )
@@ -760,41 +771,49 @@ fn sapling_spends_pczt_authorized_by(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let pczt = Creator::build_from_parts(built.pczt_parts)
-        .ok_or_else(|| TestError::fixture("builder parts do not form a PCZT"))?;
+        .map_err(|_| TestError::fixture("builder parts do not form a PCZT"))?;
     Ok((PcztBytes::from_pczt(pczt, network)?, spend_indices))
 }
 
-/// A synthetic Sapling note of [`INPUT_ZAT`] paying `owner`'s default address.
-fn synthetic_note(owner: &UnifiedSpendingKey, rseed_byte: u8) -> sapling::Note {
-    owner
+fn sapling_viewing_key(usk: &UnifiedSpendingKey) -> Result<DiversifiableFullViewingKey, TestError> {
+    Ok(usk
         .sapling()
-        .to_diversifiable_full_viewing_key()
-        .default_address()
-        .1
-        .create_note(
-            NoteValue::from_raw(INPUT_ZAT),
-            Rseed::AfterZip212([rseed_byte; 32]),
-        )
+        .ok_or_else(|| TestError::fixture("the account key lacks a Sapling key"))?
+        .to_diversifiable_full_viewing_key())
 }
 
-/// The path of [`sapling_spend_pczt`]'s note after another note joined the commitment tree, as
-/// a witness updated past the PCZT's anchor has. The note keeps its position.
-fn witness_past_the_anchor(owner: &UnifiedSpendingKey) -> Result<sapling::MerklePath, TestError> {
+/// A synthetic Sapling note of [`INPUT_ZAT`] paying `owner`'s default address.
+fn synthetic_note(owner: &UnifiedSpendingKey, rseed_byte: u8) -> Result<sapling::Note, TestError> {
+    Ok(sapling_viewing_key(owner)?.default_address().1.create_note(
+        NoteValue::from_raw(INPUT_ZAT),
+        Rseed::AfterZip212([rseed_byte; 32]),
+    ))
+}
+
+/// The path of [`sapling_spend_pczt`]'s note at the PCZT's anchor, and after another note joined
+/// the commitment tree, as a witness updated past the anchor has. The note keeps its position.
+fn witnesses_at_and_past_the_anchor(
+    owner: &UnifiedSpendingKey,
+) -> Result<[sapling::MerklePath; 2], TestError> {
     let mut tree = CommitmentTree::<Node, 32>::empty();
     tree.append(Node::from_cmu(
-        &synthetic_note(owner, FIRST_NOTE_RSEED_BYTE).cmu(),
+        &synthetic_note(owner, FIRST_NOTE_RSEED_BYTE)?.cmu(),
     ))
     .map_err(|()| TestError::fixture("synthetic tree is full"))?;
     let mut witness = IncrementalWitness::from_tree(tree)
         .ok_or_else(|| TestError::fixture("synthetic tree has no witness"))?;
+    let path = |witness: &IncrementalWitness<Node, 32>| {
+        witness
+            .path()
+            .ok_or_else(|| TestError::fixture("synthetic witness has no path"))
+    };
+    let at_anchor = path(&witness)?;
     witness
         .append(Node::from_cmu(
-            &synthetic_note(owner, FIRST_NOTE_RSEED_BYTE + 1).cmu(),
+            &synthetic_note(owner, FIRST_NOTE_RSEED_BYTE + 1)?.cmu(),
         ))
         .map_err(|()| TestError::fixture("synthetic witness is full"))?;
-    witness
-        .path()
-        .ok_or_else(|| TestError::fixture("synthetic witness has no path"))
+    Ok([at_anchor, path(&witness)?])
 }
 
 fn with_proof_generation_key(
@@ -803,6 +822,7 @@ fn with_proof_generation_key(
     proof_generation_key: ProofGenerationKey,
 ) -> Result<PcztBytes, TestError> {
     let keyed = Updater::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .update_sapling_with(|mut updater| {
             updater.update_spend_with(spend_index, |mut spend| {
                 spend.set_proof_generation_key(proof_generation_key)
@@ -831,10 +851,14 @@ fn shielding_pczt(network: Network, usk: &UnifiedSpendingKey) -> Result<PcztByte
     );
     let sapling_recipient = usk
         .sapling()
+        .ok_or_else(|| TestError::fixture("the account key lacks a pool"))?
         .to_diversifiable_full_viewing_key()
         .default_address()
         .1;
-    let orchard_viewing_key = OrchardFullViewingKey::from(usk.orchard());
+    let orchard_viewing_key = OrchardFullViewingKey::from(
+        usk.orchard()
+            .ok_or_else(|| TestError::fixture("the account key lacks a pool"))?,
+    );
     let orchard_recipient = orchard_viewing_key.address_at(0_u32, OrchardScope::Internal);
 
     let mut builder = Builder::new(
@@ -874,7 +898,7 @@ fn shielding_pczt(network: Network, usk: &UnifiedSpendingKey) -> Result<PcztByte
     let mut parts = built.pczt_parts;
     parts.sapling = Some(sapling_output_bundle_with_a_dummy_spend(sapling_recipient)?);
     let pczt = Creator::build_from_parts(parts)
-        .ok_or_else(|| TestError::fixture("builder parts do not form a PCZT"))?;
+        .map_err(|_| TestError::fixture("builder parts do not form a PCZT"))?;
     Ok(PcztBytes::from_pczt(pczt, network)?)
 }
 
@@ -914,6 +938,7 @@ fn redact_sapling(
     redact: impl FnOnce(SaplingRedactor<'_>),
 ) -> Result<PcztBytes, TestError> {
     let redacted = Redactor::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .redact_sapling_with(redact)
         .finish();
     Ok(PcztBytes::from_pczt(redacted, pczt.network())?)

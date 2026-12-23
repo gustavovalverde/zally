@@ -621,6 +621,7 @@ fn pczt_bytes(extraction: &Extraction) -> Result<Vec<u8>, TestError> {
     .map_err(|_| TestError::Fixture("PCZT creation"))?;
     let pczt = match extraction.lock_owner {
         Some(owner) => pczt::roles::updater::Updater::new(created)
+            .map_err(|_| TestError::Fixture("PCZT updater"))?
             .update_global_with(|mut global| {
                 global.set_proprietary(PCZT_LOCK_OWNER_KEY.to_owned(), owner.to_vec());
             })
@@ -637,12 +638,11 @@ fn extracted_tx_id(pczt_bytes: &[u8]) -> Result<[u8; 32], TestError> {
         .map_err(|_| TestError::Fixture("PCZT parsing"))?
         .into_effects()
         .map_err(|_| TestError::Fixture("PCZT effects"))?;
-    let tx_id = to_txid(
-        effects.version(),
-        effects.consensus_branch_id(),
-        &effects.digest(TxIdDigester),
-    )
-    .ok_or(TestError::Fixture("PCZT transaction ID"))?;
+    let digest = effects
+        .digest(TxIdDigester, &())
+        .map_err(|_| TestError::Fixture("PCZT digest"))?;
+    let tx_id = to_txid(effects.version(), effects.consensus_branch_id(), &digest)
+        .ok_or(TestError::Fixture("PCZT transaction ID"))?;
     Ok(*tx_id.as_ref())
 }
 
@@ -697,7 +697,14 @@ async fn owned_utxos(
         .ok_or(TestError::Fixture(
             "derived address has no transparent receiver",
         ))?;
-    let script_pub_key_bytes = Script::from(transparent.script()).0.0;
+    let script_pub_key_bytes = Script::from(
+        transparent
+            .legacy()
+            .ok_or(TestError::Fixture("the receiver is not a legacy one"))?
+            .script(),
+    )
+    .0
+    .0;
     let amount_zat = Zatoshis::try_from(10_000_u64)
         .map_err(|_| TestError::Fixture("transparent output value"))?;
     Ok(funding_tx_ids

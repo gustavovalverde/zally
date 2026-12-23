@@ -13,10 +13,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use sapling::MerklePath;
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::layer::SubscriberExt as _;
 use zally_core::{BlockHeight, Network};
 use zally_keys::{AgeFileSealing, AgeFileSealingOptions, SealingError, SeedMaterial, SeedSealing};
+use zally_pczt::PcztBytes;
 use zally_storage::{Sqlite, SqliteOptions};
 use zally_testkit::{InMemorySealing, MockChainSource, TempWalletPath};
 use zally_wallet::{SyncSnapshot, SyncSnapshotStream, Wallet, WalletError, WalletOptions};
@@ -70,6 +72,47 @@ pub(crate) async fn create_test_wallet_with_options(
         },
         storage,
     ))
+}
+
+/// `pczt` with the Sapling witness `current` replaced by `replacement`, or `None` unless the
+/// PCZT encodes `current` exactly once.
+///
+/// The PCZT Updater refuses a witness that contradicts its spend, so a test that needs one, as
+/// another party could send it, edits the encoding.
+pub(crate) fn with_sapling_witness_replaced(
+    pczt: &PcztBytes,
+    current: &MerklePath,
+    replacement: &MerklePath,
+) -> Option<PcztBytes> {
+    let current = encoded_sapling_witness(current)?;
+    let replacement = encoded_sapling_witness(replacement)?;
+    let mut encoded = pczt.as_bytes().to_vec();
+    let mut starts = encoded
+        .windows(current.len())
+        .enumerate()
+        .filter_map(|(start, window)| (window == current).then_some(start));
+    let (start, None) = (starts.next()?, starts.next()) else {
+        return None;
+    };
+    encoded[start..start + current.len()].copy_from_slice(&replacement);
+    Some(PcztBytes::from_serialized(encoded, pczt.network()))
+}
+
+/// The position, which takes one byte below 128, and then the path from the leaf up.
+fn encoded_sapling_witness(witness: &MerklePath) -> Option<Vec<u8>> {
+    let position = u8::try_from(u64::from(witness.position()))
+        .ok()
+        .filter(|position| *position < 128)?;
+    Some(
+        std::iter::once(position)
+            .chain(
+                witness
+                    .path_elems()
+                    .iter()
+                    .flat_map(sapling::Node::to_bytes),
+            )
+            .collect(),
+    )
 }
 
 /// In-memory [`SeedSealing`] that counts unseal attempts and can refuse them.

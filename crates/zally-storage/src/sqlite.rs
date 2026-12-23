@@ -46,6 +46,7 @@ use zcash_client_backend::data_api::{
     OutputLockStore, TargetValue, WalletCommitmentTrees, WalletRead, WalletWrite,
 };
 use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, standard};
+use zcash_client_backend::proposal::MaxTransactionSize;
 use zcash_client_backend::proto::compact_formats::{
     ChainMetadata as UpstreamChainMetadata, CompactBlock as UpstreamCompactBlock,
     CompactOrchardAction as UpstreamCompactShieldedAction,
@@ -72,7 +73,8 @@ use zcash_transparent::bundle::{OutPoint as UpstreamOutPoint, TxOut};
 
 use crate::error::StorageError;
 use crate::wallet::{ChainTips, CheckedBirthdayStorage, WalletStorage};
-use crate::zip218::check_zip218_limits;
+use crate::zip218::shielded_limit_rejection_kind;
+use crate::zip219::refuse_sapling_deposits;
 use crate::{
     AccountKind, ProposalRejectionKind, TransactionHistoryAnchor, TransactionHistoryContinuation,
     TransactionHistoryEntry, TransactionHistoryListing, TransactionHistoryPosition,
@@ -562,6 +564,21 @@ fn open_wallet_db(
     open_wallet_db_at(options, &options.db_path)
 }
 
+fn wallet_gap_limits(gap_limit: TransparentGapLimit) -> Result<GapLimits, StorageError> {
+    let limit_for = |scope: &str, address_count: u32| {
+        NonZeroU32::new(address_count).ok_or_else(|| StorageError::SqliteFailed {
+            reason: format!("the {scope} transparent gap limit must be at least 1"),
+            posture: FailurePosture::NotRetryable,
+        })
+    };
+    Ok(GapLimits::new(
+        limit_for("external", gap_limit.external)?,
+        limit_for("internal", gap_limit.internal)?,
+        limit_for("ephemeral", gap_limit.ephemeral)?,
+        GapLimits::default().pq_external(),
+    ))
+}
+
 fn open_wallet_db_at(
     options: &SqliteOptions,
     db_path: &Path,
@@ -573,11 +590,7 @@ fn open_wallet_db_at(
         })?;
     }
     let params = options.network.to_parameters();
-    let gap_limits = GapLimits::new(
-        options.gap_limit.external,
-        options.gap_limit.internal,
-        options.gap_limit.ephemeral,
-    );
+    let gap_limits = wallet_gap_limits(options.gap_limit)?;
     let mut db = WalletDb::for_path(db_path, params, storage_clock(), storage_os_rng())
         .map_err(|e| StorageError::SqliteFailed {
             reason: e.to_string(),
@@ -995,7 +1008,9 @@ fn pczt_transaction_identity(pczt: pczt::Pczt) -> Option<(zcash_protocol::TxId, 
     let tx_id = zcash_primitives::transaction::txid::to_txid(
         effects.version(),
         effects.consensus_branch_id(),
-        &effects.digest(zcash_primitives::transaction::txid::TxIdDigester),
+        &effects
+            .digest(zcash_primitives::transaction::txid::TxIdDigester, &())
+            .ok()?,
     )?;
     Some((tx_id, u32::from(effects.expiry_height())))
 }
@@ -1317,6 +1332,7 @@ fn reserve_prior_ephemeral_addresses(
         db,
         account_uuid,
         count,
+        zcash_client_backend::data_api::TransactionExpiry::NEVER,
     )
     .map_err(|err| StorageError::SqliteFailed {
         reason: format!("could not reserve the prior wallet's ephemeral addresses: {err}"),
@@ -1665,7 +1681,7 @@ fn are_funding_outputs_recorded(
         let transaction = read_stored_transaction(raw_tx_bytes)?;
         for input in transaction
             .transparent_bundle()
-            .map_or_default(|bundle| bundle.vin.as_slice())
+            .map_or_default(zcash_transparent::bundle::Bundle::vin)
         {
             let prevout_tx_id = TxId::from_bytes(*input.prevout().hash());
             if !step_ids.contains(&prevout_tx_id) {
@@ -1917,7 +1933,10 @@ impl WalletStorage for Sqlite {
                 let transparent_addresses = db
                     .get_transparent_receivers(*account_uuid, true, true)
                     .map_err(|e| map_sqlite_error(&e))?;
-                for address in transparent_addresses.into_keys() {
+                for receiver in transparent_addresses.into_keys() {
+                    let Some(address) = receiver.legacy() else {
+                        continue;
+                    };
                     let script = Script::from(address.script());
                     receivers.push(crate::wallet::TransparentReceiverRow::new(
                         account_id, script.0.0,
@@ -2377,10 +2396,28 @@ impl WalletStorage for Sqlite {
     async fn commitment_tree_roots(
         &self,
     ) -> Result<crate::wallet::CommitmentTreeRoots, StorageError> {
-        // A root over all nodes would include backfilled subtree caps that commit leaves
-        // beyond the scanned frontier.
-        self.with_db_mut(move |db| scanned_roots(db, RootAt::LatestCheckpoint))
-            .await
+        self.with_db_mut(move |db| {
+            match db.block_max_scanned().map_err(|e| map_sqlite_error(&e))? {
+                Some(block) => scanned_roots(db, RootAt::ScannedBlock(&block)),
+                None => scanned_roots(db, RootAt::LatestCheckpoint),
+            }
+        })
+        .await
+    }
+
+    async fn commitment_tree_roots_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<crate::wallet::CommitmentTreeRoots, StorageError> {
+        self.with_db_mut(move |db| {
+            db.block_metadata(height.into())
+                .map_err(|e| map_sqlite_error(&e))?
+                .map_or_else(
+                    || Ok(crate::wallet::CommitmentTreeRoots::default()),
+                    |block| scanned_roots(db, RootAt::ScannedBlock(&block)),
+                )
+        })
+        .await
     }
 
     async fn tree_state_roots(
@@ -2434,7 +2471,7 @@ impl WalletStorage for Sqlite {
                 source_pool,
                 None,
             )?;
-            check_zip218_limits(&params, &proposal)?;
+            refuse_sapling_deposits(&params, &proposal)?;
             summarize_proposal(db, &params, &proposal)
         })
         .await
@@ -2474,7 +2511,7 @@ impl WalletStorage for Sqlite {
                 source_pool,
                 Some(lock_request),
             )?;
-            let built_transactions = check_zip218_limits(&params, &proposal).and_then(|()| {
+            let built_transactions = refuse_sapling_deposits(&params, &proposal).and_then(|()| {
                 create_payment_transactions(db, &params, &prover, &spending_keys, &proposal)
             });
             release_proposal_inputs_after_failure(
@@ -2499,7 +2536,7 @@ impl WalletStorage for Sqlite {
             let proposal =
                 propose_transfer_proposal(db, &params, account_uuid, request, None, None)?;
             refuse_more_than_one_transaction(&proposal)?;
-            check_zip218_limits(&params, &proposal)?;
+            refuse_sapling_deposits(&params, &proposal)?;
             summarize_proposal(db, &params, &proposal)
         })
         .await
@@ -2531,7 +2568,7 @@ impl WalletStorage for Sqlite {
             )?;
             let built_transaction = (|| {
                 refuse_more_than_one_transaction(&proposal)?;
-                check_zip218_limits(&params, &proposal)?;
+                refuse_sapling_deposits(&params, &proposal)?;
                 create_one_transaction(db, &params, &prover, &spending_keys, &proposal)
             })();
 
@@ -2637,10 +2674,11 @@ impl WalletStorage for Sqlite {
             let account_uuid = resolve_account_uuid(db, network, account_id)?;
             let usk = derive_unified_spending_key(&params, &seed_bytes)?;
             let spending_keys = SpendingKeys::from_unified_spending_key(usk);
-            let from_addrs: Vec<_> = db
+            let from_receivers: Vec<_> = db
                 .get_transparent_receivers(account_uuid, true, true)
                 .map_err(|e| map_sqlite_error(&e))?
                 .into_keys()
+                .filter(|receiver| receiver.legacy().is_some())
                 .collect();
             let chain_height = db.chain_height().map_err(|e| map_sqlite_error(&e))?;
             let change_pool =
@@ -2678,15 +2716,16 @@ impl WalletStorage for Sqlite {
                 &input_selector,
                 &change_strategy,
                 shielding_threshold,
-                &from_addrs,
+                &from_receivers,
                 account_uuid,
                 coinbase_safe_shielding_policy(source_lag_blocks),
                 zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs,
+                MaxTransactionSize::default(),
                 Some(lock_request),
             )
             .map_err(|err| classify_proposal_build_error(&err))?;
             let build_result = (|| {
-                check_zip218_limits(&params, &proposal)?;
+                refuse_sapling_deposits(&params, &proposal)?;
                 ensure_proposal_anchors(db, &proposal)?;
                 let clock = storage_clock();
                 let mut rng = storage_os_rng();
@@ -2756,7 +2795,7 @@ impl WalletStorage for Sqlite {
                     Some(lock_request),
                 )?;
                 let build_result = (|| {
-                    check_zip218_limits(&params, &proposal)?;
+                    refuse_sapling_deposits(&params, &proposal)?;
                     ensure_proposal_anchors(db, &proposal)?;
                     let clock = storage_clock();
                     let mut rng = storage_os_rng();
@@ -2788,6 +2827,10 @@ impl WalletStorage for Sqlite {
                         *pczt.global().expiry_height(),
                     )?;
                     let pczt = pczt::roles::updater::Updater::new(pczt)
+                        .map_err(|err| StorageError::SqliteFailed {
+                            reason: format!("pczt updater initialization failed: {err:?}"),
+                            posture: FailurePosture::NotRetryable,
+                        })?
                         .update_global_with(|mut global| {
                             global.set_proprietary(
                                 PCZT_LOCK_OWNER_PROPRIETARY_KEY.to_owned(),
@@ -5559,6 +5602,9 @@ fn compact_transaction_to_upstream(
                 script_pub_key: output.script_pub_key_bytes,
             })
             .collect(),
+        // Zally derives no post-quantum receivers, so these can never match the wallet.
+        pq_vin: Vec::new(),
+        pq_vout: Vec::new(),
     })
 }
 
@@ -5754,6 +5800,14 @@ where
     BlockSourceErr: std::fmt::Display,
 {
     use zcash_client_backend::data_api::chain::error::Error as ChainError;
+    use zcash_client_backend::scanning::ScanError;
+    // Upstream counts this conflict as a continuity error, but rewinding below one block does
+    // not cure a stale tree.
+    if let ChainError::Scan(ScanError::CommitmentTreeConflict { .. }) = err {
+        return StorageError::CommitmentTreeConflict {
+            reason: err.to_string(),
+        };
+    }
     if let ChainError::Scan(scan) = err
         && scan.is_continuity_error()
     {
@@ -5840,15 +5894,16 @@ where
             Ok(None) | Err(ShardTreeError::Query(QueryError::CheckpointPruned)) => Ok(None),
             Err(err) => Err(err),
         },
-        // Blocks without commitments can lack a checkpoint. Read the exact
-        // prefix without reintroducing a checkpoint below the pruning floor.
+        // Scanning keeps checkpoints only near the chain tip, so read the exact prefix.
         RootAt::ScannedBlock(block) => match pool_size(block) {
-            Some(size) if size > 0 => tree
-                .root(
-                    ShardTree::<S, DEPTH, SHARD_HEIGHT>::root_addr(),
-                    incrementalmerkletree::Position::from(u64::from(size)),
-                )
-                .map(Some),
+            Some(size) if size > 0 => match tree.root(
+                ShardTree::<S, DEPTH, SHARD_HEIGHT>::root_addr(),
+                incrementalmerkletree::Position::from(u64::from(size)),
+            ) {
+                Ok(root) => Ok(Some(root)),
+                Err(ShardTreeError::Query(QueryError::TreeIncomplete(_))) => Ok(None),
+                Err(err) => Err(err),
+            },
             _ => Ok(None),
         },
     }
@@ -6381,6 +6436,7 @@ where
         transaction_request,
         zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         &spend_policy,
+        MaxTransactionSize::default(),
         lock_request,
         None,
     )
@@ -6413,6 +6469,7 @@ fn propose_shielded_sweep_proposal(
         MaxSpendMode::MaxSpendable,
         ConfirmationsPolicy::default(),
         &LockedInputPolicy::Exclude,
+        MaxTransactionSize::default(),
         lock_request,
     )
     .map_err(|err| classify_proposal_build_error(&err))
@@ -6440,17 +6497,13 @@ fn refuse_sweep_with_active_holds(
 }
 
 /// A preview or changed quote must describe a buildable transaction.
-/// `propose_send_max_transfer` omits both block-size and ZIP 218 checks.
 fn summarize_sweep<FeeRuleT, NoteRef>(
     db: &Db,
     params: &NetworkParameters,
     proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
 ) -> Result<crate::wallet::ProposalSummary, StorageError> {
     refuse_more_than_one_transaction(proposal)?;
-    proposal
-        .check_transaction_size()
-        .map_err(|err| classify_proposal_build_error(&err))?;
-    check_zip218_limits(params, proposal)?;
+    refuse_sapling_deposits(params, proposal)?;
     summarize_proposal(db, params, proposal)
 }
 
@@ -6870,6 +6923,9 @@ fn proposal_rejection_kind(
         ProposalError::TransactionTooLarge { .. } => ProposalRejectionKind::TransactionTooLarge,
         ProposalError::OrchardReceiverRequiresIronwood(_) => {
             ProposalRejectionKind::OrchardRecipientNeedsIronwood
+        }
+        ProposalError::ShieldedActionLimitExceeded(exceeded) => {
+            shielded_limit_rejection_kind(exceeded)
         }
         ProposalError::OrchardPoolPayment(_) => ProposalRejectionKind::SelectionContractViolated,
         _ => ProposalRejectionKind::Other,
@@ -7526,7 +7582,12 @@ fn list_transparent_receiver_addresses(
 ) -> Result<HashSet<TransparentAddress>, StorageError> {
     wallet
         .get_transparent_receiver_accounts()
-        .map(|receivers| receivers.into_keys().collect())
+        .map(|receivers| {
+            receivers
+                .into_keys()
+                .filter_map(|receiver| receiver.legacy().copied())
+                .collect()
+        })
         .map_err(|err| map_sqlite_error(&err))
 }
 
@@ -7729,8 +7790,8 @@ fn check_roots_match_state(
                 hex::encode(expected_root)
             ),
             (None, Some(_)) => format!(
-                "wallet holds no {pool} note commitments at height {height}, but the expected \
-                 {pool} tree is not empty"
+                "wallet holds no {pool} tree root at height {height}, but the expected {pool} \
+                 tree is not empty"
             ),
             (Some(_), None) => format!(
                 "wallet holds {pool} note commitments at height {height}, but the expected \
@@ -8392,21 +8453,21 @@ mod tests {
         std::convert::Infallible,
     >;
 
-    fn activation_test_network() -> Network {
-        let height = |value| Some(zcash_protocol::consensus::BlockHeight::from_u32(value));
-        Network::Regtest(LocalNetwork {
-            overwinter: height(1),
-            sapling: height(10),
-            blossom: height(11),
-            heartwood: height(12),
-            canopy: height(13),
-            nu5: height(20),
-            nu6: height(21),
-            nu6_1: height(22),
-            nu6_2: height(23),
-            nu6_3: height(30),
-            nu7: None,
-        })
+    fn activation_test_network() -> Result<Network, String> {
+        LocalNetwork::new(&[
+            (NetworkUpgrade::Overwinter, 1.into()),
+            (NetworkUpgrade::Sapling, 10.into()),
+            (NetworkUpgrade::Blossom, 11.into()),
+            (NetworkUpgrade::Heartwood, 12.into()),
+            (NetworkUpgrade::Canopy, 13.into()),
+            (NetworkUpgrade::Nu5, 20.into()),
+            (NetworkUpgrade::Nu6, 21.into()),
+            (NetworkUpgrade::Nu6_1, 22.into()),
+            (NetworkUpgrade::Nu6_2, 23.into()),
+            (NetworkUpgrade::Nu6_3, 30.into()),
+        ])
+        .map(Network::Regtest)
+        .map_err(|err| err.to_string())
     }
 
     type TestBuildError = zcash_client_backend::data_api::error::Error<
@@ -8678,7 +8739,7 @@ mod tests {
             BuildConfig, Builder, BundlePadding, PcztResult,
         };
 
-        let parameters = activation_test_network().to_parameters();
+        let parameters = activation_test_network()?.to_parameters();
         let zip_212_height = parameters
             .activation_height(NetworkUpgrade::Canopy)
             .ok_or("Canopy is not scheduled")?
@@ -8709,11 +8770,12 @@ mod tests {
             .build_for_pczt(storage_os_rng(), &ZeroFeeRule)
             .map_err(|err| format!("{err:?}"))?;
         let created = pczt::roles::creator::Creator::build_from_parts(pczt_parts)
-            .ok_or("PCZT creation failed")?;
+            .map_err(|err| format!("{err:?}"))?;
         let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
         let sapling_prover =
             zcash_proofs::prover::LocalTxProver::from_bytes(&spend_bytes, &output_bytes);
         pczt::roles::prover::Prover::new(created)
+            .map_err(|err| format!("{err:?}"))?
             .create_sapling_proofs(storage_os_rng(), &sapling_prover, &sapling_prover)
             .map(pczt::roles::prover::Prover::finish)
             .map_err(|err| format!("{err:?}"))
@@ -8725,7 +8787,7 @@ mod tests {
         let directory = tempfile::TempDir::new().map_err(|err| err.to_string())?;
         let storage = Sqlite::new(
             SqliteOptions::for_network(
-                activation_test_network(),
+                activation_test_network()?,
                 directory.path().join("wallet.db"),
             )
             .with_sapling_proving_parameters(
@@ -8737,7 +8799,9 @@ mod tests {
         let proven_sapling = proven_sapling_output_pczt()?;
         assert!(proven_sapling.has_data_in_pool(PoolType::SAPLING));
         assert!(
-            !pczt::roles::prover::Prover::new(proven_sapling.clone()).requires_sapling_proofs()
+            !pczt::roles::prover::Prover::new(proven_sapling.clone())
+                .map_err(|err| format!("{err:?}"))?
+                .requires_sapling_proofs()
         );
         let proven_sapling = proven_sapling
             .serialize()
@@ -8768,8 +8832,8 @@ mod tests {
     }
 
     #[test]
-    fn active_pool_frontiers_are_required_at_each_activation_boundary() {
-        let parameters = activation_test_network().to_parameters();
+    fn active_pool_frontiers_are_required_at_each_activation_boundary() -> Result<(), String> {
+        let parameters = activation_test_network()?.to_parameters();
         for (upgrade, activation_height) in [
             (NetworkUpgrade::Sapling, 10),
             (NetworkUpgrade::Nu5, 20),
@@ -8806,6 +8870,7 @@ mod tests {
                 .is_ok()
             );
         }
+        Ok(())
     }
 
     fn compact_transaction(index: u64, fee_zat: Option<Zatoshis>) -> CompactTransaction {

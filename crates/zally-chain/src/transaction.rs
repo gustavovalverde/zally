@@ -320,25 +320,22 @@ mod tests {
     use zally_core::{BlockHeight, BranchId, Network};
     use zcash_primitives::transaction::{Transaction, TransactionData, TxVersion};
     use zcash_protocol::consensus::BlockHeight as UpstreamBlockHeight;
+    use zcash_protocol::consensus::NetworkUpgrade;
     use zcash_protocol::local_consensus::LocalNetwork;
 
     const NU7_ACTIVATION_HEIGHT: u32 = 100;
 
     fn regtest_with_nu7_at_one_hundred() -> Network {
-        let height_one = Some(UpstreamBlockHeight::from_u32(1));
-        Network::Regtest(LocalNetwork {
-            overwinter: height_one,
-            sapling: height_one,
-            blossom: height_one,
-            heartwood: height_one,
-            canopy: height_one,
-            nu5: height_one,
-            nu6: height_one,
-            nu6_1: height_one,
-            nu6_2: height_one,
-            nu6_3: height_one,
-            nu7: Some(UpstreamBlockHeight::from_u32(NU7_ACTIVATION_HEIGHT)),
-        })
+        let local = LocalNetwork::new(&[
+            (NetworkUpgrade::Canopy, UpstreamBlockHeight::from_u32(1)),
+            (NetworkUpgrade::Nu6_3, UpstreamBlockHeight::from_u32(1)),
+            (
+                NetworkUpgrade::Nu7,
+                UpstreamBlockHeight::from_u32(NU7_ACTIVATION_HEIGHT),
+            ),
+        ])
+        .expect("the Nu7 regtest activation table is ordered");
+        Network::Regtest(local)
     }
 
     fn header_of(raw_tx_bytes: &[u8]) -> TransactionHeader {
@@ -356,6 +353,7 @@ mod tests {
             None,
             None,
         )
+        .expect("valid minimal transaction data")
         .freeze()
         .expect("freeze minimal v4 transaction");
         let mut raw_tx_bytes = Vec::new();
@@ -536,6 +534,7 @@ mod tests {
             None,
             None,
         )
+        .expect("valid minimal transaction data")
         .freeze()
         .expect("freeze minimal v5 transaction");
         let mut raw_tx_bytes = Vec::new();

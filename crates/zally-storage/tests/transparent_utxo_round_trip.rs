@@ -33,7 +33,14 @@ async fn transparent_utxo_round_trip_records_exposed_receiver() -> Result<(), Te
         .transparent()
         .copied()
         .ok_or(TestError::TransparentReceiverMissing)?;
-    let expected_script = Script::from(transparent.script()).0.0;
+    let expected_script = Script::from(
+        transparent
+            .legacy()
+            .ok_or(TestError::TransparentReceiverMissing)?
+            .script(),
+    )
+    .0
+    .0;
 
     let receivers = storage.list_transparent_receivers().await?;
     assert!(

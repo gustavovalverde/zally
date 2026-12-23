@@ -21,7 +21,7 @@ use zcash_protocol::{
     memo::MemoBytes,
     value::Zatoshis,
 };
-use zcash_transparent::builder::TransparentSigningSet;
+use zcash_transparent::builder::{NoPqKeys, TransparentSigningSet};
 
 const INPUT_AMOUNT_ZAT: u64 = 100_000;
 const OUTPUT_AMOUNT_ZAT: u64 = 90_000;
@@ -78,6 +78,7 @@ fn real_sapling_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let built = builder.build(
         &TransparentSigningSet::new(),
+        &NoPqKeys,
         std::slice::from_ref(&spending_key),
         &[],
         StdRng::from_seed([1; 32]),

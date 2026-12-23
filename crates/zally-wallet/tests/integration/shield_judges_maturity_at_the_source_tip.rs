@@ -112,7 +112,7 @@ async fn the_coinbase_is_shielded_once_the_source_tip_matures_it() -> Result<(),
     );
     let spends_coinbase = shielding.transparent_bundle().is_some_and(|bundle| {
         bundle
-            .vin
+            .vin()
             .iter()
             .any(|input| *input.prevout().hash() == COINBASE_TX_ID)
     });

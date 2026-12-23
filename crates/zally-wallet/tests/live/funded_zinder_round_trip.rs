@@ -28,11 +28,13 @@ use zally_wallet::{
     WalletOptions,
 };
 use zcash_keys::address::{Address, Receiver};
+use zcash_keys::keys::transparent::{AccountPrivKey, NonHardenedChildIndex};
 use zcash_payment_disclosure::{PaymentDisclosureProfile, verify_disclosure};
 use zcash_primitives::transaction::builder::{BuildConfig, Builder};
+use zcash_primitives::transaction::fees::zip317::minimum_fee;
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
-    consensus::{BlockHeight as ConsensusBlockHeight, NetworkType},
+    consensus::{BlockHeight as ConsensusBlockHeight, NetworkType, NetworkUpgrade},
     local_consensus::LocalNetwork as ZallyLocalNetwork,
     value::Zatoshis as UpstreamZatoshis,
 };
@@ -40,7 +42,6 @@ use zcash_transparent::{
     address::TransparentAddress as ZallyTransparentAddress,
     builder::TransparentSigningSet,
     bundle::{OutPoint, TxOut},
-    keys::{AccountPrivKey, NonHardenedChildIndex},
 };
 use zip32::AccountId as TransparentAccountId;
 
@@ -50,7 +51,7 @@ const NODE_RPC_PASSWORD_ENV: &str = "ZALLY_TEST_NODE_RPC_PASSWORD";
 const SHIELDING_THRESHOLD_ZAT_ENV: &str = "ZALLY_TEST_SHIELDING_THRESHOLD_ZAT";
 const SEND_ZAT_ENV: &str = "ZALLY_TEST_SEND_ZAT";
 const TRANSPARENT_FUNDING_TEST_SEED: [u8; 32] = [0x42_u8; 32];
-const ZIP317_FEE_ONE_IN_ONE_OUT_ZAT: u64 = 10_000;
+const MIN_FUNDING_COINBASE_ZAT: u64 = 10_000;
 // The wallet's shielding policy treats every chain-ingested transparent input as
 // untrusted and requires COINBASE_MATURITY (100) confirmations, so the funding
 // output only becomes shieldable once this many blocks sit on top of it.
@@ -289,7 +290,7 @@ impl FundedZinderRoundTrip {
             .await?;
         let receive_transparent = receive_ua
             .transparent()
-            .copied()
+            .and_then(|receiver| receiver.legacy().copied())
             .ok_or(TestError::TransparentReceiverMissing)?;
         let funding_tx = build_regtest_funding_transaction(
             &self.miner,
@@ -878,10 +879,10 @@ fn build_regtest_funding_transaction(
         .to_zcash_address(NetworkType::Regtest)
         .encode();
     let coinbase = miner.locate_spendable_coinbase(&funding_address)?;
-    if coinbase.value_zats <= ZIP317_FEE_ONE_IN_ONE_OUT_ZAT {
+    if coinbase.value_zats <= MIN_FUNDING_COINBASE_ZAT {
         return Err(TestError::TransparentFunding {
             reason: format!(
-                "coinbase value {} does not exceed the ZIP-317 fee {ZIP317_FEE_ONE_IN_ONE_OUT_ZAT}",
+                "coinbase value {} does not exceed {MIN_FUNDING_COINBASE_ZAT}",
                 coinbase.value_zats
             ),
         });
@@ -891,12 +892,11 @@ fn build_regtest_funding_transaction(
             reason: format!("coinbase value was invalid: {error}"),
         }
     })?;
-    let send_amount = UpstreamZatoshis::from_u64(
-        coinbase.value_zats - ZIP317_FEE_ONE_IN_ONE_OUT_ZAT,
-    )
-    .map_err(|error| TestError::TransparentFunding {
-        reason: format!("funding output value was invalid: {error}"),
-    })?;
+    let target_height = ConsensusBlockHeight::from_u32(coinbase.target_height);
+    let send_amount = (coinbase_amount - minimum_fee(&funding_local_network, target_height))
+        .ok_or_else(|| TestError::TransparentFunding {
+            reason: "the coinbase does not cover the funding fee".to_owned(),
+        })?;
     let mut signing_set = TransparentSigningSet::new();
     let signing_public_key = signing_set.add_key(secret_key);
     let coin = TxOut::new(
@@ -908,7 +908,7 @@ fn build_regtest_funding_transaction(
     let outpoint = OutPoint::new(coinbase.txid_be, coinbase.vout);
     let mut builder = Builder::new(
         funding_local_network,
-        ConsensusBlockHeight::from_u32(coinbase.target_height),
+        target_height,
         BuildConfig::Standard {
             sapling_anchor: None,
             orchard_anchor: None,
@@ -1059,7 +1059,7 @@ impl JsonRpcClient {
 
     fn regtest_networks_from_node(&self) -> Result<(Network, ZallyLocalNetwork), TestError> {
         let node_upgrades = self.node_upgrade_activations()?;
-        let local_network = zally_local_network_from_upgrades(&node_upgrades);
+        let local_network = zally_local_network_from_upgrades(&node_upgrades)?;
         Ok((Network::Regtest(local_network), local_network))
     }
 
@@ -1089,7 +1089,7 @@ impl JsonRpcClient {
 
         for utxo in utxos {
             if utxo.height <= maturity_cutoff
-                && utxo.satoshis > ZIP317_FEE_ONE_IN_ONE_OUT_ZAT
+                && utxo.satoshis > MIN_FUNDING_COINBASE_ZAT
                 && self.address_utxo_is_unspent(&utxo)?
             {
                 return Ok(TestCoinbase {
@@ -1199,26 +1199,35 @@ fn optional_node_auth() -> Result<Option<JsonRpcAuth>, TestError> {
     }
 }
 
-fn zally_local_network_from_upgrades(upgrades: &[NodeUpgrade]) -> ZallyLocalNetwork {
-    let activation_height = |name: &'static str| {
+fn zally_local_network_from_upgrades(
+    upgrades: &[NodeUpgrade],
+) -> Result<ZallyLocalNetwork, TestError> {
+    let steps: Vec<_> = [
+        ("Overwinter", NetworkUpgrade::Overwinter),
+        ("Sapling", NetworkUpgrade::Sapling),
+        ("Blossom", NetworkUpgrade::Blossom),
+        ("Heartwood", NetworkUpgrade::Heartwood),
+        ("Canopy", NetworkUpgrade::Canopy),
+        ("NU5", NetworkUpgrade::Nu5),
+        ("NU6", NetworkUpgrade::Nu6),
+        ("NU6.1", NetworkUpgrade::Nu6_1),
+        ("NU6.2", NetworkUpgrade::Nu6_2),
+        ("NU6.3", NetworkUpgrade::Nu6_3),
+        ("NU7", NetworkUpgrade::Nu7),
+        ("NU8", NetworkUpgrade::Nu8),
+    ]
+    .into_iter()
+    .filter_map(|(name, network_upgrade)| {
         upgrades
             .iter()
             .find(|upgrade| upgrade.name.eq_ignore_ascii_case(name))
-            .map(|upgrade| ConsensusBlockHeight::from_u32(upgrade.activation_height))
-    };
-    ZallyLocalNetwork {
-        overwinter: activation_height("Overwinter"),
-        sapling: activation_height("Sapling"),
-        blossom: activation_height("Blossom"),
-        heartwood: activation_height("Heartwood"),
-        canopy: activation_height("Canopy"),
-        nu5: activation_height("NU5"),
-        nu6: activation_height("NU6"),
-        nu6_1: activation_height("NU6.1"),
-        nu6_2: activation_height("NU6.2"),
-        nu6_3: activation_height("NU6.3"),
-        nu7: activation_height("NU7"),
-    }
+            .map(|upgrade| (network_upgrade, upgrade.activation_height.into()))
+    })
+    .collect();
+    ZallyLocalNetwork::new(&steps).map_err(|error| TestError::RpcShape {
+        method: "getblockchaininfo",
+        reason: format!("the node's upgrades are out of order: {error}"),
+    })
 }
 
 fn node_upgrade_from_json(

@@ -34,8 +34,9 @@ use secp256k1::{Message, PublicKey, SecretKey, ecdsa};
 use zally_core::{Network, TransparentGapLimit};
 use zally_keys::SeedMaterial;
 use zcash_keys::keys::UnifiedSpendingKey;
+use zcash_keys::keys::transparent::{AccountPrivKey, NonHardenedChildIndex};
+use zcash_protocol::consensus::Parameters as _;
 use zcash_transparent::address::TransparentAddress;
-use zcash_transparent::keys::{AccountPrivKey, NonHardenedChildIndex};
 use zip32::Scope;
 
 use crate::bytes::PcztBytes;
@@ -129,32 +130,49 @@ impl Signer {
             },
         )?;
 
-        let (parsed, sapling_spends) = key_account_sapling_spends(parsed, usk.sapling())?;
-        let ask = SpendAuthorizingKey::from(usk.orchard());
-        let viewing_key = FullViewingKey::from(usk.orchard());
+        let sapling_key = usk
+            .sapling()
+            .ok_or_else(|| missing_account_key("Sapling"))?;
+        let (parsed, sapling_spends) = key_account_sapling_spends(parsed, sapling_key)?;
+        let orchard_key = usk
+            .orchard()
+            .ok_or_else(|| missing_account_key("Orchard"))?;
+        let ask = SpendAuthorizingKey::from(orchard_key);
+        let viewing_key = FullViewingKey::from(orchard_key);
         let orchard_actions = find_pool_actions(&parsed, ValuePool::Orchard, &viewing_key)?;
         let ironwood_actions = find_pool_actions(&parsed, ValuePool::Ironwood, &viewing_key)?;
-        let mut upstream =
-            UpstreamSigner::new(parsed).map_err(|err| PcztError::UpstreamFailed {
+        let mut upstream = UpstreamSigner::new(parsed, params.network_type()).map_err(|err| {
+            PcztError::UpstreamFailed {
                 reason: format!("pczt signer init failed: {err:?}"),
                 is_retryable: false,
-            })?;
+            }
+        })?;
 
         let sapling_count = sign_sapling_spends(&mut upstream, &usk, &sapling_spends)?;
         let orchard_count =
             sign_pool_actions(&mut upstream, ValuePool::Orchard, &ask, &orchard_actions)?;
         let ironwood_count =
             sign_pool_actions(&mut upstream, ValuePool::Ironwood, &ask, &ironwood_actions)?;
+        let transparent_key = usk
+            .transparent()
+            .ok_or_else(|| missing_account_key("transparent"))?;
         let transparent_count =
-            sign_transparent_spends(&mut upstream, usk.transparent(), &transparent_spends)?;
+            sign_transparent_spends(&mut upstream, transparent_key, &transparent_spends)?;
         if sapling_count == 0 && orchard_count == 0 && ironwood_count == 0 && transparent_count == 0
         {
             return Err(PcztError::NoMatchingKeys);
         }
 
         let signed_pczt =
-            remove_sapling_proof_generation_keys(upstream.finish(), &sapling_spends.keyed);
+            remove_sapling_proof_generation_keys(upstream.finish(), &sapling_spends.keyed)?;
         PcztBytes::from_pczt(signed_pczt, self.network)
+    }
+}
+
+fn missing_account_key(pool: &str) -> PcztError {
+    PcztError::UpstreamFailed {
+        reason: format!("the account has no {pool} spending key"),
+        is_retryable: false,
     }
 }
 
@@ -183,6 +201,7 @@ fn key_account_sapling_spends(
     let mut account_spends = AccountSaplingSpends::default();
     let mut missing_keys = Vec::new();
     let pczt = Verifier::new(pczt)
+        .map_err(|err| PcztError::invalid_pczt(&err))?
         .with_sapling(|bundle| {
             for (index, spend) in bundle.spends().iter().enumerate() {
                 let scope = match sapling_spend_ownership(spend, sapling_key) {
@@ -223,6 +242,7 @@ fn key_account_sapling_spends(
         })?
         .finish();
     let keyed = Updater::new(pczt)
+        .map_err(|err| PcztError::invalid_pczt(&err))?
         .update_sapling_with(|mut updater| {
             for (index, proof_generation_key) in missing_keys {
                 updater.update_spend_with(index, |mut spend| {
@@ -260,14 +280,18 @@ fn derive_spend_proof_generation_key(
     })
 }
 
-fn remove_sapling_proof_generation_keys(pczt: Pczt, keyed_spends: &[usize]) -> Pczt {
-    UpstreamRedactor::new(pczt)
+fn remove_sapling_proof_generation_keys(
+    pczt: Pczt,
+    keyed_spends: &[usize],
+) -> Result<Pczt, PcztError> {
+    Ok(UpstreamRedactor::new(pczt)
+        .map_err(|err| PcztError::invalid_pczt(&err))?
         .redact_sapling_with(|mut sapling| {
             for &index in keyed_spends {
                 sapling.redact_spend(index, |mut spend| spend.clear_proof_generation_key());
             }
         })
-        .finish()
+        .finish())
 }
 
 /// Signs each unsigned account spend and returns how many account spends the PCZT authorizes.
@@ -279,7 +303,10 @@ fn sign_sapling_spends(
     usk: &UnifiedSpendingKey,
     account_spends: &AccountSaplingSpends,
 ) -> Result<usize, PcztError> {
-    let ask = usk.sapling().expsk().ask();
+    let sapling_key = usk
+        .sapling()
+        .ok_or_else(|| missing_account_key("Sapling"))?;
+    let ask = sapling_key.expsk().ask();
     for &index in &account_spends.unsigned {
         signer
             .sign_sapling(UnwrapErr(SysRng), index, ask)
@@ -346,7 +373,7 @@ fn find_pool_actions(
         }
         Ok(())
     };
-    let verifier = Verifier::new(pczt.clone());
+    let verifier = Verifier::new(pczt.clone()).map_err(|err| PcztError::invalid_pczt(&err))?;
     let parsed = match pool {
         ValuePool::Orchard => verifier.with_orchard(find),
         ValuePool::Ironwood => verifier.with_ironwood(find),
@@ -444,6 +471,7 @@ fn find_transparent_spends(pczt: &Pczt) -> Result<Vec<TransparentSpend>, PcztErr
     }
     let mut spends = Vec::with_capacity(inputs.len());
     Verifier::new(pczt.clone())
+        .map_err(|err| PcztError::invalid_pczt(&err))?
         .with_transparent::<Infallible, _>(|bundle| {
             for (input, parsed) in inputs.iter().zip(bundle.inputs()) {
                 spends.push(TransparentSpend {
@@ -617,7 +645,11 @@ mod tests {
                     reason: format!("test seed derivation failed: {err:?}"),
                     is_retryable: false,
                 })?;
-        let keys = derive_candidate_transparent_keys(usk.transparent())?;
+        let transparent_key = usk.transparent().ok_or_else(|| PcztError::UpstreamFailed {
+            reason: "the test account has no transparent spending key".to_owned(),
+            is_retryable: false,
+        })?;
+        let keys = derive_candidate_transparent_keys(transparent_key)?;
         // External + internal at each non-hardened index within the gap limit, so the
         // search space is 2 keys per index.
         let expected_key_count =

@@ -38,23 +38,23 @@ pub(crate) const PAYMENT_ZAT: u64 = 100_000;
 /// `z_gettreestate` encoding of an empty commitment-tree frontier.
 pub(crate) const EMPTY_FRONTIER: [u8; 3] = [0, 0, 0];
 
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 pub(crate) fn regtest_with_nu7_at(nu7_activation_height: u32) -> Network {
-    let height_one = Some(zcash_protocol::consensus::BlockHeight::from_u32(1));
-    Network::Regtest(LocalNetwork {
-        overwinter: height_one,
-        sapling: height_one,
-        blossom: height_one,
-        heartwood: height_one,
-        canopy: height_one,
-        nu5: height_one,
-        nu6: height_one,
-        nu6_1: height_one,
-        nu6_2: height_one,
-        nu6_3: height_one,
-        nu7: Some(zcash_protocol::consensus::BlockHeight::from_u32(
-            nu7_activation_height,
-        )),
-    })
+    let local = LocalNetwork::new(&[
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
+            1u32.into(),
+        ),
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu7,
+            nu7_activation_height.into(),
+        ),
+    ])
+    .expect("the Regtest activation table is ordered");
+    Network::Regtest(local)
 }
 
 pub(crate) fn synthetic_hash(height: u32) -> BlockHash {
@@ -175,7 +175,14 @@ pub(crate) async fn shield_into_ironwood(
                 0,
                 zatoshis(TRANSPARENT_UTXO_ZAT)?,
                 BlockHeight::from(1),
-                Script::from(transparent.script()).0.0,
+                Script::from(
+                    transparent
+                        .legacy()
+                        .ok_or_else(|| TestError::fixture("the receiver is not a legacy one"))?
+                        .script(),
+                )
+                .0
+                .0,
             )],
         )
         .await?;

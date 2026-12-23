@@ -70,12 +70,14 @@ impl Redactor {
         let unsigned_sapling_witnesses = unsigned_sapling_spend_witnesses(original.clone())?;
         let signer_view =
             UpstreamRedactor::new(redact_pczt_for_signer(&original, SignerView::Full))
+                .map_err(|err| PcztError::invalid_pczt(&err))?
                 .redact_global_with(|mut global| global.clear_proprietary())
                 .redact_sapling_with(|mut sapling| {
                     sapling.redact_spends(|mut spend| spend.clear_proof_generation_key());
                 })
                 .finish();
         let signer_view = Updater::new(signer_view)
+            .map_err(|err| PcztError::invalid_pczt(&err))?
             .set_sapling_spend_witnesses(unsigned_sapling_witnesses)
             .map_err(|err| PcztError::UpstreamFailed {
                 reason: format!("sapling witness update failed: {err:?}"),
@@ -91,6 +93,7 @@ fn unsigned_sapling_spend_witnesses(
 ) -> Result<Vec<(usize, sapling::MerklePath)>, PcztError> {
     let mut witnesses = Vec::new();
     Verifier::new(pczt)
+        .map_err(|err| PcztError::invalid_pczt(&err))?
         .with_sapling(|bundle| {
             for (spend_index, spend) in bundle.spends().iter().enumerate() {
                 if spend.spend_auth_sig().is_some() {
@@ -134,6 +137,7 @@ mod tests {
                 .build()
                 .map_err(|err| format!("{err:?}"))?;
         let with_metadata = pczt::roles::updater::Updater::new(created)
+            .map_err(|err| format!("{err:?}"))?
             .update_global_with(|mut global| {
                 global.set_proprietary(WALLET_METADATA_KEY.to_owned(), vec![0x42; 32]);
                 global.set_proprietary(

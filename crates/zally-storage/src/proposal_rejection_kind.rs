@@ -27,7 +27,8 @@ pub enum ProposalRejectionKind {
     ///
     /// Posture: [`FailurePosture::Retryable`]; a retry selects around the locked input.
     InputsLocked,
-    /// The transaction would exceed the maximum size of a block.
+    /// The transaction would exceed the size that nodes relay by default, 320,000 bytes
+    /// (ZIP 273).
     ///
     /// Posture: [`FailurePosture::NotRetryable`]; send a smaller amount or consolidate notes
     /// first.
@@ -72,6 +73,15 @@ pub enum ProposalRejectionKind {
         /// The transaction's components counted against that limit, padding included.
         component_count: usize,
     },
+    /// The transaction would add value to the Sapling pool, which ZIP 219 forbids once NU8 is
+    /// active.
+    ///
+    /// A payment to a Sapling address must be funded by at least as much value in Sapling
+    /// notes. Funds cannot be shielded into the Sapling pool.
+    ///
+    /// Posture: [`FailurePosture::NotRetryable`]; spend from the Sapling pool, or ask the
+    /// recipient for an address with an Orchard receiver.
+    SaplingDepositForbidden,
     /// Any other rejection; the accompanying reason carries the detail.
     ///
     /// Posture: [`FailurePosture::NotRetryable`].
@@ -140,6 +150,7 @@ impl ProposalRejectionKind {
             | Self::RecipientAddressExpired
             | Self::OrchardRecipientNeedsIronwood
             | Self::ShieldedLimitExceeded { .. }
+            | Self::SaplingDepositForbidden
             | Self::Other
             | Self::HoldsOutstanding { .. }
             | Self::QuoteChanged { .. } => FailurePosture::NotRetryable,

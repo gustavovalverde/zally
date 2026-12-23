@@ -143,16 +143,26 @@ async fn a_preview_takes_the_expiry_delta_of_the_upgrade_its_target_height_activ
 }
 
 /// Every upgrade through NU6.3 activates at height 1 and NU7 at `nu7_activation_height`.
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 fn regtest_with_nu7_at(nu7_activation_height: u32) -> Result<Network, FixtureError> {
-    let Network::Regtest(every_upgrade_at_one) = regtest_with_nu7_from_height_one() else {
+    let Network::Regtest(_) = regtest_with_nu7_from_height_one() else {
         return Err(FixtureError::Fixture("the fixture network is Regtest"));
     };
-    Ok(Network::Regtest(LocalNetwork {
-        nu7: Some(zcash_protocol::consensus::BlockHeight::from_u32(
-            nu7_activation_height,
-        )),
-        ..every_upgrade_at_one
-    }))
+    let local = LocalNetwork::new(&[
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
+            1u32.into(),
+        ),
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu7,
+            nu7_activation_height.into(),
+        ),
+    ])
+    .expect("the Regtest activation table is ordered");
+    Ok(Network::Regtest(local))
 }
 
 /// A wallet on `network` with one mined Sapling note, synced to `tip_height`.
@@ -246,7 +256,7 @@ fn paid_to(transaction: &Transaction, recipient_hash: [u8; 20]) -> Vec<u64> {
         .transparent_bundle()
         .map_or_else(Vec::new, |bundle| {
             bundle
-                .vout
+                .vout()
                 .iter()
                 .filter(|output| *output.script_pubkey() == script)
                 .map(|output| output.value().into_u64())

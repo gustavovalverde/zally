@@ -17,12 +17,12 @@ use zally_storage::{
     SqliteOptions, StorageError, TransactionHistoryEntry, TransparentUtxoRow, WalletStorage,
 };
 use zcash_keys::address::Address;
+use zcash_keys::keys::transparent::{IncomingViewingKey as _, NonHardenedChildIndex};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::ShieldedPool;
 use zcash_protocol::consensus::BranchId;
 use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_transparent::address::{Script, TransparentAddress};
-use zcash_transparent::keys::{IncomingViewingKey as _, NonHardenedChildIndex};
 
 use crate::sapling_proving_parameters;
 
@@ -70,21 +70,15 @@ struct FundedWallet {
     _temp: TempDir,
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 fn regtest_from_height_one() -> Network {
-    let height_one = Some(zcash_protocol::consensus::BlockHeight::from_u32(1));
-    Network::Regtest(LocalNetwork {
-        overwinter: height_one,
-        sapling: height_one,
-        blossom: height_one,
-        heartwood: height_one,
-        canopy: height_one,
-        nu5: height_one,
-        nu6: height_one,
-        nu6_1: height_one,
-        nu6_2: height_one,
-        nu6_3: height_one,
-        nu7: height_one,
-    })
+    Network::Regtest(
+        LocalNetwork::new(&[(zcash_protocol::consensus::NetworkUpgrade::Nu7, 1u32.into())])
+            .expect("the Regtest activation table is ordered"),
+    )
 }
 
 fn synthetic_hash(height: u32) -> BlockHash {
@@ -185,7 +179,9 @@ async fn funded_wallet() -> Result<FundedWallet, TestError> {
                 0,
                 zatoshis(FUNDING_ZAT)?,
                 BlockHeight::from(1),
-                script_bytes(&transparent),
+                script_bytes(transparent.legacy().ok_or(TestError::Fixture(
+                    "the unified address has no legacy transparent receiver",
+                ))?),
             )],
         )
         .await?;

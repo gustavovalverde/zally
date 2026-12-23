@@ -1539,22 +1539,15 @@ mod tests {
     #[cfg(feature = "zinder-history-proofs")]
     #[test]
     fn regtest_history_schedule_comes_from_the_wallet_network() {
-        let local = zcash_protocol::local_consensus::LocalNetwork {
-            overwinter: Some(1.into()),
-            sapling: Some(1.into()),
-            blossom: Some(1.into()),
-            heartwood: Some(1.into()),
-            canopy: Some(1.into()),
-            nu5: Some(2.into()),
-            nu6: Some(2.into()),
-            nu6_1: None,
-            nu6_2: None,
-            nu6_3: Some(3.into()),
-            nu7: None,
-        };
+        let local = zcash_protocol::local_consensus::LocalNetwork::new(&[
+            (NetworkUpgrade::Canopy, 1.into()),
+            (NetworkUpgrade::Nu6, 2.into()),
+            (NetworkUpgrade::Nu6_3, 3.into()),
+        ])
+        .expect("the activation table is ordered");
         let schedule = regtest_activations(&local).expect("distinct upgrades build a schedule");
         assert_eq!(schedule.network(), ZinderNetwork::ZcashRegtest);
-        assert_eq!(schedule.activations().len(), 8);
+        assert_eq!(schedule.activations().len(), 10);
         let branch_at = |height| {
             schedule
                 .active_at(ZinderBlockHeight::new(height))
@@ -1647,6 +1640,7 @@ mod tests {
             None,
             None,
         )
+        .expect("assemble minimal v5 transaction")
         .freeze()
         .expect("freeze minimal v5 transaction");
         let mut raw_tx_bytes = Vec::new();

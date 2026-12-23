@@ -40,7 +40,7 @@ fn spends_coinbase(raw: &[u8]) -> Result<bool, FixtureError> {
     let shielding = Transaction::read(raw, BranchId::Nu7)?;
     Ok(shielding.transparent_bundle().is_some_and(|bundle| {
         bundle
-            .vin
+            .vin()
             .iter()
             .any(|input| *input.prevout().hash() == COINBASE_TX_ID)
     }))

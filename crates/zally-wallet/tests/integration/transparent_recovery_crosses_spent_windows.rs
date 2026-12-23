@@ -27,10 +27,10 @@ use zally_keys::{Mnemonic, SeedMaterial, SeedSealing as _};
 use zally_storage::{Sqlite, SqliteOptions, WalletStorage as _};
 use zally_testkit::{InMemorySealing, MockChainSource, MockChainSourceHandle, TempWalletPath};
 use zally_wallet::{TransactionHistoryRequest, Wallet};
+use zcash_keys::keys::transparent::{IncomingViewingKey as _, NonHardenedChildIndex};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_transparent::address::{Script, TransparentAddress};
-use zcash_transparent::keys::{IncomingViewingKey as _, NonHardenedChildIndex};
 
 use super::reorg_fixtures::{
     ChainWallet, FixtureError, regtest_with_nu7_from_height_one, sapling_trees_after,
@@ -512,7 +512,7 @@ async fn assert_recovers_outstanding_output(layout: RecoveryLayout) -> Result<()
     let shielding = Transaction::read(raw.as_slice(), BranchId::Nu7)?;
     let spent: Vec<[u8; 32]> = shielding.transparent_bundle().map_or_default(|bundle| {
         bundle
-            .vin
+            .vin()
             .iter()
             .map(|input| *input.prevout().hash())
             .collect()

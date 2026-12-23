@@ -372,7 +372,9 @@ async fn retained_effects_tx_id(base: &ChainWallet, tx_id: TxId) -> Result<TxId,
     let effects_tx_id = to_txid(
         effects.version(),
         effects.consensus_branch_id(),
-        &effects.digest(TxIdDigester),
+        &effects
+            .digest(TxIdDigester, &())
+            .map_err(|_| TestError::Fixture("the PCZT effects have no digest"))?,
     )
     .ok_or(TestError::Fixture("retained PCZT transaction ID"))?;
     Ok(TxId::from_bytes(*effects_tx_id.as_ref()))

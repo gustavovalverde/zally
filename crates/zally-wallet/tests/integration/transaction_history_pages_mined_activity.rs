@@ -297,7 +297,7 @@ impl PaidWallet {
         let paying_step = Transaction::read(paying_bytes.as_slice(), BranchId::Nu7)?;
         let ephemeral_output_zat = funding_step
             .transparent_bundle()
-            .and_then(|bundle| bundle.vout.first())
+            .and_then(|bundle| bundle.vout().first())
             .map(|output| output.value().into_u64())
             .ok_or(FixtureError::Fixture(
                 "the funding step pays an ephemeral address",

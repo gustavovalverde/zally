@@ -14,6 +14,7 @@ mod sqlite;
 mod transaction_history;
 mod wallet;
 mod zip218;
+mod zip219;
 
 pub use account_balance_row::AccountBalanceRow;
 pub use account_kind::AccountKind;

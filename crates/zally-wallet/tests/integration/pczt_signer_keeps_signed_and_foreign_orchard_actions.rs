@@ -317,7 +317,10 @@ impl OrchardParty {
         .map_err(|err| TestError::Fixture(err.to_string()))?;
         Ok(Self {
             seed,
-            viewing_key: FullViewingKey::from(usk.orchard()),
+            viewing_key: FullViewingKey::from(
+                usk.orchard()
+                    .ok_or_else(|| TestError::fixture("the account key lacks a pool"))?,
+            ),
         })
     }
 
@@ -490,7 +493,7 @@ fn two_party_pczt(
     };
     let spend_actions = [spend_index(0)?, spend_index(1)?, spend_index(2)?];
     let created = Creator::build_from_parts(built.pczt_parts)
-        .ok_or_else(|| TestError::fixture("builder parts do not form a PCZT"))?;
+        .map_err(|_| TestError::fixture("builder parts do not form a PCZT"))?;
     let finalized = PcztBytes::from_pczt(
         IoFinalizer::new(created)
             .finalize_io(StdRng::from_seed([2; 32]))
@@ -567,7 +570,8 @@ fn redact_action(
     index: usize,
     redact: impl FnOnce(ActionRedactor<'_>),
 ) -> Result<PcztBytes, TestError> {
-    let redactor = Strip::new(pczt.parse()?);
+    let redactor =
+        Strip::new(pczt.parse()?).map_err(|err| TestError::Fixture(format!("{err:?}")))?;
     let redacted = match pool {
         ValuePool::Orchard => {
             redactor.redact_orchard_with(|mut bundle| bundle.redact_action(index, redact))
@@ -585,30 +589,22 @@ fn spend_randomization(
     index: usize,
 ) -> Result<SpendRandomization, TestError> {
     let parsed = pczt.parse()?;
-    let rk = *match pool {
-        ValuePool::Orchard => parsed.orchard().actions(),
-        ValuePool::Ironwood => parsed.ironwood().actions(),
-    }
-    .get(index)
-    .ok_or_else(|| TestError::fixture("no action at the index"))?
-    .spend()
-    .rk();
+    let mut rk = None;
     let mut alpha = None;
-    let read_alpha = |bundle: &orchard::pczt::Bundle| {
-        alpha = bundle
-            .actions()
-            .get(index)
-            .and_then(|action| action.spend().alpha().map(<[u8; 32]>::from));
+    let read_action = |bundle: &orchard::pczt::Bundle| {
+        let action = bundle.actions().get(index);
+        rk = action.map(|action| action.spend().rk().clone().into());
+        alpha = action.and_then(|action| action.spend().alpha().map(<[u8; 32]>::from));
         Ok(())
     };
-    let verifier = Verifier::new(parsed);
+    let verifier = Verifier::new(parsed).map_err(|err| TestError::Fixture(format!("{err:?}")))?;
     match pool {
-        ValuePool::Orchard => verifier.with_orchard::<Infallible, _>(read_alpha),
-        ValuePool::Ironwood => verifier.with_ironwood::<Infallible, _>(read_alpha),
+        ValuePool::Orchard => verifier.with_orchard::<Infallible, _>(read_action),
+        ValuePool::Ironwood => verifier.with_ironwood::<Infallible, _>(read_action),
     }
     .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
     Ok(SpendRandomization {
-        rk,
+        rk: rk.ok_or_else(|| TestError::fixture("no action at the index"))?,
         alpha: alpha.ok_or_else(|| TestError::fixture("the spend has no randomizer"))?,
     })
 }
@@ -644,14 +640,33 @@ fn action_signatures(
     pool: ValuePool,
 ) -> Result<Vec<Option<[u8; 64]>>, TestError> {
     let parsed = pczt.parse()?;
-    let actions = match pool {
-        ValuePool::Orchard => parsed.orchard().actions(),
-        ValuePool::Ironwood => parsed.ironwood().actions(),
-    };
-    Ok(actions
-        .iter()
-        .map(|action| *action.spend().spend_auth_sig())
-        .collect())
+    let mut signatures = Vec::new();
+    match pool {
+        ValuePool::Orchard => {
+            Verifier::new(parsed)
+                .map_err(|err| TestError::Fixture(format!("{err:?}")))?
+                .with_orchard::<Infallible, _>(|bundle| {
+                    signatures.extend(
+                        bundle
+                            .actions()
+                            .iter()
+                            .map(|action| action.spend().spend_auth_sig().as_ref().map(Into::into)),
+                    );
+                    Ok(())
+                })
+                .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
+        }
+        ValuePool::Ironwood => {
+            signatures.extend(
+                parsed
+                    .ironwood()
+                    .actions()
+                    .iter()
+                    .map(|action| *action.spend().spend_auth_sig()),
+            );
+        }
+    }
+    Ok(signatures)
 }
 
 #[derive(Debug, thiserror::Error)]

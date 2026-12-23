@@ -38,6 +38,8 @@ use zcash_primitives::transaction::{
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 
+use super::fixtures::with_sapling_witness_replaced;
+
 /// Past the ZIP 212 grace window after Canopy, which PCZT outputs require.
 const TARGET_HEIGHT: u32 = 40_000;
 const ACCOUNT_EXTERNAL_ZAT: u64 = 60_000;
@@ -190,18 +192,18 @@ async fn an_account_spend_that_does_not_verify_fails_signing() -> Result<(), Tes
     let account = SaplingParty::new(network, 0x3c)?;
     let foreign = SaplingParty::new(network, 0x7e)?;
     let (original, spends) = two_party_sapling_pczt(network, &account, &foreign)?;
-    let foreign_witness = sapling_witnesses(&original)?
-        .get(spends.foreign)
-        .cloned()
-        .flatten()
-        .ok_or_else(|| TestError::fixture("the foreign spend has no witness"))?;
-    let account_note_with_foreign_witness = PcztBytes::from_pczt(
-        Updater::new(original.parse()?)
-            .set_sapling_spend_witnesses([(spends.account_external, foreign_witness)])
-            .map_err(|err| TestError::Fixture(format!("{err:?}")))?
-            .finish(),
-        network,
-    )?;
+    let witnesses = sapling_witnesses(&original)?;
+    let witness_of = |spend: usize| {
+        witnesses[spend]
+            .as_ref()
+            .ok_or_else(|| TestError::fixture("a spend has no witness"))
+    };
+    let account_note_with_foreign_witness = with_sapling_witness_replaced(
+        &original,
+        witness_of(spends.account_external)?,
+        witness_of(spends.foreign)?,
+    )
+    .ok_or_else(|| TestError::fixture("the PCZT encodes the account's witness once"))?;
 
     let outcome = Signer::new(network)
         .sign_with_seed(account_note_with_foreign_witness, &account.seed)
@@ -407,7 +409,10 @@ impl SaplingParty {
         .map_err(|err| TestError::Fixture(err.to_string()))?;
         Ok(Self {
             seed,
-            spending_key: usk.sapling().clone(),
+            spending_key: usk
+                .sapling()
+                .ok_or_else(|| TestError::fixture("the account key lacks a pool"))?
+                .clone(),
         })
     }
 
@@ -589,7 +594,7 @@ fn sapling_pczt(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let created = Creator::build_from_parts(built.pczt_parts)
-        .ok_or_else(|| TestError::fixture("builder parts do not form a PCZT"))?;
+        .map_err(|_| TestError::fixture("builder parts do not form a PCZT"))?;
     let finalized = IoFinalizer::new(created)
         .finalize_io(StdRng::from_seed([2; 32]))
         .map_err(|err| TestError::Fixture(format!("{err:?}")))?;
@@ -634,6 +639,7 @@ fn with_proof_generation_keys(
 ) -> Result<PcztBytes, TestError> {
     let network = pczt.network();
     let keyed = Updater::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .update_sapling_with(|mut updater| {
             for (index, key) in keys {
                 updater.update_spend_with(*index, |mut spend| {
@@ -653,6 +659,7 @@ fn with_redacted_spend(
     redact: impl FnOnce(SpendRedactor<'_>),
 ) -> Result<PcztBytes, TestError> {
     let redacted = Strip::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .redact_sapling_with(|mut sapling| sapling.redact_spend(index, redact))
         .finish();
     Ok(PcztBytes::from_pczt(redacted, pczt.network())?)
@@ -710,6 +717,7 @@ fn prove_and_extract(
     let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
     let sapling_prover = LocalTxProver::from_bytes(&spend_bytes, &output_bytes);
     let proven = Prover::new(keyed.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .create_sapling_proofs(StdRng::from_seed([3; 32]), &sapling_prover, &sapling_prover)
         .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .finish();
@@ -730,6 +738,7 @@ struct SaplingSpendState {
 fn sapling_spends(pczt: &PcztBytes) -> Result<Vec<SaplingSpendState>, TestError> {
     let mut spends = Vec::new();
     Verifier::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .with_sapling::<Infallible, _>(|bundle| {
             spends = bundle
                 .spends()
@@ -756,6 +765,7 @@ fn signatures(pczt: &PcztBytes) -> Result<Vec<Option<[u8; 64]>>, TestError> {
 fn sapling_witnesses(pczt: &PcztBytes) -> Result<Vec<Option<MerklePath>>, TestError> {
     let mut witnesses = Vec::new();
     Verifier::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .with_sapling::<Infallible, _>(|bundle| {
             witnesses = bundle
                 .spends()

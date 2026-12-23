@@ -37,23 +37,23 @@ const TRANSPARENT_UTXO_ZAT: u64 = 1_000_000;
 /// active.
 const EMPTY_FRONTIER: [u8; 3] = [0, 0, 0];
 
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 fn regtest_with_nu7_at(nu7_activation_height: u32) -> Network {
-    let height_one = Some(zcash_protocol::consensus::BlockHeight::from_u32(1));
-    Network::Regtest(LocalNetwork {
-        overwinter: height_one,
-        sapling: height_one,
-        blossom: height_one,
-        heartwood: height_one,
-        canopy: height_one,
-        nu5: height_one,
-        nu6: height_one,
-        nu6_1: height_one,
-        nu6_2: height_one,
-        nu6_3: height_one,
-        nu7: Some(zcash_protocol::consensus::BlockHeight::from_u32(
-            nu7_activation_height,
-        )),
-    })
+    let local = LocalNetwork::new(&[
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
+            1u32.into(),
+        ),
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu7,
+            nu7_activation_height.into(),
+        ),
+    ])
+    .expect("the Regtest activation table is ordered");
+    Network::Regtest(local)
 }
 
 fn synthetic_hash(height: u32) -> BlockHash {
@@ -127,6 +127,9 @@ async fn shield_at_target(network: Network) -> Result<Transaction, TestError> {
     let transparent = address
         .transparent()
         .copied()
+        .ok_or(TestError::TransparentReceiverMissing)?;
+    let transparent = transparent
+        .legacy()
         .ok_or(TestError::TransparentReceiverMissing)?;
     storage
         .record_transparent_utxos(

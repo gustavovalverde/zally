@@ -33,21 +33,15 @@ const TRANSPARENT_FUNDING_TX_ID: [u8; 32] = [0x77; 32];
 const TRANSPARENT_UTXO_ZAT: u64 = 1_000_000;
 const EMPTY_FRONTIER: [u8; 3] = [0, 0, 0];
 
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 fn regtest_from_height_one() -> Network {
-    let height_one = Some(zcash_protocol::consensus::BlockHeight::from_u32(1));
-    Network::Regtest(LocalNetwork {
-        overwinter: height_one,
-        sapling: height_one,
-        blossom: height_one,
-        heartwood: height_one,
-        canopy: height_one,
-        nu5: height_one,
-        nu6: height_one,
-        nu6_1: height_one,
-        nu6_2: height_one,
-        nu6_3: height_one,
-        nu7: height_one,
-    })
+    Network::Regtest(
+        LocalNetwork::new(&[(zcash_protocol::consensus::NetworkUpgrade::Nu7, 1u32.into())])
+            .expect("the Regtest activation table is ordered"),
+    )
 }
 
 fn synthetic_hash(height: u32) -> BlockHash {
@@ -143,9 +137,10 @@ async fn funded_wallet() -> Result<FundedWallet, TestError> {
     let address = storage
         .derive_next_address_with_transparent(account_id)
         .await?;
-    let transparent = address.transparent().copied().ok_or(TestError::Fixture(
-        "derived address has no transparent receiver",
-    ))?;
+    let transparent = address
+        .transparent()
+        .and_then(|receiver| receiver.legacy())
+        .ok_or(TestError::Fixture("no legacy transparent receiver"))?;
     storage
         .record_transparent_utxos(
             None,

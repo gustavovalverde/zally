@@ -32,7 +32,7 @@ const SWEEP_KEY: &str = "treasury-sweep-0001";
 const NOTE_FUNDING_ZAT: u64 = 1_000_000;
 /// Funds a Sapling note worth more than the ZIP-317 marginal fee and less than the fee of
 /// sweeping it.
-const FEE_ONLY_FUNDING_ZAT: u64 = 24_000;
+const FEE_ONLY_FUNDING_ZAT: u64 = 4_800;
 const SWEEP_MEMO: &[u8] = b"treasury sweep";
 const TEX_HASH: [u8; 20] = [0x33; 20];
 /// One more Sapling note than ZIP 218 lets a block spend, so sweeping them all exceeds the

@@ -42,23 +42,23 @@ const SHIELD_KEY: &str = "shield-before-nu7";
 const TRANSPARENT_UTXO_ZAT: u64 = 1_000_000;
 const SHIELDING_THRESHOLD_ZAT: u64 = 1_000;
 
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 fn regtest_with_nu7_at_one_hundred_twenty() -> Network {
-    let height_one = Some(zcash_protocol::consensus::BlockHeight::from_u32(1));
-    Network::Regtest(LocalNetwork {
-        overwinter: height_one,
-        sapling: height_one,
-        blossom: height_one,
-        heartwood: height_one,
-        canopy: height_one,
-        nu5: height_one,
-        nu6: height_one,
-        nu6_1: height_one,
-        nu6_2: height_one,
-        nu6_3: height_one,
-        nu7: Some(zcash_protocol::consensus::BlockHeight::from_u32(
-            NU7_ACTIVATION_HEIGHT,
-        )),
-    })
+    let local = LocalNetwork::new(&[
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
+            1u32.into(),
+        ),
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu7,
+            NU7_ACTIVATION_HEIGHT.into(),
+        ),
+    ])
+    .expect("the Regtest activation table is ordered");
+    Network::Regtest(local)
 }
 
 /// Moves the mock chain to `visible`/`settled` and syncs until the wallet reports no blocks.
@@ -211,7 +211,14 @@ async fn record_transparent_utxo(
                 0,
                 zatoshis(TRANSPARENT_UTXO_ZAT)?,
                 BlockHeight::from(1),
-                Script::from(transparent.script()).0.0,
+                Script::from(
+                    transparent
+                        .legacy()
+                        .ok_or(TestError::Fixture("the receiver is not a legacy one"))?
+                        .script(),
+                )
+                .0
+                .0,
             )],
         )
         .await?;

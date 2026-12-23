@@ -725,7 +725,8 @@ fn payment_tx(keys: &AccountKeys, seed: u32, outputs: &[Output]) -> Result<Payme
             None,
             sapling_bundle,
             Some(orchard_bundle),
-        ),
+        )
+        .map_err(|_| TestError::Fixture("transaction balance"))?,
         (None, ironwood_bundle) => TransactionData::<Authorized>::from_parts_v6(
             BranchId::Nu7,
             seed,

@@ -17,10 +17,10 @@ use zally_core::{
 use zally_storage::WalletStorage as _;
 use zally_testkit::{MockSubmitter, MockTransactionStatusMode};
 use zally_wallet::{RetryPolicy, WalletError, WalletEvent, WalletEventStream};
+use zcash_keys::keys::transparent::NonHardenedChildIndex;
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_transparent::address::Script;
-use zcash_transparent::keys::NonHardenedChildIndex;
 
 use super::reorg_fixtures::{
     FixtureError, FundedChain, PRE_FUNDING_TIP_HEIGHT, SPEND_TIP_HEIGHT, TEX_RECIPIENT_HASH,
@@ -28,8 +28,9 @@ use super::reorg_fixtures::{
 };
 
 const PAYMENT_KEY: &str = "tex-payout-0001";
-/// Blocks a test advances past each block it mines before the wallet builds again.
-const BLOCKS_AFTER_EACH_MINED_BLOCK: u32 = 15;
+/// Blocks a test advances past each block it mines before the wallet builds again. The wallet
+/// reserves ephemeral addresses past a used one only once that use is settled.
+const BLOCKS_AFTER_EACH_MINED_BLOCK: u32 = zcash_keys::keys::transparent::window::SETTLEMENT_DEPTH;
 /// Blocks past the payment's mined height where the verdict judges it, beyond its expiry.
 const BLOCKS_PAST_EXPIRY: u32 = 200;
 /// An ephemeral gap of one: the rebuilt account knows only the first ephemeral address until
@@ -394,7 +395,7 @@ impl PaidThenRebuilt {
             .transparent_bundle()
             .is_some_and(|bundle| {
                 bundle
-                    .vout
+                    .vout()
                     .iter()
                     .any(|output| output.script_pubkey().0.0 == script)
             });
