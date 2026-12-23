@@ -56,13 +56,16 @@ These behaviors also change with the new librustzcash releases:
   payments than its ephemeral gap limit within about 100 blocks gets an error
   until earlier ones settle.
 
+Custom stores should implement the new `WalletStorage::commitment_tree_roots_at`. Its
+default checks only the newest scanned blocks against the chain, not older ranges
+that the wallet scans later.
+
 Hosts that use these APIs must change code:
 
 - Build a custom `Network::Regtest` table with `LocalNetwork::new`, which takes the
   upgrades in order and returns an error for an unordered table. A serialized
   Regtest network with unordered heights no longer deserializes. The new `nu8` field
   is optional.
-- Custom stores must implement `WalletStorage::commitment_tree_roots_at`.
 - Code that exchanges librustzcash types with Zally must move to the same releases,
   such as `zcash_client_backend` 0.26, `zcash_keys` 0.18, `zcash_protocol` 0.12, and
   `pczt` 0.11. Zally and `zinder-client` now share one set.

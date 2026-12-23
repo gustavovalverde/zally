@@ -282,9 +282,9 @@ Judging shielding maturity at the chain source's tip made this breaking change:
 
 - `ShieldTransparentRequest` gained the public field `source_tip_height`, set with `with_source_tip_height`, so code that builds the request with a struct literal must name it. `WalletStorage::shield_transparent_funds` judges maturity at the lower of it and the wallet's chain tip.
 
-Checking each committed chunk against the chain at its own last block made this breaking change:
+Checking each committed chunk against the chain at its own last block made this additive change:
 
-- Added `commitment_tree_roots_at`, which reports the wallet's tree roots at one scanned block.
+- Added `commitment_tree_roots_at`, which reports the wallet's tree roots at one scanned block. The default implementation answers only for the highest scanned block and reports no root below it, so a store that keeps the default does not check ranges scanned under the tip.
 
 Account transaction history made this additive change:
 

@@ -1065,10 +1065,23 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// separates the leaves of that block from later ones. The second case happens when a
     /// scan meets a range scanned earlier: the tree checked the joined nodes against each
     /// other as it merged them. Every pool is `None` when `height` is not scanned.
+    ///
+    /// The default implementation answers only for the highest scanned block, from
+    /// [`Self::commitment_tree_roots`]. Below that block every pool is `None`, so the wallet
+    /// cannot compare a range scanned under the tip with the chain. Implement it to check
+    /// those ranges too.
     async fn commitment_tree_roots_at(
         &self,
         height: BlockHeight,
-    ) -> Result<CommitmentTreeRoots, StorageError>;
+    ) -> Result<CommitmentTreeRoots, StorageError> {
+        let highest_roots = self.commitment_tree_roots().await?;
+        // Read last: a scan that advanced in between must not pass off later roots as `height`'s.
+        if self.find_highest_scanned_height().await? == Some(height) {
+            Ok(highest_roots)
+        } else {
+            Ok(CommitmentTreeRoots::default())
+        }
+    }
 
     /// Decodes source-neutral tree-state frontiers and returns their exact final roots.
     ///
