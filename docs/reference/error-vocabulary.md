@@ -57,7 +57,7 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `SyncDriverFailed` | Carries `FailurePosture` | The sync driver failed outside a wallet operation. Cancellation surfaces `Retryable`; panic surfaces `RequiresOperator`. |
 | `ShieldedReceiveNotFound` | `not_retryable` | The account received no note in the receive's pool at its output index of the transaction, mined at its height. Pass a receive the account's `Wallet::list_shielded_receives` returns. |
 | `ShieldedReceiveBlockDiverged` | `restartable` | `Wallet::sync_shielded_receive_memo` found the transaction outside the block the wallet recorded for the receive, or the wallet's block at that height changed during the lookup. Nothing was stored. Sync, list the receives again, and retry. |
-| `MempoolTransactionUnverified` | `requires_operator` | A transaction the mempool source served failed verification before trial decryption, so `Wallet::observe_pending_receives` ended; `defect` is the [`MempoolTransactionDefect`](#mempooltransactiondefect). The source served bytes its node could not have accepted under that ID and network. Observing again reads the same transaction until it leaves the mempool. A valid transaction from a network upgrade this version does not support also produces this error. See [network upgrade support](../../README.md#network-upgrade-support). |
+| `MempoolTransactionUnverified` | `requires_operator` | A transaction the mempool source served failed verification before trial decryption, so `Wallet::observe_pending_receives` ended; `defect` is the [`MempoolTransactionDefect`](#mempooltransactiondefect). The source served bytes its node could not have accepted under that ID and network. Observing again reads the same transaction until it leaves the mempool. A valid transaction from a network upgrade later than this version supports also produces this error. See [network upgrade support](../../README.md#network-upgrade-support). |
 | `BlockingTaskFailed` | `requires_operator` | Work the wallet ran on a blocking thread, such as trial decryption of mempool transactions, panicked or was cancelled. A panic indicates a Zally bug or an upstream invariant violation, and retrying repeats it. |
 
 ## ChainSourceError
@@ -90,7 +90,7 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `Indexer(IndexerError)` | Mirrors `IndexerError::retry_policy` | Lossless pass-through of a `zinder-client` error. A history proof or tree state that fails verification (`HistoryVerificationFailed`, `TreeStateVerificationFailed`) is `requires_operator`. |
 | `OperationUnsupported` | `requires_operator` | The source does not implement the named `ChainSource` method, such as `mined_transaction`; use a source that does. |
 | `TransactionBytesUnavailable` | `requires_operator` | The source holds the transaction in a canonical block but keeps no bytes for it. A Zinder deployment keeps them only when its ingest `raw_blob_policy` retains transactions. |
-| `MalformedTransaction` | `requires_operator` | The source served bytes that are not exactly the requested transaction; `source` is the `TransactionParseError`. A valid transaction from a network upgrade this version does not support also produces this error. See [network upgrade support](../../README.md#network-upgrade-support). |
+| `MalformedTransaction` | `requires_operator` | The source served bytes that are not exactly the requested transaction; `source` is the `TransactionParseError`. A valid transaction from a network upgrade later than this version supports also produces this error. See [network upgrade support](../../README.md#network-upgrade-support). |
 
 ## SubmitterError
 
@@ -183,18 +183,19 @@ Returned by `Ufvk` and `Uivk` construction, decoding, and derivation. No variant
 
 ## ProposalRejectionKind
 
-Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`. Kinds are matched from the typed librustzcash error variants, never from error text; an unrecognized upstream variant is `Other`. `ShieldedLimitExceeded` is the exception: Zally checks each proposal against the ZIP 218 limits itself until librustzcash ships that check.
+Carried by `WalletError::ProposalRejected` and `StorageError::ProposalRejected`. Kinds are matched from the typed librustzcash error variants, never from error text; an unrecognized upstream variant is `Other`. `SaplingDepositForbidden` is the exception: Zally checks each proposal against ZIP 219 itself, because librustzcash proposes a deposit and refuses it only when it builds the transaction.
 
 | Kind | Posture | Meaning |
 |------|---------|---------|
 | `InsufficientFunds` | `not_retryable` | The spendable balance does not cover the payment and its fee. The wallet reports it as `WalletError::InsufficientBalance`. |
 | `InputsLocked` | `retryable` | A concurrent proposal or PCZT locked a selected input first; a retry selects around it. |
-| `TransactionTooLarge` | `not_retryable` | The transaction would exceed the block size; send less or consolidate notes. |
+| `TransactionTooLarge` | `not_retryable` | The transaction would exceed 320,000 bytes, the size nodes relay by default (ZIP 273); send less or consolidate notes. |
 | `ExpiryConflictsWithCanonicalCrossing` | `not_retryable` | A target expiry height was supplied for a ZIP 318 canonical crossing, whose expiry comes from the ZIP 318 rolling window; retry without one. |
 | `RecipientAddressExpired` | `not_retryable` | A ZIP 316 Revision 2 recipient address has expired; ask for a current one. Also returned when the address only expires before the transaction would; an earlier target expiry height passes, but choosing it to fit the address reveals the address's expiry on chain (ZIP 316), so prefer a longer-lived address. |
 | `OrchardRecipientNeedsIronwood` | `not_retryable` | After NU6.3, an Orchard-receiver payment can only be delivered through the Ironwood pool, which a transaction of the requested version cannot carry. |
 | `SelectionContractViolated` | `requires_operator` | librustzcash reported a broken internal contract while selecting inputs or building a step, such as a selected note it was asked to exclude or an Orchard-pool payment after Ironwood activation. |
 | `ShieldedLimitExceeded` | `not_retryable` | Once NU7 is active, a transaction of the proposal would carry more shielded components than ZIP 218 allows in one block, so no block could include it. `limit` names the bound (`ShieldedBlockLimit`: Orchard actions, Ironwood actions, Sapling spends and outputs, or all shielded pools together) and `component_count` the padded count. Send a smaller amount, or consolidate notes first. |
+| `SaplingDepositForbidden` | `not_retryable` | Once NU8 is active, the transaction would add value to the Sapling pool, which ZIP 219 forbids. Fund the payment from Sapling notes with `with_source_pool`, or ask the recipient for a unified address with an Orchard receiver. Shield transparent funds into Ironwood. |
 | `HoldsOutstanding` | `not_retryable` | A shielded sweep was refused because active dispense holds reserve `reserved_zat` of the account, and the sweep would spend that value. Release or finalize the holds, then sweep. |
 | `QuoteChanged` | `not_retryable` | A shielded sweep would no longer pay the approved amount and fee, because the wallet's notes changed after the quote. `total_zat` and `fee_zat` carry what the sweep pays now. The input locks are released and nothing is recorded. Have the new amount approved, then send it. |
 | `Other` | `not_retryable` | Any other rejection; the reason carries the detail. |

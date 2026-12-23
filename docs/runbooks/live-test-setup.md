@@ -13,9 +13,10 @@ The default validation gate (`cargo nextest run --profile=ci`) only runs in-proc
 - Credentials wired through environment variables (sensitive leaves never come from `ZALLY_*` env vars on the wallet side; the live-test runner is the only consumer).
 - An additional `--run-ignored=all` flag so `#[ignore]` tests execute.
 
-Public Mainnet and Testnet run NU8, which this version does not support. Live
-runs there cover compact-block sync and tree states, not spends, memos, or
-pending receives. See [network upgrade support](../../README.md#network-upgrade-support).
+Public Mainnet and Testnet run NU8. Live runs there only read: they cover
+compact-block sync and tree states, not spends, memos, or pending receives. To
+spend under NU8, use the [funded wallet proof on
+Regtest](#run-the-proof-under-nu8).
 
 ## Native wallet lifecycle conformance
 
@@ -434,6 +435,51 @@ NU7 = 1
 
 The test reads the `NU7` row from `getblockchaininfo`, so Zally builds version 6 transactions
 on branch `0x77190AD9` with the 120-block default expiry once the chain reaches that height.
+
+#### Run the proof under NU8
+
+This run spends on a chain where NU8 is active. Zebra enforces the NU8 rules, so
+the proof fails if Zally commits to the wrong consensus branch. It needs Zebra
+8.0.1 or later and a Zinder source checkout for the NU8 Regtest configuration.
+
+1. Start a disposable node. The miner address belongs to the key the test spends
+   from, so no other address works:
+
+   ```sh
+   docker run -d --name zally-nu8-zebra -p 127.0.0.1:48232:48232 \
+     -v "${ZINDER_SOURCE:?set the Zinder checkout}/deploy/zebra/regtest-nu8.toml:/etc/zebrad/zebrad.toml:ro" \
+     -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
+     -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:48232 \
+     -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
+     -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+     docker.io/zfnd/zebra:8.0.1
+   ```
+
+2. Mine past NU8, which this configuration activates at height 110. Spending a
+   coinbase output takes 100 more blocks:
+
+   ```sh
+   for _ in 1 2 3 4 5; do
+     curl -sS --fail -H 'content-type: application/json' -o /dev/null \
+       -d '{"jsonrpc":"2.0","id":1,"method":"generate","params":[50]}' \
+       http://127.0.0.1:48232
+   done
+   ```
+
+3. Start Zinder as in [the previous section](#bringing-up-a-regtest-zinder-chain-source),
+   with `ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:48232` and
+   `ZINDER_NODE__AUTH__METHOD=none`. Leave out the user name and password. Wait
+   for `/readyz`.
+
+4. Run the script:
+
+   ```sh
+   ZINDER_ENDPOINT=http://127.0.0.1:9102 \
+     ZALLY_TEST_NODE_JSON_RPC_ADDR=http://127.0.0.1:48232/ \
+     scripts/verify-zinder-wallet.sh
+   ```
+
+5. Stop Zinder and remove the node with `docker rm -f zally-nu8-zebra`.
 
 Optional amount overrides:
 

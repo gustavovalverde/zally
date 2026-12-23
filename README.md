@@ -67,22 +67,25 @@ for your chosen tag before using them in a deployed application.
 
 ### Network upgrade support
 
-Zally supports network upgrades through NU7. NU8 is active on Mainnet from
-height 3,685,000 and on Testnet from height 4,726,000. From those heights, this
-version can still sync compact blocks, but the following calls do not work:
+Zally supports network upgrades through NU8. NU8 is active on Mainnet from
+height 3,685,000 and on Testnet from height 4,726,000. These limits apply from
+those heights:
 
-- Spends, shielding, sweeps, and PCZTs commit to the NU7 consensus branch, so
-  the network rejects them.
-- `sync_shielded_receive_memo` fails with `ChainSourceError::MalformedTransaction`
-  for a payment mined under NU8.
-- `observe_pending_receives` ends with `WalletError::MempoolTransactionUnverified`
-  at the first NU8 transaction in the mempool. Use canonical sync to find payments.
-- Payment disclosures cannot be created or verified for a transaction mined
-  under NU8.
+- A payment cannot add value to the Sapling pool. Paying a Sapling address works
+  only when Sapling notes cover the payment. Any other payment, sweep, or
+  shielding into Sapling fails with
+  `ProposalRejectionKind::SaplingDepositForbidden`. Ask the recipient for a
+  unified address with an Orchard receiver, which Zally pays in Ironwood.
 - A source with `with_authenticated_scans` stops at a block that has both
   shielded activity and a version 7 transaction, because Zinder 1.0.0-beta.1
   cannot prove that block's contents. `with_history_anchor` still works there. It
   checks the tree states around the scan, but not each transaction.
+- Zally reads version 7 transactions but builds version 6 ones. It cannot
+  receive or spend post-quantum outputs.
+
+A transaction signed before an upgrade activates cannot be mined after it. The
+wallet reports a pending one as unmineable and frees its idempotency key, so you
+can send the payment again under the same key.
 
 ### Verify the first wallet scan
 

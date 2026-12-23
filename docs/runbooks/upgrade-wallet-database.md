@@ -4,7 +4,7 @@
 
 A Zally release that moves to a newer `zcash_client_sqlite` migrates the wallet database the first time it opens it. The migrations are one-way. Rolling back to an older Zally afterwards is not supported; the way back is to restore a backup taken before the upgrade.
 
-Moving from a release on `zcash_client_sqlite 0.22.0-rc.4` to one on `0.23.0` applies 18 wallet migrations. Most of them return `CannotRevert` when asked to roll back, and Zally has no rollback path.
+Moving from Zally 0.3.0, which uses `zcash_client_sqlite 0.23.0`, to a release on `0.24.0` applies 13 wallet migrations. A database from `0.22.0-rc.4` gets 31. Accounts, addresses, notes, dispense holds, PCZT input locks, and idempotency keys stay as they were, and no rescan is needed. Most migrations return `CannotRevert` when asked to roll back, and Zally has no rollback path.
 
 ## Outstanding signing requests
 
@@ -36,7 +36,7 @@ Keep a single broadcaster. Check whether each payment has already been submitted
 
 Stop the wallet, replace `wallet.db`, `wallet.db-wal`, and `wallet.db-shm` with the backed-up files (remove any of them the backup does not contain), and start the older release.
 
-Never point an older release at an upgraded database. It does not refuse it: its migrator skips migrations it does not know, so it opens the database and then runs against tables and data it does not maintain.
+Never point an older release at an upgraded database. It does not refuse it: its migrator skips migrations it does not know, so it opens the database and then runs against tables and data it does not maintain. For example, Zally 0.3.0 opens a database that a release on `zcash_client_sqlite 0.24.0` migrated, and then fails each balance read with `no such column: rn.witness_stabilized`.
 
 Do not use `Wallet::reset_to_birthday` to undo an upgrade. It rebuilds the derived chain state with the release that runs it, so the rebuilt database carries that release's schema. It keeps Zally's payment ledger (send idempotency records, dispense holds, retained finalized PCZTs, pending and reverted broadcasts, and the chain-event cursor), but it discards the transaction records `zcash_client_sqlite` keeps, and nothing in it can return the database to the older schema. Only the backup can.
 

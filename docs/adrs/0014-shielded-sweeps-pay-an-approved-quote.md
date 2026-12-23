@@ -11,7 +11,7 @@
 
 Retiring a hot wallet or moving funds to cold storage requires a payment that leaves no change. Computing the amount in the host requires guessing which notes the wallet will select. The ZIP-317 fee depends on that selection.
 
-librustzcash 0.25 provides `propose_send_max_transfer`. The recipient receives the total of the selected spendable notes less their fee. Four behaviors shape the wallet interface.
+librustzcash provides `propose_send_max_transfer`. The recipient receives the total of the selected spendable notes less their fee. Four behaviors shape the wallet interface.
 
 - It never selects transparent funds.
 - For a TEX recipient it builds two transactions.

@@ -23,15 +23,51 @@ Hosts that connect with
 `ChainIndex` must also provide `network_upgrade_schedule` and the methods of the former
 `EndpointBackedIndex` trait, and take `VisibleTipPin` where it took `ChainEpochPin`.
 
-This version does not support NU8, which is active on Mainnet from height
-3,685,000 and on Testnet from height 4,726,000. From those heights, Zally still
-scans compact blocks, but it cannot build a transaction the network accepts,
-fetch a memo from a mined transaction, observe pending receives, or create or
-verify a payment disclosure. `with_authenticated_scans` stops at a block that has
-both shielded activity and a version 7 transaction. See
+Zally now supports NU8, which is active on Mainnet from height 3,685,000 and on
+Testnet from height 4,726,000. The wallet builds transactions that the network
+accepts after the upgrade. It also reads version 7 transactions, so memo
+retrieval, pending receives, and payment disclosures work for payments mined
+under NU8.
+
+From the NU8 heights, the network does not allow new value into the Sapling pool
+(ZIP 219). Zally refuses such a payment, sweep, or shielding with the new
+`ProposalRejectionKind::SaplingDepositForbidden`. Sapling notes stay spendable,
+also to a Sapling address. `with_authenticated_scans` still stops at a block that
+has both shielded activity and a version 7 transaction. See
 [network upgrade support](README.md#network-upgrade-support).
 
-Existing wallet databases need no migration or rescan. The chain-event cursor
+The first open migrates the wallet database, and you cannot downgrade. An older
+Zally opens a migrated database without an error and then fails to read balances
+and notes. Stop the wallet and [back up the
+database](docs/runbooks/upgrade-wallet-database.md) before you upgrade. The
+migration keeps accounts, addresses, notes, dispense holds, PCZT input locks, and
+idempotency keys, and needs no rescan.
+
+These behaviors also change with the new librustzcash releases:
+
+- Fees are lower. The ZIP 317 marginal fee is 1,000 zatoshis instead of 5,000 from
+  Mainnet height 3,590,000 and Testnet height 4,465,026. Read the fee from the
+  proposal or the send outcome instead of assuming an amount.
+- `ProposalRejectionKind::TransactionTooLarge` now applies from 320,000 bytes, the
+  size nodes relay by default (ZIP 273). It applied from the 2,000,000-byte block
+  size before. Sweep a pool with many notes only after consolidating them.
+- A TEX payment uses a fresh one-time address. The wallet reuses room in its
+  address window only after 100 confirmations. A wallet that sends more TEX
+  payments than its ephemeral gap limit within about 100 blocks gets an error
+  until earlier ones settle.
+
+Hosts that use these APIs must change code:
+
+- Build a custom `Network::Regtest` table with `LocalNetwork::new`, which takes the
+  upgrades in order and returns an error for an unordered table. A serialized
+  Regtest network with unordered heights no longer deserializes. The new `nu8` field
+  is optional.
+- Custom stores must implement `WalletStorage::commitment_tree_roots_at`.
+- Code that exchanges librustzcash types with Zally must move to the same releases,
+  such as `zcash_client_backend` 0.26, `zcash_keys` 0.18, `zcash_protocol` 0.12, and
+  `pczt` 0.11. Zally and `zinder-client` now share one set.
+
+The chain-event cursor
 that a wallet saved from a Zinder 0.x endpoint is not valid on a 1.0 endpoint. The sync driver
 discards it, replays the events the endpoint retains, and rewinds only blocks
 that left the chain. Hosts that read chain events and store the cursor
