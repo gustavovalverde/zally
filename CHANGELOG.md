@@ -48,7 +48,9 @@ Zally opens a migrated database without an error and then fails to read balances
 and notes. Stop the wallet and [back up the
 database](docs/runbooks/upgrade-wallet-database.md) before you upgrade. The
 migration keeps accounts, addresses, notes, dispense holds, PCZT input locks, and
-idempotency keys, and needs no rescan.
+idempotency keys. Most wallets need no rescan. If a stored transaction shows
+transparent activity below the wallet's birthday, the migration lowers the birthday,
+and the next sync scans the added blocks.
 
 These behaviors also change with the new librustzcash releases:
 

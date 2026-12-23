@@ -4,7 +4,7 @@
 
 A Zally release that moves to a newer `zcash_client_sqlite` migrates the wallet database the first time it opens it. The migrations are one-way. Rolling back to an older Zally afterwards is not supported; the way back is to restore a backup taken before the upgrade.
 
-Moving from Zally 0.3.0, which uses `zcash_client_sqlite 0.23.0`, to a release on `0.24.0` applies 13 wallet migrations. A database from `0.22.0-rc.4` gets 31. Accounts, addresses, notes, dispense holds, PCZT input locks, and idempotency keys stay as they were, and no rescan is needed. Most migrations return `CannotRevert` when asked to roll back, and Zally has no rollback path.
+Moving from Zally 0.3.0, which uses `zcash_client_sqlite 0.23.0`, to a release on `0.24.0` applies 13 wallet migrations. A database from `0.22.0-rc.4` gets 31. Accounts, addresses, notes, dispense holds, PCZT input locks, and idempotency keys stay as they were. Most wallets need no rescan. If a stored transaction shows transparent activity below the wallet's birthday, the migration to `0.24.0` lowers the birthday, and the next sync scans the added blocks, including any it scanned before. Most migrations return `CannotRevert` when asked to roll back, and Zally has no rollback path.
 
 ## Outstanding signing requests
 
