@@ -2194,7 +2194,8 @@ mod tests {
         let transparent_only = zcash_keys::address::UnifiedAddress::from_receivers(
             None,
             None,
-            full.transparent().copied(),
+            full.transparent()
+                .and_then(|receiver| receiver.legacy().copied()),
             None,
             None,
         )

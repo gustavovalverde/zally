@@ -132,17 +132,22 @@ async fn wallet_far_behind_converges_across_repeated_epoch_rotations() -> Result
 
     let (_capture_guard, sync_events) = capture_sync_events();
 
-    let chunk_count = 8;
-    let tip = BlockHeight::from(BLOCKS_PER_SYNC_CHUNK * chunk_count);
+    let tip = BlockHeight::from(BLOCKS_PER_SYNC_CHUNK * 8);
+    // The scan queue takes the 100 blocks a spend can anchor in first, then the block the wallet
+    // was created at, then every older chunk. The last older chunk ends where the first chunk
+    // starts from, so a pin that expires there would stop the first chunk before it commits.
+    let chunk_ends: Vec<u32> = [tip.as_u32(), 1]
+        .into_iter()
+        .chain((1..8).map(|chunk| BLOCKS_PER_SYNC_CHUNK * chunk + 1))
+        .collect();
     let chain = Arc::new(MockChainSource::new(network));
     let chain_handle = chain.handle();
     chain_handle.serve_compact_blocks();
     chain_handle.advance_tip(tip);
-    // Every chunk's tree-root check meets a rotated pin right after its blocks commit, the
+    // Each chunk's tree-root check meets a rotated pin right after its blocks commit, the
     // shape a Zinder deployment takes at the chain tip.
-    for chunk in 1..=chunk_count {
-        chain_handle
-            .expire_epoch_on_tree_state_at(BlockHeight::from(BLOCKS_PER_SYNC_CHUNK * chunk));
+    for &chunk_end in &chunk_ends {
+        chain_handle.expire_epoch_on_tree_state_at(BlockHeight::from(chunk_end));
     }
 
     let driver = SyncDriver::new(
@@ -165,9 +170,9 @@ async fn wallet_far_behind_converges_across_repeated_epoch_rotations() -> Result
     .await?;
     assert_eq!(caught_up.last_fault, None);
     assert_eq!(
-        chain_handle.failures_consumed(),
-        chunk_count,
-        "every scan chunk must have met a rotated epoch pin"
+        chain_handle.failures_consumed() as usize,
+        chunk_ends.len(),
+        "each of those scan chunks must have met a rotated epoch pin"
     );
     assert!(
         matches!(

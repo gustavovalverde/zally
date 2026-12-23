@@ -16,10 +16,11 @@ use zally_core::{
     CompactTransaction, CompactTransparentInput, CompactTransparentOutput, HoldId, IdempotencyKey,
     Network, PaymentRecipient, TransparentGapLimit, TxId, Zatoshis,
 };
-use zally_keys::{AgeFileSealing, AgeFileSealingOptions, SeedMaterial};
+use zally_keys::{AgeFileSealing, AgeFileSealingOptions, SeedMaterial, SeedSealing as _};
 use zally_storage::{HoldRecord, Sqlite, SqliteOptions, TransparentUtxoRow, WalletStorage};
 use zally_testkit::{
-    MockChainSource, MockChainSourceHandle, MockCommitmentTrees, MockSubmitter, TempWalletPath,
+    InMemorySealing, MockChainSource, MockChainSourceHandle, MockCommitmentTrees, MockSubmitter,
+    TempWalletPath,
 };
 use zally_wallet::{
     SendOutcome, SendPaymentPlan, ShieldTransparentPlan, SyncDriver, SyncDriverOptions, SyncHandle,
@@ -53,21 +54,15 @@ pub(crate) const TEX_RECIPIENT_HASH: [u8; 20] = [0x5e; 20];
 const TEX_PAYMENT_ZAT: u64 = 50_000;
 
 /// Every upgrade through NU7 activates at height 1.
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 pub(crate) fn regtest_with_nu7_from_height_one() -> Network {
-    let height_one = Some(zcash_protocol::consensus::BlockHeight::from_u32(1));
-    Network::Regtest(LocalNetwork {
-        overwinter: height_one,
-        sapling: height_one,
-        blossom: height_one,
-        heartwood: height_one,
-        canopy: height_one,
-        nu5: height_one,
-        nu6: height_one,
-        nu6_1: height_one,
-        nu6_2: height_one,
-        nu6_3: height_one,
-        nu7: height_one,
-    })
+    Network::Regtest(
+        LocalNetwork::new(&[(zcash_protocol::consensus::NetworkUpgrade::Nu7, 1u32.into())])
+            .expect("the Regtest activation table is ordered"),
+    )
 }
 
 /// A wallet with its storage handle on a mock chain, before any funding.
@@ -118,23 +113,26 @@ pub(crate) async fn chain_wallet_on(
     options: WalletOptions,
     gap_limit: TransparentGapLimit,
 ) -> Result<ChainWallet, FixtureError> {
+    chain_wallet_from_birthday(network, 1, tip_height, options, gap_limit).await
+}
+
+/// Same as [`chain_wallet_on`], with the account's birthday at `birthday_height`.
+pub(crate) async fn chain_wallet_from_birthday(
+    network: Network,
+    birthday_height: u32,
+    tip_height: u32,
+    options: WalletOptions,
+    gap_limit: TransparentGapLimit,
+) -> Result<ChainWallet, FixtureError> {
     let temp = TempWalletPath::create()?;
-    let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
-    let spend_path = temp.dir().join(zcash_proofs::SAPLING_SPEND_NAME);
-    let output_path = temp.dir().join(zcash_proofs::SAPLING_OUTPUT_NAME);
-    std::fs::write(&spend_path, spend_bytes)?;
-    std::fs::write(&output_path, output_bytes)?;
-    let mut storage_options = SqliteOptions::for_network(network, temp.db_path())
-        .with_sapling_proving_parameters(spend_path, output_path);
-    storage_options.gap_limit = gap_limit;
-    let storage = Sqlite::new(storage_options);
+    let storage = proving_storage(network, &temp, gap_limit)?;
     let sealing = AgeFileSealing::new(AgeFileSealingOptions::at_path(temp.seed_path()));
     let chain = Arc::new(MockChainSource::new(network));
     let chain_handle = chain.handle();
     chain_handle.advance_tip(BlockHeight::from(tip_height));
     let (wallet, account_id, mnemonic) = Wallet::builder(network, sealing, storage.clone())
         .with_options(options)
-        .create(chain.as_ref(), BlockHeight::from(1))
+        .create(chain.as_ref(), BlockHeight::from(birthday_height))
         .await?;
     Ok(ChainWallet {
         temp,
@@ -146,6 +144,53 @@ pub(crate) async fn chain_wallet_on(
         network,
         seed: SeedMaterial::from_mnemonic(&mnemonic, ""),
     })
+}
+
+/// Restores a wallet from `seed` at `birthday_height`, the way an operator recovers a lost store.
+pub(crate) async fn restored_chain_wallet(
+    seed: SeedMaterial,
+    birthday_height: u32,
+    gap_limit: TransparentGapLimit,
+    chain: Arc<MockChainSource>,
+) -> Result<ChainWallet, FixtureError> {
+    let network = chain.network();
+    let temp = TempWalletPath::create()?;
+    let storage = proving_storage(network, &temp, gap_limit)?;
+    let sealing = InMemorySealing::new();
+    sealing
+        .seal_seed(&seed)
+        .await
+        .map_err(|_| FixtureError::Fixture("sealing the restored seed"))?;
+    let (wallet, account_id) = Wallet::builder(network, sealing, storage.clone())
+        .open_or_create_account(chain.as_ref(), BlockHeight::from(birthday_height))
+        .await?;
+    Ok(ChainWallet {
+        temp,
+        wallet,
+        storage,
+        account_id,
+        chain_handle: chain.handle(),
+        chain,
+        network,
+        seed,
+    })
+}
+
+/// Storage in `temp` that can prove Sapling spends and outputs.
+fn proving_storage(
+    network: Network,
+    temp: &TempWalletPath,
+    gap_limit: TransparentGapLimit,
+) -> Result<Sqlite, FixtureError> {
+    let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
+    let spend_path = temp.dir().join(zcash_proofs::SAPLING_SPEND_NAME);
+    let output_path = temp.dir().join(zcash_proofs::SAPLING_OUTPUT_NAME);
+    std::fs::write(&spend_path, spend_bytes)?;
+    std::fs::write(&output_path, output_bytes)?;
+    let mut storage_options = SqliteOptions::for_network(network, temp.db_path())
+        .with_sapling_proving_parameters(spend_path, output_path);
+    storage_options.gap_limit = gap_limit;
+    Ok(Sqlite::new(storage_options))
 }
 
 /// A [`ChainWallet`] whose shielding transaction the mock mined at `funding_height`.
@@ -242,13 +287,27 @@ pub(crate) async fn funded_chain_on(
         gap_limit,
     )
     .await?;
+    fund_chain_wallet(base, pre_funding_tip, 1, funding_zat).await
+}
+
+/// Shields a transparent UTXO worth `funding_zat`, mined at `utxo_height`, and mines the
+/// shielding transaction at `pre_funding_tip + 1` with the tip two blocks above it.
+///
+/// `base` is a fresh wallet on a chain whose tip is `pre_funding_tip - 100`.
+pub(crate) async fn fund_chain_wallet(
+    base: ChainWallet,
+    pre_funding_tip: u32,
+    utxo_height: u32,
+    funding_zat: u64,
+) -> Result<FundedChain, FixtureError> {
     // A scan chunk ends at a checkpoint; the one at `pre_funding_tip - 100` anchors the
     // shielding proposal's 100-confirmation policy.
     sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
     base.chain_handle
         .advance_tip(BlockHeight::from(pre_funding_tip));
     sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
-    record_transparent_utxo_worth(&base, TRANSPARENT_FUNDING_TX_ID, 1, funding_zat).await?;
+    record_transparent_utxo_worth(&base, TRANSPARENT_FUNDING_TX_ID, utxo_height, funding_zat)
+        .await?;
 
     let submitter = Arc::new(transaction_id_submitter(base.network));
     let shielding_key = IdempotencyKey::try_from(SHIELDING_KEY.to_owned())
@@ -326,6 +385,30 @@ pub(crate) async fn record_transparent_utxo_worth(
     mined_height: u32,
     funding_zat: u64,
 ) -> Result<Vec<u8>, FixtureError> {
+    let utxo = serve_transparent_utxo_worth(base, funding_tx_id, mined_height, funding_zat).await?;
+    base.storage
+        .record_transparent_utxos(
+            None,
+            vec![TransparentUtxoRow::new(
+                utxo.tx_id,
+                utxo.output_index,
+                utxo.value_zat,
+                utxo.confirmed_at_height,
+                utxo.script_pub_key_bytes.clone(),
+            )],
+        )
+        .await?;
+    Ok(utxo.script_pub_key_bytes)
+}
+
+/// Serves a transparent UTXO at a fresh receiver of the wallet without recording it, so only
+/// `Wallet::refresh_transparent_utxos` can find it.
+pub(crate) async fn serve_transparent_utxo_worth(
+    base: &ChainWallet,
+    funding_tx_id: [u8; 32],
+    mined_height: u32,
+    funding_zat: u64,
+) -> Result<TransparentUtxo, FixtureError> {
     let address = base
         .storage
         .derive_next_address_with_transparent(base.account_id)
@@ -333,33 +416,24 @@ pub(crate) async fn record_transparent_utxo_worth(
     let transparent = address.transparent().copied().ok_or(FixtureError::Fixture(
         "derived address has no transparent receiver",
     ))?;
-    let script_pub_key_bytes = Script::from(transparent.script()).0.0;
-    let tx_id = TxId::from_bytes(funding_tx_id);
-    let funding_zat = zatoshis(funding_zat)?;
-    let mined_height = BlockHeight::from(mined_height);
-    base.chain_handle.serve_transparent_utxos(
-        script_pub_key_bytes.clone(),
-        vec![TransparentUtxo {
-            tx_id,
-            output_index: 0,
-            value_zat: funding_zat,
-            confirmed_at_height: mined_height,
-            script_pub_key_bytes: script_pub_key_bytes.clone(),
-        }],
-    );
-    base.storage
-        .record_transparent_utxos(
-            None,
-            vec![TransparentUtxoRow::new(
-                tx_id,
-                0,
-                funding_zat,
-                mined_height,
-                script_pub_key_bytes.clone(),
-            )],
-        )
-        .await?;
-    Ok(script_pub_key_bytes)
+    let script_pub_key_bytes = Script::from(
+        transparent
+            .legacy()
+            .ok_or(FixtureError::Fixture("the receiver is not a legacy one"))?
+            .script(),
+    )
+    .0
+    .0;
+    let utxo = TransparentUtxo {
+        tx_id: TxId::from_bytes(funding_tx_id),
+        output_index: 0,
+        value_zat: zatoshis(funding_zat)?,
+        confirmed_at_height: BlockHeight::from(mined_height),
+        script_pub_key_bytes: script_pub_key_bytes.clone(),
+    };
+    base.chain_handle
+        .serve_transparent_utxos(script_pub_key_bytes, vec![utxo.clone()]);
+    Ok(utxo)
 }
 
 /// Records a hold in the wallet's ledger, as a dispense reservation would.
@@ -591,7 +665,7 @@ pub(crate) fn compact_transaction(
     let (transparent_inputs, transparent_outputs) = match transaction.transparent_bundle() {
         Some(bundle) => (
             bundle
-                .vin
+                .vin()
                 .iter()
                 .map(|input| CompactTransparentInput {
                     previous_tx_id: TxId::from_bytes(*input.prevout().hash()),
@@ -599,7 +673,7 @@ pub(crate) fn compact_transaction(
                 })
                 .collect(),
             bundle
-                .vout
+                .vout()
                 .iter()
                 .map(|output| {
                     Ok(CompactTransparentOutput {
@@ -666,13 +740,13 @@ pub(crate) fn paid_fee_zat(
 ) -> Result<u64, FixtureError> {
     let mut balance_zat = 0_i128;
     if let Some(bundle) = transaction.transparent_bundle() {
-        for input in &bundle.vin {
+        for input in bundle.vin() {
             let spent_zat = prevout_zat(input.prevout()).ok_or(FixtureError::Fixture(
                 "a transparent input spends an unknown output",
             ))?;
             balance_zat += i128::from(spent_zat);
         }
-        for output in &bundle.vout {
+        for output in bundle.vout() {
             balance_zat -= i128::from(output.value().into_u64());
         }
     }
@@ -696,7 +770,7 @@ pub(crate) fn spent_output_zat(funding: &Transaction, outpoint: &OutPoint) -> Op
     let index = usize::try_from(outpoint.n()).ok()?;
     funding
         .transparent_bundle()?
-        .vout
+        .vout()
         .get(index)
         .map(|output| output.value().into_u64())
 }

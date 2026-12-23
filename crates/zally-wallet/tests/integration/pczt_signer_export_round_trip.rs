@@ -115,6 +115,7 @@ struct SaplingSpendFields {
 fn sapling_spend_fields(pczt: &PcztBytes) -> Result<Vec<SaplingSpendFields>, TestError> {
     let mut fields = Vec::new();
     Verifier::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .with_sapling::<Infallible, _>(|bundle| {
             fields = bundle
                 .spends()

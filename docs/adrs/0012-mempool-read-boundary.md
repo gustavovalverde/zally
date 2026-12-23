@@ -13,8 +13,8 @@ Operators can learn that a node observed a payment before a block includes it. A
 unmined transaction can also be evicted, replaced, or observed again after a reorg.
 Ordinary wallet sync must continue to work on sources without a mempool.
 
-Zinder 0.29.0 offers two optional capabilities, `wallet.snapshot.mempool_v3` and
-`wallet.events.mempool_v2`. Events have their own cursors and sequence numbers.
+Zinder offers two optional capabilities, `chain.snapshot.mempool_v1` and
+`chain.events.mempool_v1`. Events have their own cursors and sequence numbers.
 A new consumer needs both the current contents and the changes that arrive while
 it reads them.
 
@@ -71,15 +71,17 @@ it reads them.
 
 - Existing `ChainSource` implementations can continue to serve sync. Operators
   using a source without the requested capability get `CapabilitiesUnavailable`.
-- Zinder 0.29.0 retains cursors to detect replay and rejects a stream beyond
-  65,536 cursors or 8 MiB of cursor bytes. Its error has the same type as a
+- The Zinder 1.0.0-beta.1 client retains cursors to detect replay and rejects a
+  stream beyond 65,536 cursors or 8 MiB of cursor bytes. Its error has the same type as a
   malformed event. The adapter ends each subscription at 32,768 events or
   4 MiB of cursor bytes, leaving room for the last response. A typed upstream
   resume signal would remove the need for a local limit.
-- Cursor state is local to the source. Zinder 0.29.0 can report an unrecognized
-  event cursor as a transient error. Start from a fresh snapshot after a restart
-  or repeated resume failures. A distinct upstream error for unrecognized event
-  cursors would allow immediate recovery.
+- Cursor state is local to the source. Zinder 1.0.0-beta.1 refuses an unrecognized
+  event cursor without a typed reason, so it reaches the caller as a retryable
+  `Indexer` error instead of `MempoolCursorInvalid`. This includes cursors from a
+  Zinder 0.x store, which a 1.0 store cannot authenticate. Start from a fresh
+  snapshot after a restart or repeated resume failures. The adapter does not
+  match on the message text. A typed upstream reason would allow immediate recovery.
 - Callers tracking known transaction IDs need no consensus parser. Callers
   inspecting incoming notes pay the cost of local decryption.
 - Hosts can show a payment before it is mined without a schema or sync change, and
@@ -89,5 +91,7 @@ it reads them.
 
 ## Revision History
 
+- 2026-12-23: Confirmed the cursor limits and the untyped refusal of an
+  unrecognized event cursor on Zinder 1.0.0-beta.1.
 - 2026-12-14: Added decision 7, wallet observation of an account's pending shielded
   receives.

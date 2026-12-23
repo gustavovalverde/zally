@@ -319,12 +319,15 @@ impl Wallet {
     ///
     /// For an account with a transparent key, this consumes an unused index in the external
     /// address window. Zally's SQLite default is 20 indices. Some indices cannot produce
-    /// every requested receiver, so fewer than 20 addresses may be available. Scanning use
-    /// of an address advances the window, even if its output was later spent.
+    /// every requested receiver, so fewer than 20 addresses may be available. A payment is
+    /// settled once it has 100 confirmations, even if its output was later spent. Only a settled
+    /// payment to an address issued after the last settled one advances the window.
     ///
     /// Use [`Wallet::derive_next_address`] for shielded addresses without this limit.
     ///
-    /// `not_retryable` on gap-limit exhaustion; `requires_operator` on unknown account;
+    /// `not_retryable` on gap-limit exhaustion, which is
+    /// [`zally_storage::StorageError::TransparentGapLimitReached`] inside
+    /// [`WalletError::Storage`]; `requires_operator` on unknown account;
     /// `retryable` on transient I/O.
     pub async fn derive_next_address_with_transparent(
         &self,

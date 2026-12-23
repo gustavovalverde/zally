@@ -108,6 +108,14 @@ pub enum PcztError {
 }
 
 impl PcztError {
+    /// A PCZT that breaks an invariant every upstream role checks before it starts.
+    pub(crate) fn invalid_pczt(err: &pczt::ValidationError) -> Self {
+        Self::UpstreamFailed {
+            reason: format!("PCZT validation failed: {err:?}"),
+            is_retryable: false,
+        }
+    }
+
     /// Whether the same call may succeed on retry.
     #[must_use]
     pub const fn is_retryable(&self) -> bool {

@@ -4,22 +4,27 @@
 use zcash_protocol::consensus::{
     MainNetwork, NetworkType, NetworkUpgrade, Parameters, TestNetwork,
 };
+#[cfg(feature = "serde")]
+use zcash_protocol::local_consensus::ActivationOrderError;
 use zcash_protocol::local_consensus::LocalNetwork;
 
 use crate::block_height::BlockHeight;
 
 /// Zcash network variant.
 ///
-/// `Regtest` carries [`zcash_protocol::local_consensus::LocalNetwork`] directly, which records
-/// per-upgrade activation heights as `Option<BlockHeight>`. Use [`Network::regtest`] for the
-/// local Zebra/Zinder topology; build [`Network::Regtest`] directly only when a custom node
-/// advertises a different activation table.
+/// `Regtest` carries [`zcash_protocol::local_consensus::LocalNetwork`] directly, which activates
+/// upgrades in order and never skips one. Use [`Network::regtest`] for the local Zebra/Zinder
+/// topology; build [`Network::Regtest`] directly only when a custom node advertises a different
+/// activation table.
 ///
 /// Every public type that names an address, key, balance, or transaction carries a `Network`
 /// value. Constructors that touch chain state fail closed on network mismatch.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(into = "NetworkWire", from = "NetworkWire"))]
+#[cfg_attr(
+    feature = "serde",
+    serde(into = "NetworkWire", try_from = "NetworkWire")
+)]
 #[non_exhaustive]
 pub enum Network {
     /// The Zcash main network.
@@ -30,6 +35,21 @@ pub enum Network {
     Regtest(LocalNetwork),
 }
 
+// Evaluated at compile time, so an unordered table fails the build.
+const LOCAL_REGTEST: LocalNetwork = match LocalNetwork::new(&[
+    (
+        NetworkUpgrade::Canopy,
+        zcash_protocol::consensus::BlockHeight::from_u32(1),
+    ),
+    (
+        NetworkUpgrade::Nu6,
+        zcash_protocol::consensus::BlockHeight::from_u32(2),
+    ),
+]) {
+    Ok(local) => local,
+    Err(_) => unreachable!(),
+};
+
 impl Network {
     /// Local Zebra/Zinder regtest topology.
     ///
@@ -38,21 +58,7 @@ impl Network {
     /// [`Network::Regtest`] with the node's advertised activation table.
     #[must_use]
     pub const fn regtest() -> Self {
-        let height_one = zcash_protocol::consensus::BlockHeight::from_u32(1);
-        let height_two = zcash_protocol::consensus::BlockHeight::from_u32(2);
-        Self::Regtest(LocalNetwork {
-            overwinter: Some(height_one),
-            sapling: Some(height_one),
-            blossom: Some(height_one),
-            heartwood: Some(height_one),
-            canopy: Some(height_one),
-            nu5: Some(height_two),
-            nu6: Some(height_two),
-            nu6_1: None,
-            nu6_2: None,
-            nu6_3: None,
-            nu7: None,
-        })
+        Self::Regtest(LOCAL_REGTEST)
     }
 
     /// Returns the opaque [`NetworkParameters`] this network maps to.
@@ -154,6 +160,8 @@ struct RegtestActivations {
     nu6_3: Option<u32>,
     #[serde(default)]
     nu7: Option<u32>,
+    #[serde(default)]
+    nu8: Option<u32>,
 }
 
 #[cfg(feature = "serde")]
@@ -162,65 +170,55 @@ impl From<Network> for NetworkWire {
         match network {
             Network::Mainnet => Self::Mainnet,
             Network::Testnet => Self::Testnet,
-            Network::Regtest(local) => Self::Regtest(RegtestActivations {
-                overwinter: local.overwinter.map(u32::from),
-                sapling: local.sapling.map(u32::from),
-                blossom: local.blossom.map(u32::from),
-                heartwood: local.heartwood.map(u32::from),
-                canopy: local.canopy.map(u32::from),
-                nu5: local.nu5.map(u32::from),
-                nu6: local.nu6.map(u32::from),
-                nu6_1: local.nu6_1.map(u32::from),
-                nu6_2: local.nu6_2.map(u32::from),
-                nu6_3: local.nu6_3.map(u32::from),
-                nu7: local.nu7.map(u32::from),
-            }),
+            Network::Regtest(local) => {
+                let height_of = |upgrade| local.activation_height(upgrade).map(u32::from);
+                Self::Regtest(RegtestActivations {
+                    overwinter: height_of(NetworkUpgrade::Overwinter),
+                    sapling: height_of(NetworkUpgrade::Sapling),
+                    blossom: height_of(NetworkUpgrade::Blossom),
+                    heartwood: height_of(NetworkUpgrade::Heartwood),
+                    canopy: height_of(NetworkUpgrade::Canopy),
+                    nu5: height_of(NetworkUpgrade::Nu5),
+                    nu6: height_of(NetworkUpgrade::Nu6),
+                    nu6_1: height_of(NetworkUpgrade::Nu6_1),
+                    nu6_2: height_of(NetworkUpgrade::Nu6_2),
+                    nu6_3: height_of(NetworkUpgrade::Nu6_3),
+                    nu7: height_of(NetworkUpgrade::Nu7),
+                    nu8: height_of(NetworkUpgrade::Nu8),
+                })
+            }
         }
     }
 }
 
 #[cfg(feature = "serde")]
-impl From<NetworkWire> for Network {
-    fn from(wire: NetworkWire) -> Self {
-        match wire {
-            NetworkWire::Mainnet => Self::Mainnet,
-            NetworkWire::Testnet => Self::Testnet,
-            NetworkWire::Regtest(activations) => Self::Regtest(LocalNetwork {
-                overwinter: activations
-                    .overwinter
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                sapling: activations
-                    .sapling
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                blossom: activations
-                    .blossom
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                heartwood: activations
-                    .heartwood
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                canopy: activations
-                    .canopy
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                nu5: activations
-                    .nu5
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                nu6: activations
-                    .nu6
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                nu6_1: activations
-                    .nu6_1
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                nu6_2: activations
-                    .nu6_2
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                nu6_3: activations
-                    .nu6_3
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-                nu7: activations
-                    .nu7
-                    .map(zcash_protocol::consensus::BlockHeight::from_u32),
-            }),
-        }
+impl TryFrom<NetworkWire> for Network {
+    type Error = ActivationOrderError;
+
+    fn try_from(wire: NetworkWire) -> Result<Self, Self::Error> {
+        let activations = match wire {
+            NetworkWire::Mainnet => return Ok(Self::Mainnet),
+            NetworkWire::Testnet => return Ok(Self::Testnet),
+            NetworkWire::Regtest(activations) => activations,
+        };
+        let steps: Vec<_> = [
+            (NetworkUpgrade::Overwinter, activations.overwinter),
+            (NetworkUpgrade::Sapling, activations.sapling),
+            (NetworkUpgrade::Blossom, activations.blossom),
+            (NetworkUpgrade::Heartwood, activations.heartwood),
+            (NetworkUpgrade::Canopy, activations.canopy),
+            (NetworkUpgrade::Nu5, activations.nu5),
+            (NetworkUpgrade::Nu6, activations.nu6),
+            (NetworkUpgrade::Nu6_1, activations.nu6_1),
+            (NetworkUpgrade::Nu6_2, activations.nu6_2),
+            (NetworkUpgrade::Nu6_3, activations.nu6_3),
+            (NetworkUpgrade::Nu7, activations.nu7),
+            (NetworkUpgrade::Nu8, activations.nu8),
+        ]
+        .into_iter()
+        .filter_map(|(upgrade, height)| height.map(|height| (upgrade, height.into())))
+        .collect();
+        LocalNetwork::new(&steps).map(Self::Regtest)
     }
 }
 
@@ -228,6 +226,8 @@ impl From<NetworkWire> for Network {
 mod tests {
     use super::*;
     use zcash_protocol::consensus::BranchId;
+    #[cfg(not(feature = "serde"))]
+    use zcash_protocol::local_consensus::ActivationOrderError;
 
     #[test]
     fn regtest_matches_local_live_topology() {
@@ -248,6 +248,7 @@ mod tests {
         assert_eq!(params.activation_height(NetworkUpgrade::Nu6_2), None);
         assert_eq!(params.activation_height(NetworkUpgrade::Nu6_3), None);
         assert_eq!(params.activation_height(NetworkUpgrade::Nu7), None);
+        assert_eq!(params.activation_height(NetworkUpgrade::Nu8), None);
     }
 
     #[test]
@@ -265,50 +266,72 @@ mod tests {
         assert_eq!(testnet.network_type(), NetworkType::Test);
     }
 
-    fn regtest_with_nu7() -> Network {
-        let height = |value| Some(zcash_protocol::consensus::BlockHeight::from_u32(value));
-        Network::Regtest(LocalNetwork {
-            overwinter: height(1),
-            sapling: height(1),
-            blossom: height(1),
-            heartwood: height(1),
-            canopy: height(1),
-            nu5: height(2),
-            nu6: height(2),
-            nu6_1: height(3),
-            nu6_2: height(4),
-            nu6_3: height(5),
-            nu7: height(6),
-        })
+    fn regtest_with_nu8() -> Result<Network, ActivationOrderError> {
+        LocalNetwork::new(&[
+            (NetworkUpgrade::Canopy, 1.into()),
+            (NetworkUpgrade::Nu6, 2.into()),
+            (NetworkUpgrade::Nu6_1, 3.into()),
+            (NetworkUpgrade::Nu6_2, 4.into()),
+            (NetworkUpgrade::Nu6_3, 5.into()),
+            (NetworkUpgrade::Nu7, 6.into()),
+            (NetworkUpgrade::Nu8, 7.into()),
+        ])
+        .map(Network::Regtest)
     }
 
     #[test]
-    fn regtest_nu7_activation_selects_the_nu7_branch() {
-        let params = regtest_with_nu7().to_parameters();
-        assert_eq!(
-            BranchId::for_height(&params, zcash_protocol::consensus::BlockHeight::from_u32(5)),
-            BranchId::Nu6_3
-        );
-        let nu7 =
-            BranchId::for_height(&params, zcash_protocol::consensus::BlockHeight::from_u32(6));
-        assert_eq!(nu7, BranchId::Nu7);
-        assert_eq!(u32::from(nu7), 0x7719_0AD9);
+    fn regtest_activations_select_each_upgrade_branch() -> Result<(), ActivationOrderError> {
+        let params = regtest_with_nu8()?.to_parameters();
+        for (height, branch, wire_id) in [
+            (5, BranchId::Nu6_3, 0x37a5_165b),
+            (6, BranchId::Nu7, 0x7719_0ad9),
+            (7, BranchId::Nu8, 0x42e1_3092),
+        ] {
+            let selected = BranchId::for_height(&params, height.into());
+            assert_eq!(selected, branch);
+            assert_eq!(u32::from(selected), wire_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn public_networks_activate_nu8_at_the_deployed_heights() {
+        for (network, activation_height) in
+            [(Network::Mainnet, 3_685_000), (Network::Testnet, 4_726_000)]
+        {
+            let params = network.to_parameters();
+            assert_eq!(
+                BranchId::for_height(&params, (activation_height - 1).into()),
+                BranchId::Nu7
+            );
+            assert_eq!(
+                BranchId::for_height(&params, activation_height.into()),
+                BranchId::Nu8
+            );
+        }
     }
 
     #[cfg(feature = "serde")]
     #[test]
-    fn network_serde_round_trip() -> Result<(), serde_json::Error> {
+    fn network_serde_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         for net in [
             Network::Mainnet,
             Network::Testnet,
             Network::regtest(),
-            regtest_with_nu7(),
+            regtest_with_nu8()?,
         ] {
             let encoded = serde_json::to_string(&net)?;
             let decoded: Network = serde_json::from_str(&encoded)?;
             assert_eq!(decoded, net);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn unordered_regtest_activations_fail_to_deserialize() {
+        let unordered = r#"{"kind":"regtest","overwinter":1,"sapling":1,"blossom":1,"heartwood":1,"canopy":1,"nu5":3,"nu6":2,"nu6_1":null,"nu6_2":null,"nu6_3":null}"#;
+        assert!(serde_json::from_str::<Network>(unordered).is_err());
     }
 
     #[cfg(feature = "serde")]

@@ -45,11 +45,11 @@ can write.
 
 Use the same [Git release tag](https://github.com/gustavovalverde/zally/releases)
 for each Zally crate in your application's `Cargo.toml`. Enable `zinder` on
-`zally-wallet` for the native Zinder wallet transport. Cargo pulls the Zinder 0.42.0 SDK
-from crates.io. The [live Testnet
-probe](docs/runbooks/live-test-setup.md#public-testnet) syncs an unfunded wallet
-and reads a settled tree state from a native `WalletQuery` endpoint that you
-supply. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
+`zally-wallet` for the native Zinder wallet transport. Cargo pulls the Zinder 1.0.0-beta.1
+SDK from crates.io, and the endpoint must run Zinder 1.0.0-beta.1 or later. The [live
+Testnet probe](docs/runbooks/live-test-setup.md#public-testnet) syncs an unfunded
+wallet and reads a settled tree state from the Zcash Foundation's public native
+server or an endpoint that you supply. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
 shows how to open the chain source, use age sealing and SQLite, and create and
 sync a wallet.
 
@@ -64,6 +64,31 @@ for your chosen tag before using them in a deployed application.
 | [Reconcile mined activity](docs/adrs/0010-account-transaction-history.md) | `list_transaction_history` | Use the page's scan height. Restart at the first page if a reorg invalidates the cursor. |
 | [Pay a batch](docs/adrs/0009-one-transaction-payment-requests.md) | `propose_payment_request`, then `send_payment_request` | Recipients share a transaction. Give each distinct request its own idempotency key. |
 | [Sweep a shielded pool](docs/adrs/0014-shielded-sweeps-pay-an-approved-quote.md) | `propose_shielded_sweep`, then `send_shielded_sweep` | Approve the complete quote. Active reservations block the sweep, and locked notes stay behind. |
+
+### Network upgrade support
+
+Zally supports network upgrades through NU8. NU8 is active on Mainnet from
+height 3,685,000 and on Testnet from height 4,726,000. These limits apply from
+those heights:
+
+- A payment cannot add value to the Sapling pool. Paying a Sapling address works
+  only when Sapling notes cover the payment. Any other payment, sweep, or
+  shielding into Sapling fails with
+  `ProposalRejectionKind::SaplingDepositForbidden`. Ask the recipient for a
+  unified address with an Orchard receiver, which Zally pays in Ironwood.
+- A source with `with_authenticated_scans` stops at a block that has both
+  shielded activity and a version 7 transaction, because Zinder 1.0.0-beta.1
+  cannot prove that block's contents. `with_history_anchor` still works there. It
+  checks the tree states around the scan, but not each transaction.
+- Zally reads version 7 transactions but builds version 6 ones. It cannot pay,
+  receive, or spend post-quantum outputs. A payment to a unified address whose only
+  receiver is post-quantum fails with
+  `ProposalRejectionKind::RecipientAddressUnsupported`. Ask the recipient for an
+  address that also has an Orchard receiver.
+
+A transaction signed before an upgrade activates cannot be mined after it. The
+wallet reports a pending one as unmineable and frees its idempotency key, so you
+can send the payment again under the same key.
 
 ### Verify the first wallet scan
 
@@ -116,7 +141,7 @@ explains which Zcash crates move together.
 
 The optional [live Testnet reads](docs/runbooks/live-test-setup.md#public-testnet)
 run only when the repository Actions variable `ZINDER_TESTNET_ENDPOINT` is set.
-Use a public native `WalletQuery` address without credentials.
+Use a public native Zinder address without credentials.
 
 See [AGENTS.md](AGENTS.md) for pull request conventions and the
 [changelog](CHANGELOG.md) for changes and upgrade instructions by tag.

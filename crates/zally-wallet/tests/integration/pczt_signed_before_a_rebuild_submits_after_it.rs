@@ -467,7 +467,9 @@ fn committed_tx_id(pczt: &PcztBytes) -> Result<TxId, TestError> {
     let tx_id = to_txid(
         effects.version(),
         effects.consensus_branch_id(),
-        &effects.digest(TxIdDigester),
+        &effects
+            .digest(TxIdDigester, &())
+            .map_err(|_| TestError::Fixture("the PCZT effects have no digest"))?,
     )
     .ok_or(TestError::Fixture("the PCZT has no ZIP 244 transaction ID"))?;
     Ok(TxId::from_bytes(*tx_id.as_ref()))

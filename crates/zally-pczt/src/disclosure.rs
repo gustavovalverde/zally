@@ -98,9 +98,14 @@ pub fn export_payment_disclosure(
                 verified_source.sapling_spends,
                 vec![verified_source.selected_output],
             )?;
+            let sapling_key = spending_key.sapling().ok_or_else(|| {
+                PaymentDisclosureExportError::KeyDerivationFailed {
+                    reason: "the account has no Sapling spending key".into(),
+                }
+            })?;
             prove_disclosure(
                 production_plan,
-                spending_key.sapling().expsk().ask(),
+                sapling_key.expsk().ask(),
                 &prover,
                 &mut rng,
             )
@@ -108,8 +113,13 @@ pub fn export_payment_disclosure(
         }
         PaymentDisclosureProfile::ZallyIronwood => {
             let requested_recipient = ironwood_recipient(&params, &plan.recipient)?;
+            let orchard_key = spending_key.orchard().ok_or_else(|| {
+                PaymentDisclosureExportError::KeyDerivationFailed {
+                    reason: "the account has no Orchard spending key".into(),
+                }
+            })?;
             let ironwood_spending_key = Option::from(orchard::keys::SpendingKey::from_bytes(
-                *spending_key.orchard().to_bytes(),
+                *orchard_key.to_bytes(),
             ))
             .ok_or_else(|| PaymentDisclosureExportError::KeyDerivationFailed {
                 reason: "Ironwood spending key bytes failed validation".into(),
@@ -158,6 +168,9 @@ fn verify_sapling_disclosure_source(
     let mut sapling_spends = Vec::new();
     let mut matching_outputs = Vec::new();
     let verifier = Verifier::new(parsed)
+        .map_err(|err| PaymentDisclosureExportError::PcztMalformed {
+            reason: err.to_string(),
+        })?
         .with_transparent::<PaymentDisclosureExportError, _>(|bundle| {
             if bundle.inputs().is_empty() {
                 Ok(())
@@ -260,6 +273,9 @@ fn verify_ironwood_disclosure_source(
         outgoing_viewing_keys,
     };
     let verifier = Verifier::new(parsed)
+        .map_err(|err| PaymentDisclosureExportError::PcztMalformed {
+            reason: err.to_string(),
+        })?
         .with_transparent::<PaymentDisclosureExportError, _>(|bundle| {
             if bundle.inputs().is_empty() {
                 Ok(())

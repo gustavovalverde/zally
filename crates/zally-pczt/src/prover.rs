@@ -206,7 +206,7 @@ async fn create_required_proofs(
     sapling_prover: impl Future<Output = Option<LocalTxProver>> + Send,
 ) -> Result<pczt::Pczt, PcztError> {
     let consensus_branch_id = *pczt.global().consensus_branch_id();
-    let mut prover = UpstreamProver::new(pczt);
+    let mut prover = UpstreamProver::new(pczt).map_err(|err| PcztError::invalid_pczt(&err))?;
     let is_sapling_proving_required = prover.requires_sapling_proofs();
     if is_sapling_proving_required {
         let (mut pczt, keyless_spend) = check_sapling_proving_inputs(prover.finish())?;
@@ -214,12 +214,14 @@ async fn create_required_proofs(
             let Some((seed, network)) = seed else {
                 return Err(PcztError::SaplingProofGenerationKeyMissing { spend_index });
             };
-            pczt = add_sapling_proof_generation_keys(
-                pczt,
-                account_spending_key(seed, network)?.sapling(),
-            )?;
+            let usk = account_spending_key(seed, network)?;
+            let sapling_key = usk.sapling().ok_or_else(|| PcztError::UpstreamFailed {
+                reason: "the account has no Sapling spending key".to_owned(),
+                is_retryable: false,
+            })?;
+            pczt = add_sapling_proof_generation_keys(pczt, sapling_key)?;
         }
-        prover = UpstreamProver::new(pczt);
+        prover = UpstreamProver::new(pczt).map_err(|err| PcztError::invalid_pczt(&err))?;
     }
     if prover.requires_orchard_proof() {
         prover = prover
@@ -349,6 +351,7 @@ fn verify_sapling(
     check: impl FnOnce(&SaplingBundle) -> Result<(), PcztError>,
 ) -> Result<pczt::Pczt, PcztError> {
     Verifier::new(pczt)
+        .map_err(|err| PcztError::invalid_pczt(&err))?
         .with_sapling(|bundle| check(bundle).map_err(SaplingVerifierError::Custom))
         .map(Verifier::finish)
         .map_err(|err| match err {
@@ -436,6 +439,7 @@ fn add_sapling_proof_generation_keys(
     })?;
 
     Updater::new(pczt)
+        .map_err(|err| PcztError::invalid_pczt(&err))?
         .update_sapling_with(|mut updater| {
             for (index, proof_generation_key) in account_spend_keys {
                 updater.update_spend_with(index, |mut spend_updater| {

@@ -5,7 +5,7 @@
 //! reorg through the sync driver, and survives a reopen and a rebuild at its birthday. Every
 //! call that needs the spending key fails before it submits or binds anything, and no
 //! mismatched key, network, or account is ever opened or replaced. The PCZT path with an
-//! external signer is covered with the Ironwood fixture in `nu7_pczt_round_trip`.
+//! external signer is covered with the Ironwood fixture in `upgrade_pczt_round_trip`.
 
 use zally_chain::ChainSourceError;
 use zally_core::{AccountId, BlockHeight, IdempotencyKey, Network, PaymentRecipient, Zatoshis};

@@ -9,13 +9,109 @@ range. The endpoint must retain full blocks and history proofs. A failed
 verification stops the scan without recording progress. Ordinary sync is
 unchanged.
 
-Zally uses the Zinder 0.42.0 SDK from crates.io for native `ChainIndex` reads.
-A Zinder endpoint must support native contract revision 20 or later. The chain source refuses an
-older endpoint before its first sync read. Hosts that pass their own handle to
+Zally uses the Zinder 1.0.0-beta.1 SDK from crates.io for native `ChainIndex` reads.
+The endpoint must run Zinder 1.0.0-beta.1 or later. Move the endpoint and Zally
+together: the chain source refuses a Zinder 0.x endpoint with
+`ChainSourceError::CapabilitiesUnavailable` before its first sync read, and Zally
+0.3.0 cannot connect to a Zinder 1.0 endpoint. The Zcash Foundation serves the
+native API at `https://wallet.zfnd.org` for Mainnet and
+`https://testnet.wallet.zfnd.org` for Testnet. Hosts that pass their own handle to
 `ZinderChainSource::from_chain_index` or `ZinderSubmitter::from_chain_index`
-now pass an `Arc<dyn zinder_client::ChainIndex>` from `zinder-client = "=0.42.0"`.
+now pass an `Arc<dyn zinder_client::ChainIndex>` from `zinder-client = "=1.0.0-beta.1"`.
 Hosts that connect with
-`ZinderChainSource::connect_remote` need no code change.
+`ZinderChainSource::connect_remote` need no code change. A type that implements
+`ChainIndex` must also provide `network_upgrade_schedule` and the methods of the former
+`EndpointBackedIndex` trait, and take `VisibleTipPin` where it took `ChainEpochPin`.
+
+Zally now supports NU8, which is active on Mainnet from height 3,685,000 and on
+Testnet from height 4,726,000. The wallet builds transactions that the network
+accepts after the upgrade. It also reads version 7 transactions, so memo
+retrieval, pending receives, and payment disclosures work for payments mined
+under NU8.
+
+From the NU8 heights, the network does not allow new value into the Sapling pool
+(ZIP 219). Zally refuses such a payment, sweep, or shielding with the new
+`ProposalRejectionKind::SaplingDepositForbidden`. Sapling notes stay spendable,
+also to a Sapling address.
+
+Zally cannot pay, receive, or spend the post-quantum outputs that NU8 adds. It
+refuses a payment to a unified address whose only receiver is post-quantum with the
+new `ProposalRejectionKind::RecipientAddressUnsupported`. An address that also has an
+Orchard receiver is paid in Ironwood.
+
+`with_authenticated_scans` still stops at a block that has both shielded activity and
+a version 7 transaction. See
+[network upgrade support](README.md#network-upgrade-support).
+
+The first open migrates the wallet database, and you cannot downgrade. An older
+Zally opens a migrated database without an error and then fails to read balances
+and notes. Stop the wallet and [back up the
+database](docs/runbooks/upgrade-wallet-database.md) before you upgrade. The
+migration keeps accounts, addresses, notes, dispense holds, PCZT input locks, and
+idempotency keys. Most wallets need no rescan.
+
+A transparent output found below the wallet's birthday now lowers the birthday to that
+output's height. This can happen during the upgrade, or later whenever the wallet
+refreshes its transparent outputs. The next syncs scan the added blocks. Until they
+finish, the fully scanned height drops, transaction history omits newer entries, and
+pending broadcasts wait longer for a verdict. Shielded notes stay spendable, except for
+short periods while the wallet scans the newest blocks. The balance then reads 0 and
+payments fail; retry them after the next syncs. See
+[rescans below the birthday](docs/runbooks/upgrade-wallet-database.md#rescans-below-the-birthday).
+
+These behaviors also change with the new librustzcash releases:
+
+- Fees are lower. The ZIP 317 marginal fee is 1,000 zatoshis instead of 5,000 from
+  Mainnet height 3,590,000 and Testnet height 4,465,026. Read the fee from the
+  proposal or the send outcome instead of assuming an amount.
+- `ProposalRejectionKind::TransactionTooLarge` now applies above 320,000 bytes, the
+  size nodes relay by default (ZIP 273). It applied above the 2,000,000-byte block
+  size before. Sweep a pool with many notes only after consolidating them.
+- The wallet runs out of transparent addresses sooner. A payment now settles only
+  after 100 confirmations; before, mining it was enough. Only a settled payment to an
+  address issued after the last settled one makes room for a new address. When the gap
+  limit is reached, `derive_next_address_with_transparent` and TEX payments, which
+  each use a one-time address, fail with the new
+  `StorageError::TransparentGapLimitReached`. The call works again once such a payment
+  settles; one to an older address does not help. If you give each deposit its own
+  transparent address, use shielded addresses from `derive_next_address`, which have
+  no such limit, or raise `TransparentGapLimit::external`. Raise
+  `TransparentGapLimit::ephemeral` if you send many TEX payments. Keep a raised limit
+  when you restore the wallet from its seed, or the restore can miss funds on later
+  addresses.
+
+Custom stores should implement the new `WalletStorage::commitment_tree_roots_at`. Its
+default checks only the newest scanned blocks against the chain, not older ranges
+that the wallet scans later.
+
+Hosts that use these APIs must change code:
+
+- Build a custom `Network::Regtest` table with `LocalNetwork::new`, which takes the
+  upgrades in order and returns an error for an unordered table. A serialized
+  Regtest network with unordered heights no longer deserializes. The new `nu8` field
+  is optional.
+- Code that exchanges librustzcash types with Zally must move to the same releases,
+  such as `zcash_client_backend` 0.26, `zcash_keys` 0.18, `zcash_protocol` 0.12, and
+  `pczt` 0.11. Zally and `zinder-client` now share one set.
+
+The chain-event cursor
+that a wallet saved from a Zinder 0.x endpoint is not valid on a 1.0 endpoint. The sync driver
+discards it, replays the events the endpoint retains, and rewinds only blocks
+that left the chain. Hosts that read chain events and store the cursor
+themselves receive `ChainSourceError::ChainEventCursorInvalid`. Discard the
+cursor and subscribe from `ChainEventStreamStart::EarliestRetained`.
+
+Hosts that store mempool-event cursors must discard them when they move from a
+Zinder 0.x endpoint. Zinder reports a cursor it does not recognize without a
+typed reason, so Zally returns a retryable `ChainSourceError::Indexer` error
+instead of `MempoolCursorInvalid`, and retrying never succeeds. Read a fresh
+mempool snapshot and subscribe from its start. `Wallet::observe_pending_receives`
+keeps its cursor in memory and needs no change.
+
+The sync driver also recovers when an operator rebuilds the endpoint's Zinder
+store. Zinder reports this as `STORE_REPLACED`, which Zally now returns as
+`ChainSourceError::ChainEventCursorInvalid` instead of an `Indexer` error with a
+`requires_operator` posture.
 
 A new wallet can start from a tree state proven against a block you trust,
 such as a checkpoint your host ships. Enable the new `zinder-history-proofs`

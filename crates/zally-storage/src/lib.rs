@@ -6,6 +6,7 @@ mod error;
 mod exposed_address_row;
 mod hold_row;
 mod pending_broadcast_input_row;
+mod post_quantum_recipient;
 mod proposal_rejection_kind;
 mod received_shielded_note_id;
 mod reverted_broadcast_row;
@@ -14,6 +15,7 @@ mod sqlite;
 mod transaction_history;
 mod wallet;
 mod zip218;
+mod zip219;
 
 pub use account_balance_row::AccountBalanceRow;
 pub use account_kind::AccountKind;

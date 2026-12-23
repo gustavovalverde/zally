@@ -134,9 +134,13 @@ fn sapling_spend_scopes(
         zip32::AccountId::ZERO,
     )
     .map_err(|err| TestError::Fixture(err.to_string()))?;
-    let viewing_key = usk.sapling().to_diversifiable_full_viewing_key();
+    let viewing_key = usk
+        .sapling()
+        .ok_or_else(|| TestError::Fixture("the account key lacks a pool".to_owned()))?
+        .to_diversifiable_full_viewing_key();
     let mut scopes = Vec::new();
     Verifier::new(pczt.parse()?)
+        .map_err(|err| TestError::Fixture(format!("{err:?}")))?
         .with_sapling::<Infallible, _>(|bundle| {
             scopes = bundle
                 .spends()
@@ -244,6 +248,7 @@ async fn a_wallet_refuses_to_prove_with_missing_or_corrupt_configured_sapling_pa
     assert_prover_awaits_a_yielding_sapling_loader(base, &created).await;
     let anchorless = PcztBytes::from_pczt(
         Redactor::new(created.parse()?)
+            .map_err(|err| TestError::Fixture(format!("{err:?}")))?
             .redact_sapling_with(|mut sapling| sapling.clear_anchor())
             .finish(),
         base.network,

@@ -34,10 +34,11 @@ use zinder_client::{
 };
 use zinder_core::{
     BlockHeight as ZinderBlockHeight, BlockHeightRange as ZinderBlockHeightRange,
-    ChainEpochPin as ZinderChainEpochPin, Network as ZinderNetwork,
-    ShieldedProtocol as ZinderShieldedProtocol, SubtreeRootIndex as ZinderSubtreeRootIndex,
-    SubtreeRootRange as ZinderSubtreeRootRange, TransactionId as ZinderTransactionId,
-    TransparentLockHash, TreeStateArtifact as ZinderTreeStateArtifact, TxStatus as ZinderTxStatus,
+    Network as ZinderNetwork, ShieldedProtocol as ZinderShieldedProtocol,
+    SubtreeRootIndex as ZinderSubtreeRootIndex, SubtreeRootRange as ZinderSubtreeRootRange,
+    TransactionId as ZinderTransactionId, TransparentLockHash,
+    TreeStateArtifact as ZinderTreeStateArtifact, TxStatus as ZinderTxStatus,
+    VisibleTipPin as ZinderVisibleTipPin,
 };
 
 use crate::error::ChainSourceError;
@@ -221,7 +222,10 @@ impl ZinderChainSource {
             zinder_client::IndexerError::RemoteFailure {
                 reason: zinder_client::ErrorReason::ChainEventCursorInvalid,
                 ..
-            } => ChainSourceError::ChainEventCursorInvalid,
+            }
+            | zinder_client::IndexerError::StoreReplaced { .. } => {
+                ChainSourceError::ChainEventCursorInvalid
+            }
             other => ChainSourceError::Indexer(other),
         }
     }
@@ -302,7 +306,7 @@ impl ZinderChainSource {
     fn pinned_epoch(
         &self,
         chain_epoch: ChainEpoch,
-    ) -> Result<ZinderChainEpochPin, ChainSourceError> {
+    ) -> Result<ZinderVisibleTipPin, ChainSourceError> {
         if chain_epoch.network() != self.network {
             return Err(ChainSourceError::NetworkMismatch {
                 chain_source_network: self.network,
@@ -310,7 +314,7 @@ impl ZinderChainSource {
             });
         }
         let visible_tip = chain_epoch.visible_tip();
-        Ok(ZinderChainEpochPin::new(
+        Ok(ZinderVisibleTipPin::new(
             ZinderBlockHeight::new(visible_tip.height.as_u32()),
             zinder_core::BlockHash::from_bytes(*visible_tip.hash.as_bytes()),
         ))
@@ -356,7 +360,7 @@ impl ZinderChainSource {
     /// # use zally_core::Network;
     /// # fn sources(checkpoint: BlockId) -> Result<(), ChainSourceError> {
     /// let chain = ZinderChainSource::connect_remote(ZinderRemoteOptions {
-    ///     endpoint: "https://zinder.zfnd.org".to_owned(),
+    ///     endpoint: "https://wallet.zfnd.org".to_owned(),
     ///     network: Network::Mainnet,
     /// })?;
     /// let birthday_chain = chain.clone().with_history_anchor(checkpoint)?;
@@ -399,7 +403,7 @@ impl ZinderChainSource {
 
     async fn require_authenticated_scans(&self) -> Result<(), ChainSourceError> {
         self.ensure_capabilities(&[
-            Capability::CompactBlockScan,
+            Capability::CompactBlockRange,
             Capability::CompactBlockWitnesses,
         ])
         .await
@@ -489,7 +493,7 @@ impl ZinderChainSource {
         &self,
         anchor: &zinder_client::HistoryAnchor,
         block_height: BlockHeight,
-        at_epoch: Option<ZinderChainEpochPin>,
+        at_epoch: Option<ZinderVisibleTipPin>,
     ) -> Result<TreeStateArtifact, ChainSourceError> {
         Self::require_provable_height(anchor, block_height)?;
         self.ensure_capabilities(&REQUIRED_VERIFIED_TREE_STATE_CAPABILITIES)
@@ -511,7 +515,7 @@ impl ZinderChainSource {
         &self,
         anchor: &zinder_client::HistoryAnchor,
         [prior_height, end_height]: [BlockHeight; 2],
-        at_epoch: ZinderChainEpochPin,
+        at_epoch: ZinderVisibleTipPin,
     ) -> Result<(TreeStateArtifact, TreeStateArtifact), ChainSourceError> {
         Self::require_provable_height(anchor, prior_height)?;
         Self::require_provable_height(anchor, end_height)?;
@@ -1535,22 +1539,15 @@ mod tests {
     #[cfg(feature = "zinder-history-proofs")]
     #[test]
     fn regtest_history_schedule_comes_from_the_wallet_network() {
-        let local = zcash_protocol::local_consensus::LocalNetwork {
-            overwinter: Some(1.into()),
-            sapling: Some(1.into()),
-            blossom: Some(1.into()),
-            heartwood: Some(1.into()),
-            canopy: Some(1.into()),
-            nu5: Some(2.into()),
-            nu6: Some(2.into()),
-            nu6_1: None,
-            nu6_2: None,
-            nu6_3: Some(3.into()),
-            nu7: None,
-        };
+        let local = zcash_protocol::local_consensus::LocalNetwork::new(&[
+            (NetworkUpgrade::Canopy, 1.into()),
+            (NetworkUpgrade::Nu6, 2.into()),
+            (NetworkUpgrade::Nu6_3, 3.into()),
+        ])
+        .expect("the activation table is ordered");
         let schedule = regtest_activations(&local).expect("distinct upgrades build a schedule");
         assert_eq!(schedule.network(), ZinderNetwork::ZcashRegtest);
-        assert_eq!(schedule.activations().len(), 8);
+        assert_eq!(schedule.activations().len(), 10);
         let branch_at = |height| {
             schedule
                 .active_at(ZinderBlockHeight::new(height))
@@ -1575,6 +1572,12 @@ mod tests {
                 reason: zinder_client::ErrorReason::ChainEventCursorInvalid,
                 message: "cursor issued by another store".to_owned(),
                 retry_policy: zinder_client::RetryPolicy::ClientError,
+            }),
+            ChainSourceError::ChainEventCursorInvalid
+        ));
+        assert!(matches!(
+            ZinderChainSource::map_indexer_error(zinder_client::IndexerError::StoreReplaced {
+                reason: "cursor was issued by another store lineage".to_owned(),
             }),
             ChainSourceError::ChainEventCursorInvalid
         ));
@@ -1637,6 +1640,7 @@ mod tests {
             None,
             None,
         )
+        .expect("assemble minimal v5 transaction")
         .freeze()
         .expect("freeze minimal v5 transaction");
         let mut raw_tx_bytes = Vec::new();

@@ -38,23 +38,81 @@ pub(crate) const PAYMENT_ZAT: u64 = 100_000;
 /// `z_gettreestate` encoding of an empty commitment-tree frontier.
 pub(crate) const EMPTY_FRONTIER: [u8; 3] = [0, 0, 0];
 
+/// A network upgrade that activates while a wallet holds a transaction it already signed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UpgradeCrossing {
+    Nu6_3ToNu7,
+    Nu7ToNu8,
+}
+
+impl UpgradeCrossing {
+    /// Regtest network whose earlier upgrade is active from height 1 and whose later one
+    /// activates at `activation_height`.
+    pub(crate) fn network(self, activation_height: u32) -> Network {
+        match self {
+            Self::Nu6_3ToNu7 => regtest_with_nu7_at(activation_height),
+            Self::Nu7ToNu8 => regtest_with_nu8_at(activation_height),
+        }
+    }
+
+    pub(crate) const fn branch_before(self) -> BranchId {
+        match self {
+            Self::Nu6_3ToNu7 => BranchId::Nu6_3,
+            Self::Nu7ToNu8 => BranchId::Nu7,
+        }
+    }
+
+    pub(crate) const fn branch_after(self) -> BranchId {
+        match self {
+            Self::Nu6_3ToNu7 => BranchId::Nu7,
+            Self::Nu7ToNu8 => BranchId::Nu8,
+        }
+    }
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
+pub(crate) fn regtest_with_nu8_at(nu8_activation_height: u32) -> Network {
+    let local = LocalNetwork::new(&[
+        (zcash_protocol::consensus::NetworkUpgrade::Nu7, 1u32.into()),
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu8,
+            nu8_activation_height.into(),
+        ),
+    ])
+    .expect("the Regtest activation table is ordered");
+    Network::Regtest(local)
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "the activation table is a literal in upgrade order"
+)]
 pub(crate) fn regtest_with_nu7_at(nu7_activation_height: u32) -> Network {
-    let height_one = Some(zcash_protocol::consensus::BlockHeight::from_u32(1));
-    Network::Regtest(LocalNetwork {
-        overwinter: height_one,
-        sapling: height_one,
-        blossom: height_one,
-        heartwood: height_one,
-        canopy: height_one,
-        nu5: height_one,
-        nu6: height_one,
-        nu6_1: height_one,
-        nu6_2: height_one,
-        nu6_3: height_one,
-        nu7: Some(zcash_protocol::consensus::BlockHeight::from_u32(
-            nu7_activation_height,
-        )),
-    })
+    let local = LocalNetwork::new(&[
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
+            1u32.into(),
+        ),
+        (
+            zcash_protocol::consensus::NetworkUpgrade::Nu7,
+            nu7_activation_height.into(),
+        ),
+    ])
+    .expect("the Regtest activation table is ordered");
+    Network::Regtest(local)
+}
+
+/// Encoded Sapling address of a key no fixture wallet holds.
+pub(crate) fn foreign_sapling_address(network: Network) -> Option<String> {
+    let spending_key = sapling::zip32::ExtendedSpendingKey::master(&[7; 32])?;
+    let address = spending_key
+        .to_diversifiable_full_viewing_key()
+        .default_address()
+        .1;
+    Some(zcash_keys::address::Address::Sapling(Box::new(address)).encode(&network.to_parameters()))
 }
 
 pub(crate) fn synthetic_hash(height: u32) -> BlockHash {
@@ -175,7 +233,14 @@ pub(crate) async fn shield_into_ironwood(
                 0,
                 zatoshis(TRANSPARENT_UTXO_ZAT)?,
                 BlockHeight::from(1),
-                Script::from(transparent.script()).0.0,
+                Script::from(
+                    transparent
+                        .legacy()
+                        .ok_or_else(|| TestError::fixture("the receiver is not a legacy one"))?
+                        .script(),
+                )
+                .0
+                .0,
             )],
         )
         .await?;

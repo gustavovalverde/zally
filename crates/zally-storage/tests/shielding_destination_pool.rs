@@ -89,7 +89,14 @@ async fn prepare_shielding(
         .transparent()
         .copied()
         .ok_or(TestError::TransparentReceiverMissing)?;
-    let script_pub_key_bytes = Script::from(transparent.script()).0.0;
+    let script_pub_key_bytes = Script::from(
+        transparent
+            .legacy()
+            .ok_or(TestError::TransparentReceiverMissing)?
+            .script(),
+    )
+    .0
+    .0;
 
     storage
         .update_chain_tip(BlockHeight::from(SCAN_END))

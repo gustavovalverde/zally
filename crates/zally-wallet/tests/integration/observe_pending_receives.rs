@@ -22,17 +22,24 @@ use zally_chain::{
     BlockId, ChainSourceError, MempoolEventStreamStart, MempoolEvictionReason, MempoolSource,
     MempoolTransaction, ShieldedPool,
 };
-use zally_core::{AccountId, BlockHash, BlockHeight, Network, TxId};
+use zally_core::{AccountId, BlockHash, BlockHeight, Network, TransparentGapLimit, TxId};
 use zally_testkit::MockChainSource;
 use zally_wallet::{
     AccountBalance, MempoolTransactionDefect, PendingReceiveRemoval, PendingReceiveStream,
     PendingReceiveUpdate, PendingShieldedReceive, RetryPolicy, ShieldedReceiveRecord, WalletError,
+    WalletOptions,
 };
-use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion};
+use zcash_primitives::transaction::{Authorized, Transaction, TransactionData, TxVersion};
 use zcash_protocol::consensus::{BlockHeight as UpstreamBlockHeight, BranchId};
-use zcash_protocol::value::ZatBalance;
+use zcash_protocol::value::{ZatBalance, Zatoshis};
+use zcash_transparent::bundle::{
+    Authorized as TransparentAuthorized, Bundle as TransparentBundle, OutPoint, TxIn,
+};
 
-use super::reorg_fixtures::{ChainWallet, FixtureError, chain_wallet, sync_to_tip};
+use super::ironwood_note_fixtures::regtest_with_nu8_at;
+use super::reorg_fixtures::{
+    ChainWallet, FixtureError, chain_wallet, chain_wallet_on, sync_to_tip,
+};
 
 const TIP_HEIGHT: u32 = 10;
 const EXPIRY_HEIGHT: u32 = TIP_HEIGHT + 40;
@@ -101,6 +108,46 @@ async fn snapshot_reports_only_external_receives_across_pages() -> Result<(), Te
         "every page request stays within the page bound"
     );
     assert_eq!(MinedState::read(&base).await?, mined_before);
+    Ok(())
+}
+
+/// ZIP 219 closes Sapling to deposits from NU8, so an NU8 payment pays Ironwood.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nu8_payments_are_reported_in_both_transaction_versions() -> Result<(), TestError> {
+    let base = chain_wallet_on(
+        regtest_with_nu8_at(1),
+        TIP_HEIGHT,
+        WalletOptions::default(),
+        TransparentGapLimit::DEFAULT,
+    )
+    .await?;
+    sync_to_tip(&base.wallet, base.chain.as_ref()).await?;
+    let keys = AccountKeys::export(&base).await?;
+    let mut updates = observe(&base).await?;
+    assert_eq!(
+        expect_snapshot(next_update(&mut updates).await?)?,
+        Vec::new()
+    );
+
+    for (seed, tx_version) in [(1, TxVersion::V6), (2, TxVersion::V7)] {
+        let payment = nu8_payment_tx(
+            &keys,
+            seed,
+            tx_version,
+            &[
+                Output::new(ShieldedPool::Ironwood, Payee::Account, 60_000),
+                Output::new(ShieldedPool::Ironwood, Payee::AccountChange, 2_000),
+                Output::new(ShieldedPool::Ironwood, Payee::Foreign, 4_000),
+            ],
+        )?;
+        let header = zally_chain::parse_transaction_header(&payment.raw_tx_bytes)
+            .map_err(|_| TestError::Fixture("NU8 payment header"))?;
+        assert_eq!(header.version(), tx_version);
+        assert_eq!(header.consensus_branch_id(), Some(BranchId::Nu8));
+        assert_eq!(payment.expected.len(), 1);
+        add(&base, &payment);
+        assert_added(next_update(&mut updates).await?, &payment)?;
+    }
     Ok(())
 }
 
@@ -684,6 +731,19 @@ struct PaymentTx {
 }
 
 impl PaymentTx {
+    fn serialize(
+        transaction: &Transaction,
+        expected: Vec<ExpectedReceive>,
+    ) -> Result<Self, TestError> {
+        let mut raw_tx_bytes = Vec::new();
+        transaction.write(&mut raw_tx_bytes)?;
+        Ok(Self {
+            tx_id: TxId::from_bytes(*transaction.txid().as_ref()),
+            raw_tx_bytes,
+            expected,
+        })
+    }
+
     fn mempool_transaction(&self, network: Network) -> MempoolTransaction {
         MempoolTransaction::new(
             network,
@@ -725,7 +785,8 @@ fn payment_tx(keys: &AccountKeys, seed: u32, outputs: &[Output]) -> Result<Payme
             None,
             sapling_bundle,
             Some(orchard_bundle),
-        ),
+        )
+        .map_err(|_| TestError::Fixture("transaction balance"))?,
         (None, ironwood_bundle) => TransactionData::<Authorized>::from_parts_v6(
             BranchId::Nu7,
             seed,
@@ -737,13 +798,60 @@ fn payment_tx(keys: &AccountKeys, seed: u32, outputs: &[Output]) -> Result<Payme
         ),
     }
     .freeze()?;
-    let mut raw_tx_bytes = Vec::new();
-    transaction.write(&mut raw_tx_bytes)?;
-    Ok(PaymentTx {
-        tx_id: TxId::from_bytes(*transaction.txid().as_ref()),
-        raw_tx_bytes,
-        expected,
-    })
+    PaymentTx::serialize(&transaction, expected)
+}
+
+/// Builds a version 6 or 7 transaction with Ironwood `outputs` on the NU8 branch, funded by a
+/// transparent input.
+fn nu8_payment_tx(
+    keys: &AccountKeys,
+    seed: u32,
+    tx_version: TxVersion,
+    outputs: &[Output],
+) -> Result<PaymentTx, TestError> {
+    let mut rng = StdRng::seed_from_u64(u64::from(seed));
+    let (ironwood_bundle, expected) =
+        orchard_family_bundle(keys, outputs, ShieldedPool::Ironwood, &mut rng)?;
+    let expiry_height = UpstreamBlockHeight::from_u32(EXPIRY_HEIGHT);
+    let funding_zat = Zatoshis::const_from_u64(1_000_000);
+    let funding_input = TxIn::from_parts(
+        OutPoint::new([0x77; 32], seed),
+        zcash_transparent::address::Script::default(),
+        u32::MAX,
+    );
+    let transparent_bundle = Some(TransparentBundle::from_parts(
+        vec![funding_input],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        TransparentAuthorized,
+    ));
+    let transaction_parts = if tx_version == TxVersion::V7 {
+        TransactionData::<Authorized>::from_parts_v7_balanced(
+            BranchId::Nu8,
+            seed,
+            expiry_height,
+            funding_zat.into(),
+            |_| Some(funding_zat),
+            Zatoshis::ZERO,
+            transparent_bundle,
+            None,
+            None,
+            ironwood_bundle,
+        )
+        .map_err(|_| TestError::Fixture("version 7 transaction balance"))?
+    } else {
+        TransactionData::<Authorized>::from_parts_v6(
+            BranchId::Nu8,
+            seed,
+            expiry_height,
+            transparent_bundle,
+            None,
+            None,
+            ironwood_bundle,
+        )
+    };
+    PaymentTx::serialize(&transaction_parts.freeze()?, expected)
 }
 
 type SaplingBundle = sapling::Bundle<sapling::bundle::Authorized, ZatBalance>;

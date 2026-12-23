@@ -54,7 +54,9 @@ pub trait MempoolSource: ChainSource {
     /// after the last applied cursor, or reuse `start` if no event was applied.
     /// The stream ends after its first error. After
     /// [`ChainSourceError::MempoolCursorExpired`] or [`ChainSourceError::MempoolCursorInvalid`],
-    /// read a fresh snapshot and subscribe from its start instead.
+    /// read a fresh snapshot and subscribe from its start instead. Do the same when resuming
+    /// after a cursor keeps failing: Zinder reports an unrecognized event cursor as a
+    /// `Retryable` error.
     async fn mempool_event_envelopes(
         &self,
         start: MempoolEventStreamStart,

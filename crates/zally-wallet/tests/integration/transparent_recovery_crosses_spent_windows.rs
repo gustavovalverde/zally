@@ -23,18 +23,18 @@ use zally_core::{
     BlockHeight, CompactTransaction, CompactTransparentInput, CompactTransparentOutput,
     IdempotencyKey, Network, TransparentGapLimit, TxId, Zatoshis,
 };
-use zally_keys::{Mnemonic, SeedMaterial, SeedSealing as _};
-use zally_storage::{Sqlite, SqliteOptions, WalletStorage as _};
-use zally_testkit::{InMemorySealing, MockChainSource, MockChainSourceHandle, TempWalletPath};
+use zally_keys::{Mnemonic, SeedMaterial};
+use zally_storage::WalletStorage as _;
+use zally_testkit::{MockChainSource, MockChainSourceHandle};
 use zally_wallet::{TransactionHistoryRequest, Wallet};
+use zcash_keys::keys::transparent::{IncomingViewingKey as _, NonHardenedChildIndex};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_transparent::address::{Script, TransparentAddress};
-use zcash_transparent::keys::{IncomingViewingKey as _, NonHardenedChildIndex};
 
 use super::reorg_fixtures::{
-    ChainWallet, FixtureError, regtest_with_nu7_from_height_one, sapling_trees_after,
-    shield_into_sapling, transaction_id_submitter,
+    ChainWallet, FixtureError, regtest_with_nu7_from_height_one, restored_chain_wallet,
+    sapling_trees_after, shield_into_sapling, transaction_id_submitter,
 };
 
 /// The BIP 39 test-vector phrase, so every run restores the same seed.
@@ -190,7 +190,7 @@ async fn recover(layout: RecoveryLayout) -> Result<Recovery, FixtureError> {
         external: layout.gap,
         ..TransparentGapLimit::DEFAULT
     };
-    let base = restore(network, seed, gap_limit, chain, chain_handle).await?;
+    let base = restored_chain_wallet(seed, 1, gap_limit, chain).await?;
 
     let probe = external_scripts(network, &base.seed, WINDOW_PROBE_COUNT)?;
     let restored_window = known_prefix(&base, &probe).await?;
@@ -237,44 +237,6 @@ async fn recover(layout: RecoveryLayout) -> Result<Recovery, FixtureError> {
         highest_known_index_after_scan,
         refresh_receiver_counts,
         outstanding_tx_id,
-    })
-}
-
-/// Restores a wallet from `seed` at birthday 1, the way an operator recovers a lost store.
-async fn restore(
-    network: Network,
-    seed: SeedMaterial,
-    gap_limit: TransparentGapLimit,
-    chain: Arc<MockChainSource>,
-    chain_handle: MockChainSourceHandle,
-) -> Result<ChainWallet, FixtureError> {
-    let temp = TempWalletPath::create()?;
-    let (spend_bytes, output_bytes) = wagyu_zcash_parameters::load_sapling_parameters();
-    let spend_path = temp.dir().join(zcash_proofs::SAPLING_SPEND_NAME);
-    let output_path = temp.dir().join(zcash_proofs::SAPLING_OUTPUT_NAME);
-    std::fs::write(&spend_path, spend_bytes)?;
-    std::fs::write(&output_path, output_bytes)?;
-    let mut storage_options = SqliteOptions::for_network(network, temp.db_path())
-        .with_sapling_proving_parameters(spend_path, output_path);
-    storage_options.gap_limit = gap_limit;
-    let storage = Sqlite::new(storage_options);
-    let sealing = InMemorySealing::new();
-    sealing
-        .seal_seed(&seed)
-        .await
-        .map_err(|_| FixtureError::Fixture("sealing the restored seed"))?;
-    let (wallet, account_id) = Wallet::builder(network, sealing, storage.clone())
-        .open_or_create_account(chain.as_ref(), BlockHeight::from(1))
-        .await?;
-    Ok(ChainWallet {
-        temp,
-        wallet,
-        storage,
-        account_id,
-        chain,
-        chain_handle,
-        network,
-        seed,
     })
 }
 
@@ -512,7 +474,7 @@ async fn assert_recovers_outstanding_output(layout: RecoveryLayout) -> Result<()
     let shielding = Transaction::read(raw.as_slice(), BranchId::Nu7)?;
     let spent: Vec<[u8; 32]> = shielding.transparent_bundle().map_or_default(|bundle| {
         bundle
-            .vin
+            .vin()
             .iter()
             .map(|input| *input.prevout().hash())
             .collect()

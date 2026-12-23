@@ -87,20 +87,19 @@ pub struct ScanResult {
     pub block_count: u64,
 }
 
-/// Wallet note-commitment tree roots at the latest retained checkpoint.
+/// Wallet note-commitment tree roots at one scanned block.
 ///
-/// Each field is `None` when the wallet holds no retained checkpoint (nothing scanned yet).
-/// Compare these against the chain's tree-state root at the checkpoint height to detect
+/// Compare these against the chain's tree-state roots at the same height to detect
 /// commitment-tree corruption, which surfaces downstream as shielded proofs the network
 /// rejects.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct CommitmentTreeRoots {
-    /// Sapling note-commitment tree root, little-endian, or `None` if no checkpoint exists.
+    /// Sapling note-commitment tree root, little-endian, or `None` if the wallet has none to report.
     pub sapling: Option<[u8; 32]>,
-    /// Orchard note-commitment tree root, little-endian, or `None` if no checkpoint exists.
+    /// Orchard note-commitment tree root, little-endian, or `None` if the wallet has none to report.
     pub orchard: Option<[u8; 32]>,
-    /// Ironwood note-commitment tree root, little-endian, or `None` if no checkpoint exists.
+    /// Ironwood note-commitment tree root, little-endian, or `None` if the wallet has none to report.
     pub ironwood: Option<[u8; 32]>,
 }
 
@@ -843,9 +842,11 @@ pub trait WalletStorage: Send + Sync + 'static {
     ///
     /// For accounts with a P2PKH key, SQLite selects an unexposed index in the configured
     /// external window that can derive every requested receiver. The window advances
-    /// with observed use. [`Self::derive_next_address`] omits transparent receivers.
+    /// once a payment to an address issued after the last settled one has 100 confirmations.
+    /// [`Self::derive_next_address`] omits transparent receivers.
     ///
-    /// `not_retryable` on gap-limit exhaustion or unknown account; `retryable` on transient I/O.
+    /// `not_retryable` on gap-limit exhaustion ([`StorageError::TransparentGapLimitReached`]) or
+    /// unknown account; `retryable` on transient I/O.
     async fn derive_next_address_with_transparent(
         &self,
         account_id: AccountId,
@@ -1051,16 +1052,38 @@ pub trait WalletStorage: Send + Sync + 'static {
     /// Returns the height the wallet has been fully scanned to, or `None` for a fresh wallet.
     async fn fully_scanned_height(&self) -> Result<Option<BlockHeight>, StorageError>;
 
-    /// Computes the wallet's Sapling, Orchard, and Ironwood note-commitment tree roots at the latest
-    /// retained checkpoint.
-    ///
-    /// Wraps `WalletCommitmentTrees::with_{sapling,orchard,ironwood}_tree_mut` plus
-    /// `ShardTree::root_at_checkpoint_depth(Some(0))`. Anchoring at the checkpoint truncates
-    /// each root to the scanned leaves, so backfilled subtree roots that commit leaves beyond
-    /// the scan frontier do not contribute. After the wallet scans up to height `H`, these
-    /// roots equal the chain's tree-state root at `H` if and only if the wallet assembled the
-    /// tree correctly; a mismatch means a corrupt tree and a bad spend anchor.
+    /// Computes the wallet's Sapling, Orchard, and Ironwood note-commitment tree roots at the
+    /// highest scanned block, or at the birthday tree state when no block is scanned.
     async fn commitment_tree_roots(&self) -> Result<CommitmentTreeRoots, StorageError>;
+
+    /// Computes the wallet's note-commitment tree roots at the scanned block at `height`.
+    ///
+    /// Each root covers only the leaves up to that block, so later leaves and backfilled
+    /// subtree roots do not contribute. The roots equal the chain's tree-state roots at
+    /// `height` if and only if the wallet assembled the tree correctly; a mismatch means a
+    /// corrupt tree and a bad spend anchor.
+    ///
+    /// A pool is `None` when its tree is empty at `height`, or when the tree no longer
+    /// separates the leaves of that block from later ones. The second case happens when a
+    /// scan meets a range scanned earlier: the tree checked the joined nodes against each
+    /// other as it merged them. Every pool is `None` when `height` is not scanned.
+    ///
+    /// The default implementation answers only for the highest scanned block, from
+    /// [`Self::commitment_tree_roots`]. Below that block every pool is `None`, so the wallet
+    /// cannot compare a range scanned under the tip with the chain. Implement it to check
+    /// those ranges too.
+    async fn commitment_tree_roots_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<CommitmentTreeRoots, StorageError> {
+        let highest_roots = self.commitment_tree_roots().await?;
+        // Read last: a scan that advanced in between must not pass off later roots as `height`'s.
+        if self.find_highest_scanned_height().await? == Some(height) {
+            Ok(highest_roots)
+        } else {
+            Ok(CommitmentTreeRoots::default())
+        }
+    }
 
     /// Decodes source-neutral tree-state frontiers and returns their exact final roots.
     ///

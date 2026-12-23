@@ -5,7 +5,7 @@
 | Status | Accepted on 2026-12-14, revised on 2026-12-14 |
 | Product | Zally |
 | Domain | Key custody, account identity, spend authority |
-| Related | [ADR-0005 Wallet sync via canonical scan-range orchestration](0005-wallet-sync-resume-anchor-cadence.md); [ADR-0006 librustzcash NU7 dependency cohort](0006-librustzcash-ironwood-version-floor.md); [Public interfaces](../architecture/public-interfaces.md) CORE-9, KEYS-5, PCZT-11 |
+| Related | [ADR-0005 Wallet sync via canonical scan-range orchestration](0005-wallet-sync-resume-anchor-cadence.md); [ADR-0006 librustzcash dependency cohort](0006-librustzcash-ironwood-version-floor.md); [Public interfaces](../architecture/public-interfaces.md) CORE-9, KEYS-5, PCZT-11 |
 
 ## Context
 

@@ -66,7 +66,7 @@ const FIXTURE_RANGE_END: u32 = 4_009_999;
 
 /// Wallet migrations the rc.4 fixture already applied, and the count after upgrading.
 const RC4_MIGRATION_COUNT: i64 = 57;
-const CURRENT_MIGRATION_COUNT: i64 = 75;
+const CURRENT_MIGRATION_COUNT: i64 = 88;
 
 /// `zcash_client_sqlite`'s `fix_bad_ironwood_change_flagging` migration id.
 const FIX_BAD_IRONWOOD_CHANGE_FLAGGING: uuid::Uuid =

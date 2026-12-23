@@ -23,8 +23,8 @@ mod sapling_proving_parameters;
 mod scan_artifact;
 
 use zally_core::{
-    AccountId, BlockHeight, CompactBlockArtifact, Network, OutPoint, TreeStateArtifact, TxId,
-    Zatoshis,
+    AccountId, BlockHash, BlockHeight, CompactBlockArtifact, Network, OutPoint, TreeStateArtifact,
+    TxId, Zatoshis,
 };
 use zally_keys::{Mnemonic, SeedMaterial};
 use zally_storage::{
@@ -39,6 +39,10 @@ use zcash_transparent::address::Script;
 const ANCHOR_HEIGHT: u32 = 4_009_899;
 const SCAN_START: u32 = 4_009_900;
 const SCAN_END: u32 = 4_009_997;
+/// The first block above a fixture tree state, so a scan can resume there.
+const RESCAN_START: u32 = 4_009_950;
+const FIXTURE_END: u32 = 4_009_999;
+const POST_EXPIRY_HEIGHT: u32 = SCAN_END + 100;
 const TRANSPARENT_MINED_HEIGHT: u32 = ANCHOR_HEIGHT - 1;
 
 /// A Testnet wallet scanned through [`SCAN_END`], with one transparent receiver and the
@@ -77,7 +81,14 @@ impl ShieldingWallet {
             .transparent()
             .copied()
             .ok_or(TestError::TransparentReceiverMissing)?;
-        let script_pub_key_bytes = Script::from(transparent.script()).0.0;
+        let script_pub_key_bytes = Script::from(
+            transparent
+                .legacy()
+                .ok_or(TestError::TransparentReceiverMissing)?
+                .script(),
+        )
+        .0
+        .0;
 
         storage
             .update_chain_tip(BlockHeight::from(SCAN_END))
@@ -131,6 +142,38 @@ impl ShieldingWallet {
                 ),
             )
             .await?)
+    }
+
+    /// Scans the chain on to [`POST_EXPIRY_HEIGHT`], past the expiry of a transaction built at
+    /// [`SCAN_END`]. The blocks above the fixture are empty.
+    async fn scan_past_expiry(&self) -> Result<(), TestError> {
+        let mut blocks = load_blocks(u64::from(RESCAN_START), u64::from(FIXTURE_END))?;
+        for height in FIXTURE_END + 1..=POST_EXPIRY_HEIGHT {
+            let parent = blocks
+                .last()
+                .ok_or_else(|| TestError::fixture("the fixture has blocks to extend"))?;
+            let mut hash_bytes = [0x5a; 32];
+            hash_bytes[..4].copy_from_slice(&height.to_le_bytes());
+            blocks.push(CompactBlockArtifact {
+                height: BlockHeight::from(height),
+                block_hash: BlockHash::from_bytes(hash_bytes),
+                previous_block_hash: parent.block_hash,
+                block_time_seconds: parent.block_time_seconds + 75,
+                transactions: Vec::new(),
+                chain_metadata: parent.chain_metadata,
+            });
+        }
+        self.storage
+            .update_chain_tip(BlockHeight::from(POST_EXPIRY_HEIGHT))
+            .await?;
+        self.storage
+            .scan_blocks(ScanRequest::new(
+                blocks,
+                BlockHeight::from(RESCAN_START),
+                chain_state_at(RESCAN_START - 1)?,
+            ))
+            .await?;
+        Ok(())
     }
 
     async fn shield(&self) -> Result<Vec<OutPoint>, StorageError> {
@@ -244,10 +287,7 @@ async fn an_output_spent_by_an_unexpired_shielding_keeps_its_spend() -> Result<(
         "an output an unexpired shielding spends is left to its spend record"
     );
 
-    wallet
-        .storage
-        .update_chain_tip(BlockHeight::from(SCAN_END + 100))
-        .await?;
+    wallet.scan_past_expiry().await?;
     let after_expiry = wallet.record_unspent_set(Vec::new()).await?;
     assert_eq!(after_expiry.retired_outpoints, vec![outpoint]);
     assert!(

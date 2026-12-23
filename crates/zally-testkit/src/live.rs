@@ -10,7 +10,10 @@ use std::sync::Once;
 
 use zally_chain::BlockId;
 use zally_core::{BlockHash, BlockHeight, Network};
-use zcash_protocol::local_consensus::LocalNetwork;
+use zcash_protocol::{
+    consensus::{BlockHeight as ConsensusBlockHeight, NetworkUpgrade},
+    local_consensus::LocalNetwork,
+};
 
 /// Reason string for `#[ignore]` on live tests across Zally crates.
 pub const LIVE_TEST_IGNORE_REASON: &str = "live test; see CLAUDE.md §Live Node Tests";
@@ -133,44 +136,40 @@ pub fn require_trusted_network() -> Result<Network, LiveTestError> {
 }
 
 fn parse_regtest_activations(raw: &str) -> Result<Network, LiveTestError> {
-    let mut local = LocalNetwork {
-        overwinter: None,
-        sapling: None,
-        blossom: None,
-        heartwood: None,
-        canopy: None,
-        nu5: None,
-        nu6: None,
-        nu6_1: None,
-        nu6_2: None,
-        nu6_3: None,
-        nu7: None,
+    let invalid = |pair: &str| LiveTestError::InvalidEnv {
+        var: REGTEST_ACTIVATIONS_ENV,
+        raw: pair.to_owned(),
     };
+    let mut steps: Vec<(u8, NetworkUpgrade, ConsensusBlockHeight)> = Vec::new();
     for pair in raw.split(',').map(str::trim) {
-        let invalid = || LiveTestError::InvalidEnv {
-            var: REGTEST_ACTIVATIONS_ENV,
-            raw: pair.to_owned(),
+        let (upgrade, height) = pair.split_once('=').ok_or_else(|| invalid(pair))?;
+        let (rank, upgrade) = match upgrade.trim() {
+            "overwinter" => (0, NetworkUpgrade::Overwinter),
+            "sapling" => (1, NetworkUpgrade::Sapling),
+            "blossom" => (2, NetworkUpgrade::Blossom),
+            "heartwood" => (3, NetworkUpgrade::Heartwood),
+            "canopy" => (4, NetworkUpgrade::Canopy),
+            "nu5" => (5, NetworkUpgrade::Nu5),
+            "nu6" => (6, NetworkUpgrade::Nu6),
+            "nu6_1" => (7, NetworkUpgrade::Nu6_1),
+            "nu6_2" => (8, NetworkUpgrade::Nu6_2),
+            "nu6_3" => (9, NetworkUpgrade::Nu6_3),
+            "nu7" => (10, NetworkUpgrade::Nu7),
+            "nu8" => (11, NetworkUpgrade::Nu8),
+            _ => return Err(invalid(pair)),
         };
-        let (upgrade, height) = pair.split_once('=').ok_or_else(invalid)?;
-        let slot = match upgrade.trim() {
-            "overwinter" => &mut local.overwinter,
-            "sapling" => &mut local.sapling,
-            "blossom" => &mut local.blossom,
-            "heartwood" => &mut local.heartwood,
-            "canopy" => &mut local.canopy,
-            "nu5" => &mut local.nu5,
-            "nu6" => &mut local.nu6,
-            "nu6_1" => &mut local.nu6_1,
-            "nu6_2" => &mut local.nu6_2,
-            "nu6_3" => &mut local.nu6_3,
-            "nu7" => &mut local.nu7,
-            _ => return Err(invalid()),
-        };
-        let height: u32 = height.trim().parse().map_err(|_| invalid())?;
-        if slot.replace(height.into()).is_some() {
-            return Err(invalid());
+        if steps.iter().any(|(_, seen, _)| *seen == upgrade) {
+            return Err(invalid(pair));
         }
+        let height: u32 = height.trim().parse().map_err(|_| invalid(pair))?;
+        steps.push((rank, upgrade, ConsensusBlockHeight::from_u32(height)));
     }
+    steps.sort_by_key(|(rank, _, _)| *rank);
+    let ordered: Vec<(NetworkUpgrade, ConsensusBlockHeight)> = steps
+        .into_iter()
+        .map(|(_, upgrade, height)| (upgrade, height))
+        .collect();
+    let local = LocalNetwork::new(&ordered).map_err(|_| invalid(raw))?;
     Ok(Network::Regtest(local))
 }
 

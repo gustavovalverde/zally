@@ -144,9 +144,14 @@ impl ReboundRecipients {
     /// Writes the rebound encodings through the Updater role, touching only bundles that name
     /// the account.
     fn apply(self, pczt: pczt::Pczt, proposal: Vec<u8>) -> Result<pczt::Pczt, StorageError> {
-        let mut updater = Updater::new(pczt).update_global_with(|mut global| {
-            global.set_proprietary(PROPOSAL_ACCOUNT_KEY.to_owned(), proposal);
-        });
+        let mut updater = Updater::new(pczt)
+            .map_err(|err| StorageError::SqliteFailed {
+                reason: format!("pczt updater initialization failed: {err:?}"),
+                posture: FailurePosture::NotRetryable,
+            })?
+            .update_global_with(|mut global| {
+                global.set_proprietary(PROPOSAL_ACCOUNT_KEY.to_owned(), proposal);
+            });
         if !self.sapling.is_empty() {
             updater = updater
                 .update_sapling_with(|mut bundle| {
@@ -271,12 +276,12 @@ mod tests {
 
     use pczt::roles::{creator::Creator, io_finalizer::IoFinalizer};
     use rand::{SeedableRng, rngs::StdRng};
+    use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
     use zcash_primitives::transaction::builder::{BuildConfig, Builder, BundlePadding};
     use zcash_primitives::transaction::fees::zip317;
     use zcash_protocol::{consensus::BlockHeight, memo::MemoBytes, value::Zatoshis};
     use zcash_transparent::address::TransparentAddress;
     use zcash_transparent::bundle::{OutPoint, TxOut};
-    use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
 
     use super::super::PCZT_LOCK_OWNER_PROPRIETARY_KEY as OWNER_KEY;
     use super::*;
@@ -335,6 +340,7 @@ mod tests {
         .build()
         .map_err(fixture_failed)?;
         Ok(Updater::new(created)
+            .map_err(fixture_failed)?
             .update_global_with(|mut global| {
                 for (key, encoded) in proprietary {
                     global.set_proprietary((*key).to_owned(), encoded.clone());
@@ -352,6 +358,7 @@ mod tests {
         let (finalized, positions) = finalized_payments()?;
         let proposal = proposal_bytes(from_account)?;
         let mut tagged = Updater::new(finalized)
+            .map_err(fixture_failed)?
             .update_global_with(|mut global| {
                 global.set_proprietary(PROPOSAL_ACCOUNT_KEY.to_owned(), proposal);
                 global.set_proprietary(OWNER_KEY.to_owned(), vec![0x42; 32]);
@@ -373,8 +380,14 @@ mod tests {
             zip32::AccountId::ZERO,
         )
         .map_err(fixture_failed)?;
-        let coin_key = account_key
-            .transparent()
+        let (Some(transparent_key), Some(sapling_key), Some(orchard_key)) = (
+            account_key.transparent(),
+            account_key.sapling(),
+            account_key.orchard(),
+        ) else {
+            return Err(fixture_failed("the test account has every key"));
+        };
+        let coin_key = transparent_key
             .to_account_pubkey()
             .derive_address_pubkey(TransparentKeyScope::EXTERNAL, NonHardenedChildIndex::ZERO)
             .map_err(fixture_failed)?;
@@ -402,7 +415,7 @@ mod tests {
         builder
             .add_sapling_output::<Infallible>(
                 None,
-                account_key.sapling().default_address().1,
+                sapling_key.default_address().1,
                 PAYMENT,
                 MemoBytes::empty(),
             )
@@ -410,7 +423,7 @@ mod tests {
         builder
             .add_orchard_output::<Infallible>(
                 None,
-                orchard::keys::FullViewingKey::from(account_key.orchard())
+                orchard::keys::FullViewingKey::from(orchard_key)
                     .address_at(0_u32, zip32::Scope::Internal),
                 PAYMENT,
                 MemoBytes::empty(),
@@ -427,8 +440,7 @@ mod tests {
                 "a shielded payment is not shuffled behind a dummy output",
             ));
         };
-        let created = Creator::build_from_parts(built.pczt_parts)
-            .ok_or_else(|| fixture_failed("the builder parts do not form a PCZT"))?;
+        let created = Creator::build_from_parts(built.pczt_parts).map_err(fixture_failed)?;
         let finalized = IoFinalizer::new(created)
             .finalize_io(StdRng::from_seed([2; 32]))
             .map_err(fixture_failed)?;
@@ -455,7 +467,7 @@ mod tests {
             (OUTPUT_RECIPIENT_KEY.to_owned(), recipient),
             (UNRELATED_OUTPUT_KEY.to_owned(), vec![0x24; 8]),
         ];
-        let updater = Updater::new(pczt);
+        let updater = Updater::new(pczt).map_err(fixture_failed)?;
         Ok(match payment {
             Payment::TransparentExternal | Payment::TransparentChange => updater
                 .update_transparent_with(|mut bundle| {

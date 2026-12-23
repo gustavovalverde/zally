@@ -1,117 +1,26 @@
-//! Pre-check of proposals against the ZIP 218 per-block limits on shielded components.
-//!
-//! Once NU7 is active, ZIP 218 bounds the Orchard actions, the Ironwood actions, and the Sapling
-//! spends and outputs of a block, and their total. Zebra 7 rejects a transaction that alone
-//! exceeds a bound at mempool admission, but `zcash_client_backend` 0.25 proposes and builds one
-//! without complaint. This check is temporary: delete it once `zcash_client_backend` ships its own
-//! guard (`Proposal::check_shielded_limits` on librustzcash branch
-//! `michal/zip-218-shielded-limits`), and classify that guard's
-//! `ProposalError::ShieldedLimitExceeded` as [`ProposalRejectionKind::ShieldedLimitExceeded`].
+//! ZIP 218's per-block limits on shielded components, as librustzcash reports them.
 
-use zcash_client_backend::proposal::{Proposal, Step};
-use zcash_primitives::transaction::builder::BundlePadding;
-use zcash_primitives::transaction::components::orchard::bundle_version_for_branch;
-use zcash_protocol::PoolType;
-use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters};
+use zcash_protocol::zip218::{ShieldedLimit, ShieldedLimitExceeded};
 
-use crate::error::StorageError;
 use crate::proposal_rejection_kind::{ProposalRejectionKind, ShieldedBlockLimit};
 
-const ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT: usize = 330;
-const SAPLING_BLOCK_IO_LIMIT: usize = 300;
-const GLOBAL_SHIELDED_BUDGET: usize = 330;
-
-/// Rejects a proposal with a step whose transaction would exceed a ZIP 218 limit.
+/// Names the ZIP 218 limit a proposal exceeds.
 ///
-/// The limits bind only where NU7 is active at the proposal's target height. Each step is
-/// counted as the transaction builder builds it: the Sapling bundle padded to two outputs, the
-/// Orchard bundle with the default padding Zally builds with, and the Ironwood bundle with the
-/// padding the step directs.
-pub(crate) fn check_zip218_limits<P: Parameters, FeeRuleT, NoteRef>(
-    params: &P,
-    proposal: &Proposal<FeeRuleT, NoteRef>,
-) -> Result<(), StorageError> {
-    let target_height = BlockHeight::from(proposal.min_target_height());
-    if !params.is_nu_active(NetworkUpgrade::Nu7, target_height) {
-        return Ok(());
-    }
-    let branch_id = BranchId::for_height(params, target_height);
-    for (step_index, step) in proposal.steps().iter().enumerate() {
-        let counts = ShieldedComponentCounts::of(step, branch_id).map_err(|reason| {
-            StorageError::ProposalRejected {
-                kind: ProposalRejectionKind::Other,
-                reason: format!("proposal step {step_index} cannot form a bundle: {reason}"),
-            }
-        })?;
-        if let Some((limit, component_count, maximum)) = counts.first_exceeded() {
-            return Err(StorageError::ProposalRejected {
-                kind: ProposalRejectionKind::ShieldedLimitExceeded {
-                    limit,
-                    component_count,
-                },
-                reason: format!(
-                    "proposal step {step_index} has {component_count} {limit}, more than the \
-                     {maximum} ZIP 218 allows in a block once NU7 is active"
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// The shielded components of one step's transaction, as ZIP 218 counts them.
-struct ShieldedComponentCounts {
-    orchard_actions: usize,
-    ironwood_actions: usize,
-    sapling_spends_and_outputs: usize,
-}
-
-impl ShieldedComponentCounts {
-    fn of<NoteRef>(step: &Step<NoteRef>, branch_id: BranchId) -> Result<Self, &'static str> {
-        let sapling_bundle = sapling::builder::BundleType::DEFAULT;
-        let sapling_spends = step.input_count_in_pool(PoolType::SAPLING);
-        let sapling_outputs = step.output_count_in_pool(PoolType::SAPLING)
-            + step.change_count_in_pool(PoolType::SAPLING);
-        let orchard_version = bundle_version_for_branch(branch_id, orchard::ValuePool::Orchard)
-            .ok_or("the Orchard pool does not exist at the target height")?;
-        let ironwood_version = bundle_version_for_branch(branch_id, orchard::ValuePool::Ironwood)
-            .ok_or("the Ironwood pool does not exist at the target height")?;
-        Ok(Self {
-            orchard_actions: step.orchard_action_count(BundlePadding::DEFAULT, orchard_version)?,
-            ironwood_actions: step
-                .ironwood_action_count(step.ironwood_bundle_padding(), ironwood_version)?,
-            sapling_spends_and_outputs: sapling_bundle.num_spends(sapling_spends)?
-                + sapling_bundle.num_outputs(sapling_spends, sapling_outputs)?,
-        })
-    }
-
-    /// Returns the first exceeded limit, in ZIP 218's order, with the count and its maximum.
-    fn first_exceeded(&self) -> Option<(ShieldedBlockLimit, usize, usize)> {
-        let total = self.orchard_actions + self.ironwood_actions + self.sapling_spends_and_outputs;
-        [
-            (
-                ShieldedBlockLimit::OrchardActions,
-                self.orchard_actions,
-                ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
-            ),
-            (
-                ShieldedBlockLimit::IronwoodActions,
-                self.ironwood_actions,
-                ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
-            ),
-            (
-                ShieldedBlockLimit::SaplingSpendsAndOutputs,
-                self.sapling_spends_and_outputs,
-                SAPLING_BLOCK_IO_LIMIT,
-            ),
-            (
-                ShieldedBlockLimit::AllShieldedPools,
-                total,
-                GLOBAL_SHIELDED_BUDGET,
-            ),
-        ]
-        .into_iter()
-        .find(|(_, count, maximum)| count > maximum)
+/// Every upstream proposal and build function checks the limits, with bundle padding counted.
+pub(crate) fn shielded_limit_rejection_kind(
+    exceeded: &ShieldedLimitExceeded,
+) -> ProposalRejectionKind {
+    let limit = match exceeded.limit() {
+        ShieldedLimit::OrchardActions => ShieldedBlockLimit::OrchardActions,
+        ShieldedLimit::IronwoodActions => ShieldedBlockLimit::IronwoodActions,
+        ShieldedLimit::SaplingSpendsAndOutputs => ShieldedBlockLimit::SaplingSpendsAndOutputs,
+        ShieldedLimit::GlobalShieldedBudget => ShieldedBlockLimit::AllShieldedPools,
+        // Zally builds no JoinSplits.
+        ShieldedLimit::SproutJoinSplits => return ProposalRejectionKind::Other,
+    };
+    ProposalRejectionKind::ShieldedLimitExceeded {
+        limit,
+        component_count: exceeded.limit().count(&exceeded.counts()),
     }
 }
 
@@ -130,13 +39,13 @@ mod tests {
     use zcash_client_backend::proposal::{Proposal, ShieldedInputs};
     use zcash_client_backend::wallet::{Note, ReceivedNote};
     use zcash_client_backend::zip321::TransactionRequest;
-    use zcash_protocol::consensus::BlockHeight;
+    use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade};
     use zcash_protocol::local_consensus::LocalNetwork;
     use zcash_protocol::value::Zatoshis;
 
-    use super::check_zip218_limits;
+    use super::*;
     use crate::error::StorageError;
-    use crate::proposal_rejection_kind::{ProposalRejectionKind, ShieldedBlockLimit};
+    use crate::sqlite::classify_proposal_build_error;
 
     const NU7_ACTIVATION_HEIGHT: u32 = 50;
     const NOTE_ZAT: u64 = 10_000;
@@ -149,20 +58,14 @@ mod tests {
     }
 
     fn regtest_with_nu7_at_fifty() -> LocalNetwork {
-        let height_one = Some(BlockHeight::from_u32(1));
-        LocalNetwork {
-            overwinter: height_one,
-            sapling: height_one,
-            blossom: height_one,
-            heartwood: height_one,
-            canopy: height_one,
-            nu5: height_one,
-            nu6: height_one,
-            nu6_1: height_one,
-            nu6_2: height_one,
-            nu6_3: height_one,
-            nu7: Some(BlockHeight::from_u32(NU7_ACTIVATION_HEIGHT)),
-        }
+        LocalNetwork::new(&[
+            (NetworkUpgrade::Nu6_3, BlockHeight::from_u32(1)),
+            (
+                NetworkUpgrade::Nu7,
+                BlockHeight::from_u32(NU7_ACTIVATION_HEIGHT),
+            ),
+        ])
+        .expect("the Nu7 regtest activation table is ordered")
     }
 
     fn note(pool: NotePool) -> Note {
@@ -262,10 +165,9 @@ mod tests {
     }
 
     fn check_after_nu7(spends: &[(NotePool, usize)]) -> Result<(), StorageError> {
-        check_zip218_limits(
-            &regtest_with_nu7_at_fifty(),
-            &proposal_spending(spends, NU7_ACTIVATION_HEIGHT + 10),
-        )
+        proposal_spending(spends, NU7_ACTIVATION_HEIGHT + 10)
+            .check_shielded_action_limits(&regtest_with_nu7_at_fifty())
+            .map_err(|err| classify_proposal_build_error(&err))
     }
 
     fn exceeded(checked: &Result<(), StorageError>) -> Option<(ShieldedBlockLimit, usize)> {
@@ -329,11 +231,9 @@ mod tests {
     #[test]
     fn limits_do_not_bind_before_nu7() {
         assert!(
-            check_zip218_limits(
-                &regtest_with_nu7_at_fifty(),
-                &proposal_spending(&[(NotePool::Orchard, 330)], NU7_ACTIVATION_HEIGHT - 1),
-            )
-            .is_ok()
+            proposal_spending(&[(NotePool::Orchard, 330)], NU7_ACTIVATION_HEIGHT - 1)
+                .check_shielded_action_limits(&regtest_with_nu7_at_fifty())
+                .is_ok()
         );
     }
 
