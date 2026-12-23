@@ -15,17 +15,17 @@ The default validation gate (`cargo nextest run --profile=ci`) only runs in-proc
 
 ## Native wallet lifecycle conformance
 
-Zally reads the native `ChainIndex` gRPC service through `zinder-client` 0.42.0.
-Use Rust 1.100 or later and a server at native contract revision 20 or later.
+Zally reads the native `ChainIndex` and `WalletIndex` gRPC services through
+`zinder-client` 1.0.0-beta.1. Use Rust 1.100 or later and a server that runs
+Zinder 1.0.0-beta.1 or later. Zally refuses a Zinder 0.x server with
+`CapabilitiesUnavailable`, because Zinder 1.0 renamed several of the capabilities that sync needs.
 Hosts that connect with `ZinderChainSource::connect_remote` supply the endpoint
-and network. The endpoint must serve native `WalletQuery`. The Zcash Foundation
-does not host a native `WalletQuery` endpoint, and its [public Zinder
-hosts](https://github.com/ZcashFoundation/zinder/blob/v0.42.0/docs/reference/public-endpoints.md)
-serve only the lightwalletd protocol, which Zally does not use. Run your own
-Zinder deployment with the `wallet` preset or use another operator's native
-endpoint. Hosts that pass their own
+and network. Use a Zcash Foundation [native
+address](https://github.com/ZcashFoundation/zinder/blob/v1.0.0-beta.1/docs/reference/public-endpoints.md#native-api-addresses),
+your own Zinder deployment with the `wallet` preset, or another operator's
+native endpoint. A lightwalletd address serves a protocol that Zally does not use. Hosts that pass their own
 `ChainIndex` handle to `from_chain_index` on the chain source or submitter must
-pin `zinder-client = "=0.42.0"` to match the adapter.
+pin `zinder-client = "=1.0.0-beta.1"` to match the adapter.
 
 Run the funded conformance test only against a disposable Regtest node. It spends
 one mature coinbase derived from the harness's public test seed `[0x42; 32]`
@@ -105,12 +105,11 @@ The repo defines two nextest profiles:
 ## Regtest (recommended for local iteration)
 
 1. Bring up or reuse a Zebra regtest node. The local Z3 stack exposes JSON-RPC on `127.0.0.1:29232`.
-2. Bring up or reuse a `zinder-ingest` + `zinder-query` pair for that node. See [Bringing up a Regtest Zinder chain source](#bringing-up-a-regtest-zinder-chain-source).
+2. Bring up or reuse a Zinder server for that node. See [Bringing up a Regtest Zinder chain source](#bringing-up-a-regtest-zinder-chain-source).
 3. Verify readiness:
 
    ```sh
-   curl -sS --fail http://127.0.0.1:9105/readyz
-   curl -sS --fail http://127.0.0.1:9106/readyz
+   curl -sS --fail http://127.0.0.1:9108/readyz
    ```
 
 4. Run:
@@ -124,15 +123,14 @@ The repo defines two nextest profiles:
 
 ## Public Testnet
 
-The probe needs a native `WalletQuery` Testnet endpoint. To run your own node
-and indexer, follow the [Zinder Testnet deployment
-guide](https://github.com/ZcashFoundation/zinder/blob/v0.42.0/docs/runbooks/deploying.md#quickstart-with-docker-compose).
-Wait for the native query reader to become ready. Its native address is
-`http://127.0.0.1:19102` in the Compose quickstart. To use another operator's
-endpoint, use its native `WalletQuery` address instead.
+The probe reads the Zcash Foundation's public native Testnet server. To run your
+own node and indexer instead, follow the [Zinder Testnet deployment
+guide](https://github.com/ZcashFoundation/zinder/blob/v1.0.0-beta.1/docs/runbooks/deploying.md#testnet-docker-compose-quickstart).
+Wait for the native query reader to become ready, then use
+`http://127.0.0.1:19102` as the endpoint.
 
 ```sh
-export ZINDER_ENDPOINT=http://127.0.0.1:19102
+export ZINDER_ENDPOINT=https://testnet.wallet.zfnd.org
 export ZALLY_NETWORK=testnet
 cargo run --locked -p zally-wallet --features zinder --example live-zinder-probe
 ```
@@ -150,8 +148,8 @@ ZALLY_TEST_LIVE=1 cargo nextest run --locked -p zally-chain --features zinder \
 The hosted compatibility workflow runs these two reads in its optional
 `Public Testnet reads` job. The job reads the endpoint from the repository
 Actions variable `ZINDER_TESTNET_ENDPOINT`, which must name a public native
-`WalletQuery` Testnet endpoint that accepts requests without credentials, such
-as `https://testnet-wallet.example.com:443`. Actions variables are not secrets,
+Testnet endpoint that accepts requests without credentials, such as
+`https://testnet.wallet.zfnd.org`. Actions variables are not secrets,
 and the endpoint can appear in workflow logs, so never put credentials in it.
 When the variable is unset or empty, the job is skipped and every other check
 still runs.
@@ -162,8 +160,8 @@ use the [Zspend Testnet walkthrough in Zpay](https://github.com/gustavovalverde/
 ## Mainnet (gated behind explicit acknowledgement)
 
 Mainnet runs require an extra acknowledgement environment variable on top of `ZALLY_TEST_LIVE=1`.
-Before running the command, export `ZINDER_ENDPOINT` with the native
-`WalletQuery` address of a Mainnet Zinder deployment.
+Before running the command, export `ZINDER_ENDPOINT` with the native address of
+a Mainnet Zinder deployment, such as `https://wallet.zfnd.org`.
 
 ```sh
 ZALLY_TEST_LIVE=1 \
@@ -227,11 +225,11 @@ and keeps the payment ledger. Complete setup with
 `wallet.scan_pending_birthday(&new_source).await?` before ordinary sync.
 
 Enable `zinder-history-proofs` on `zally-wallet` or `zally-chain`. The endpoint
-must advertise `chain.read.history_proof_v1`, `chain.read.tree_state_at_height_v2`,
+must advertise `chain.read.history_proof_v1`, `chain.read.tree_state_at_height_v1`,
 and `chain.read.visible_tip_pin_v1`. A Zinder reader advertises the history proof
 only when its canonical store was built with `storage.light_client_proofs`.
 
-Authenticated scans also require `chain.read.compact_block_range_v3` and
+Authenticated scans also require `chain.read.compact_block_range_v1` and
 `chain.read.compact_block_witnesses_v1`. The latter requires both
 `storage.full_blocks = true` and `storage.light_client_proofs = true` on
 RocksDB or PostgreSQL. Every range must start after Heartwood and end below
@@ -247,16 +245,16 @@ For account creation, the source also needs `chain.read.visible_tip_block_v1`.
 A `ChainIndex` reader can support account creation and the first queued scan
 without a wallet index or chain events.
 
-Setup checks `chain.read.compact_block_range_v2` and
-`chain.read.compact_block_ironwood_v2` before the wallet seals a seed.
+Setup checks `chain.read.compact_block_range_v1` and
+`chain.read.compact_block_ironwood_v1` before the wallet seals a seed.
 Both RocksDB and PostgreSQL can serve the proof and both scan boundaries.
 
 For `Wallet::sync` and `SyncDriver`, switch to a source that supports ordinary
 wallet sync. Zally's unanchored Zinder source also requires chain events and
-`wallet.address.transparent_unspent_outputs_v2`. A PostgreSQL reader serves
-only `ChainIndex`, so use a separate endpoint with `WalletIndex` for this
-step. With a RocksDB wallet endpoint that offers both services, keep an
-unanchored clone for sync.
+`wallet.address.transparent_unspent_outputs_v1`. A PostgreSQL `light-wallet`
+deployment serves only `ChainIndex`, so use a separate endpoint with
+`WalletIndex` for this step. With a `wallet` deployment that offers both
+services, keep an unanchored clone for sync.
 
 A fixed anchor cannot prove the live tip. Ordinary sync trusts the endpoint
 for subsequent tree states. Proofs do not certify transaction completeness
@@ -283,6 +281,12 @@ On Mainnet and Testnet, the proof is checked against the schedule bundled with
 `zinder-client`. On Regtest, it is checked against the activation heights in
 `Network::Regtest`, which the tests build from `ZALLY_TEST_REGTEST_ACTIVATIONS`.
 These heights must match the node's.
+
+The SDK also checks each proven header's difficulty target and proof of work.
+Zebra 8.0.1 mines Regtest blocks through `generate` without proof of work, so
+these tests fail there with `HistoryVerificationFailed`. Use a node that solves
+its Regtest blocks, or run the tests on Testnet with a settled block from an
+independent source as the anchor.
 
 The `zally-chain` test proves the tree state with the one-off read and with a
 source that has an anchor, and checks that both return the same state:
@@ -334,76 +338,34 @@ use a checkpoint you trust as the anchor.
 
 ## Bringing up a Regtest Zinder chain source
 
-Tests that exercise `ZinderChainSource` need a running `zinder-ingest` + `zinder-query` pair against the node above. The `live_zinder_source.rs` test target, the funded wallet proof, and the `live-zinder-probe` example all read `ZINDER_ENDPOINT` for the query process address.
+Tests that exercise `ZinderChainSource` need a Zinder server with the `wallet` preset against the node above. The `live_zinder_source.rs` test target, the funded wallet proof, and the `live-zinder-probe` example all read `ZINDER_ENDPOINT` for its native address.
 
-Pre-requisites:
+Prerequisites:
 
-- A Zebra node reachable on the host, with `enable_cookie_auth` (or basic-auth) on its JSON-RPC port.
-- A zinder workspace built locally so `zinder-ingest` and `zinder-query` can run.
-- The Zally workspace built with `--features zinder`.
+- A Zebra node reachable on the host, with basic authentication on its JSON-RPC port.
+- Docker on Linux. To run without Docker, install the [release binary](https://github.com/ZcashFoundation/zinder/blob/v1.0.0-beta.1/docs/runbooks/deploying-on-a-vm.md#run-the-release-binary-without-docker), pass the same variables, and add `--data-dir` with an empty directory.
 
 The `z3-regtest-zebra-1` container exposes regtest JSON-RPC on `127.0.0.1:29232` with `zebra:zebra` basic auth.
 
-A minimal `.tmp/regtest.toml` for `zinder-ingest`:
-
-```toml
-[network]
-name = "zcash-regtest"
-
-[node]
-source = "zebra-json-rpc"
-json_rpc_addr = "http://127.0.0.1:29232"
-
-[node.auth]
-method = "basic"
-username = "zebra"
-password = "zebra"
-
-[storage]
-path = ".tmp/regtest.zinder-store"
-```
-
-This configuration keeps Zinder's default 100-block reorg window, which is enough for a Regtest chain the test mines itself. The funded round trip therefore disables the wallet's minimum-window check (`WalletOptions::minimum_source_reorg_window_blocks`); a deployment runs Zinder with `reorg_window_blocks` of at least 1,000 instead (see [Bootstrap an operator wallet](bootstrap-operator-wallet.md)).
-
-Start the writer (`zinder-ingest tip-follow`):
+Start Zinder. One process supervises the writer, the wallet projector, and the native reader:
 
 ```sh
-rm -rf .tmp/regtest.zinder-store && mkdir -p .tmp/regtest.zinder-store
-cargo run --release -p zinder-ingest --bin zinder-ingest -- \
-  --config .tmp/regtest.toml \
-  --ops-listen-addr 127.0.0.1:9105 \
-  tip-follow
+docker run --rm --name zinder-regtest --network host \
+  -e ZINDER_NETWORK__NAME=zcash-regtest \
+  -e ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:29232 \
+  -e ZINDER_NODE__AUTH__METHOD=basic \
+  -e ZINDER_NODE__AUTH__USERNAME=zebra \
+  -e ZINDER_NODE__AUTH__PASSWORD=zebra \
+  -e ZINDER_STORAGE__FULL_BLOCKS=true \
+  -e ZINDER_STORAGE__LIGHT_CLIENT_PROOFS=true \
+  ghcr.io/zcashfoundation/zinder:v1.0.0-beta.1 serve --preset wallet
 ```
 
-Start the wallet projector in a separate terminal. It owns the wallet primary; port 9101 is
-its private control endpoint and is not a wallet API:
+The two storage settings let the endpoint serve [verified tree states](#verified-tree-states) and authenticated scans. They apply only to a new store. The store lives in the container and goes away when it stops, so each run indexes the chain from the start.
 
-```sh
-rm -rf .tmp/regtest.zinder-wallet .tmp/regtest.projector-canonical-secondary
-cargo run --release -p zinder-projector --bin zinder-projector -- \
-  --config .tmp/regtest.toml \
-  --canonical-path .tmp/regtest.zinder-store \
-  --canonical-secondary-path .tmp/regtest.projector-canonical-secondary \
-  --wallet-path .tmp/regtest.zinder-wallet \
-  --projector-control-listen-addr 127.0.0.1:9101 \
-  --ops-listen-addr 127.0.0.1:9104
-```
+Zinder keeps a 1,000-block reorg window by default, which is also the minimum the wallet requires (see [Bootstrap an operator wallet](bootstrap-operator-wallet.md)).
 
-Start the native reader (`zinder-query`) in another terminal:
-
-```sh
-rm -rf .tmp/regtest.query-canonical-secondary .tmp/regtest.query-wallet-secondary
-cargo run --release -p zinder-query --bin zinder-query -- \
-  --config .tmp/regtest.toml \
-  --canonical-primary-path .tmp/regtest.zinder-store \
-  --canonical-secondary-root .tmp/regtest.query-canonical-secondary \
-  --wallet-primary-path .tmp/regtest.zinder-wallet \
-  --wallet-secondary-root .tmp/regtest.query-wallet-secondary \
-  --ingest-control-addr http://127.0.0.1:9100 \
-  --listen-addr 127.0.0.1:9102 \
-  --ops-listen-addr 127.0.0.1:9106 \
-  --node-json-rpc-addr http://127.0.0.1:29232
-```
+Wait until `curl -sS --fail http://127.0.0.1:9108/readyz` succeeds.
 
 Verify Zally connects:
 
@@ -485,7 +447,7 @@ After mining, the second wallet retrieves the memo with
 and checks that the amount and fee match the quote. The test retries the batch before
 mining and the sweep after mining. Each retry must return the original transaction and fee.
 
-In addition to the funded test requirements above, the native `WalletQuery` endpoint must
+In addition to the funded test requirements above, the native endpoint must
 retain mined transaction bytes. Otherwise the memo lookup fails with
 `ChainSourceError::TransactionBytesUnavailable`. Each run spends one mature coinbase of the
 public test seed and mines 130 blocks.
@@ -505,15 +467,14 @@ ZALLY_TEST_LIVE=1 \
 
 ### Port allocation
 
-| Network | Zebra RPC | ingest control | projector control | ingest ops | query gRPC | query ops |
-|---------|-----------|----------------|-------------------|------------|------------|-----------|
-| regtest | 29232     | 9100           | 9101              | 9105       | 9102       | 9106      |
+| Network | Zebra RPC | ingest control | projector control | native gRPC | lightwalletd gRPC | ops |
+|---------|-----------|----------------|-------------------|-------------|-------------------|-----|
+| regtest | 29232     | 9100           | 9101              | 9102        | 9067              | 9108 |
 
 ### Operator notes
 
-- Both `tip-follow` and `zinder-query` log structured events with `event="..."` keys; tail them through `jq` or grep.
-- The `--ingest-control-addr` link from the reader to the writer lets the reader observe writer status; it is required for the query process to start.
-- Wipe `.tmp/.../zinder-store` between runs when changing chain topology (a regtest reset, a network swap). The RocksDB store does not tolerate cross-chain reuse.
+- Every role logs structured events with `event="..."` keys to the same output; search them with `docker logs zinder-regtest 2>&1 | grep`.
+- If you keep a `--data-dir` between runs, use an empty one when the chain changes (a regtest reset, a network swap). The store does not tolerate cross-chain reuse.
 
 ## Troubleshooting
 

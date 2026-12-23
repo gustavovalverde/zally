@@ -68,11 +68,11 @@ Only `retryable` moves the breaker's failure counter, and only a call that compl
 | `BlockHeightBelowFloor` | `not_retryable` | Requested height is below the source's earliest available block. |
 | `BlockHeightAboveVisibleTip` | `not_retryable` | Requested height is above the epoch's visible tip; acquire a new `ChainEpoch`. |
 | `NetworkMismatch` | `requires_operator` | The source serves a different network than the caller asked for. |
-| `CapabilitiesUnavailable` | `requires_operator` | The endpoint does not advertise every capability the read needs: native sync needs the full sync set, and a proven tree state needs history proofs, tree states, and visible-tip pins. Mempool reads require the corresponding snapshot or event capability. |
-| `ContractRevisionUnsupported` | `requires_operator` | The endpoint contract revision is older than the linked `zinder-client` requires (revision 20 for `zinder-client` 0.40.1). |
+| `CapabilitiesUnavailable` | `requires_operator` | The endpoint does not advertise every capability the read needs (a Zinder 0.x server lacks several of the names Zinder 1.0 uses): native sync needs the full sync set, and a proven tree state needs history proofs, tree states, and visible-tip pins. Mempool reads require the corresponding snapshot or event capability. |
+| `ContractRevisionUnsupported` | `requires_operator` | The endpoint contract revision is older than the linked `zinder-client` requires (revision 1 for `zinder-client` 1.0.0-beta.1). A Zinder 0.x server reports a higher revision, so it fails with `CapabilitiesUnavailable` instead. |
 | `ChainEpochPinUnavailable` | `restartable` | The pinned epoch expired; restart the wallet sync against a fresh epoch. |
 | `ChainEventCursorExpired` | `restartable` | Reconcile the wallet against a fresh epoch, then subscribe from the earliest retained event. |
-| `ChainEventCursorInvalid` | `not_retryable` | The source did not issue the resume cursor; discard it and subscribe from the earliest retained event. |
+| `ChainEventCursorInvalid` | `not_retryable` | The source did not issue the resume cursor, for example because the Zinder store was rebuilt or a 0.x server issued it; discard it and subscribe from the earliest retained event. |
 | `MempoolCursorExpired` | `restartable` | The source no longer retains the mempool snapshot page cursor or mempool-event cursor; discard the walk and the event cursor and read a fresh mempool snapshot. |
 | `MempoolCursorInvalid` | `not_retryable` | The source did not issue the mempool cursor; discard it and read a fresh mempool snapshot. |
 | `TransactionAbsenceUnprovable` | `requires_operator` | The source missed a transaction but cannot prove it absent, because its history starts after genesis (`first_available_height`) or its server predates typed absence answers. The transaction stays unjudged; point the wallet at a source that retains complete history. |

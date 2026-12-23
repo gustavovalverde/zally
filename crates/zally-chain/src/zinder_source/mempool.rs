@@ -274,16 +274,15 @@ mod tests {
     use futures_util::TryStreamExt as _;
     use zally_core::FailurePosture;
     use zinder_client::{
-        BlockBlobArtifact, BlockHeader, BlockHeightRange, BlockSelector, ChainEpochPin,
-        ChainEventCursor, ChainEventStream, ChainEventStreamFamily, ChainIndex,
-        ChainValuePoolsAtTip, CompactBlock, CompactBlockNullifiers, CompactRangeQuery, IndexStream,
-        MempoolEventStream, NetworkUpgradeActivations, RawTransactionBytes, RetryPolicy,
-        ServerInfo, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
-        TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
-        TransparentAddressTxIdsQuery, TransparentAddressTxIdsStream,
+        BlockBlobArtifact, BlockHeader, BlockHeightRange, BlockSelector, ChainEventCursor,
+        ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainValuePoolsAtTip, CompactBlock,
+        CompactBlockNullifiers, CompactRangeQuery, IndexStream, MempoolEventStream,
+        NetworkUpgradeSchedule, RawTransactionBytes, RetryPolicy, ServerInfo, StandardFee,
+        SubtreeRootArtifact, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+        TransparentAddressBalance, TransparentAddressTxIdsQuery, TransparentAddressTxIdsStream,
         TransparentAddressUnspentOutputsQuery, TransparentAddressUnspentOutputsStream,
         TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatuses,
-        TreeStateArtifact, TxStatus,
+        TreeStateArtifact, TxStatus, VisibleTipPin,
     };
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash as ZinderBlockHash, BlockHeight as ZinderBlockHeight,
@@ -348,89 +347,87 @@ mod tests {
         async fn current_epoch(&self) -> Result<ZinderChainEpoch, IndexerError> {
             Err(unused_read())
         }
-        async fn network_upgrade_activations(
-            &self,
-        ) -> Result<NetworkUpgradeActivations, IndexerError> {
+        async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
             Err(unused_read())
         }
         async fn visible_tip_block(
             &self,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<ZinderBlockId, IndexerError> {
             Err(unused_read())
         }
         async fn settled_tip_block(
             &self,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<ZinderBlockId, IndexerError> {
             Err(unused_read())
         }
         async fn block_id_by_selector(
             &self,
             _selector: BlockSelector,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<ZinderBlockId, IndexerError> {
             Err(unused_read())
         }
         async fn block_header_by_selector(
             &self,
             _selector: BlockSelector,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<BlockHeader, IndexerError> {
             Err(unused_read())
         }
         async fn compact_block_at(
             &self,
             _height: ZinderBlockHeight,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<CompactBlock, IndexerError> {
             Err(unused_read())
         }
         async fn compact_blocks_in_range(
             &self,
             _block_range: BlockHeightRange,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<IndexStream<CompactBlock>, IndexerError> {
             Err(unused_read())
         }
         async fn full_block_at(
             &self,
             _height: ZinderBlockHeight,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<BlockBlobArtifact, IndexerError> {
             Err(unused_read())
         }
         async fn full_blocks_in_range(
             &self,
             _block_range: BlockHeightRange,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
             Err(unused_read())
         }
         async fn tree_state_at(
             &self,
             _height: ZinderBlockHeight,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<TreeStateArtifact, IndexerError> {
             Err(unused_read())
         }
         async fn latest_tree_state_checkpoint(
             &self,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<TreeStateArtifact, IndexerError> {
             Err(unused_read())
         }
         async fn subtree_roots_in_range(
             &self,
             _subtree_root_range: SubtreeRootRange,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
             Err(unused_read())
         }
         async fn transaction_by_id(
             &self,
             _transaction_id: TransactionId,
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<TxStatus, IndexerError> {
             Err(unused_read())
         }
@@ -449,7 +446,7 @@ mod tests {
         async fn transparent_outpoint_spend_status(
             &self,
             _outpoints: &[TransparentOutPoint],
-            _at_epoch_id: Option<ChainEpochPin>,
+            _at_epoch_id: Option<VisibleTipPin>,
         ) -> Result<TransparentOutpointSpendStatuses, IndexerError> {
             Err(unused_read())
         }
@@ -462,7 +459,7 @@ mod tests {
         async fn transparent_address_balances(
             &self,
             _addresses: &[TransparentLockHash],
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<TransparentAddressBalance, IndexerError> {
             Err(unused_read())
         }
@@ -470,7 +467,7 @@ mod tests {
             &self,
             _addresses: &[TransparentLockHash],
             _start_height: ZinderBlockHeight,
-            _at_epoch: Option<ChainEpochPin>,
+            _at_epoch: Option<VisibleTipPin>,
         ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
             Err(unused_read())
         }

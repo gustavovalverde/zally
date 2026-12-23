@@ -13,8 +13,8 @@ Operators can learn that a node observed a payment before a block includes it. A
 unmined transaction can also be evicted, replaced, or observed again after a reorg.
 Ordinary wallet sync must continue to work on sources without a mempool.
 
-Zinder 0.29.0 offers two optional capabilities, `wallet.snapshot.mempool_v3` and
-`wallet.events.mempool_v2`. Events have their own cursors and sequence numbers.
+Zinder offers two optional capabilities, `chain.snapshot.mempool_v1` and
+`chain.events.mempool_v1`. Events have their own cursors and sequence numbers.
 A new consumer needs both the current contents and the changes that arrive while
 it reads them.
 

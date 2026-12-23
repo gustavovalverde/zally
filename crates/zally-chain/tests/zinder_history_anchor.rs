@@ -16,16 +16,16 @@ use zally_chain::{
 use zally_core::{BlockHash, BlockHeight, Network};
 use zinder_client::{
     BlockBlobArtifact, BlockHeader, BlockHeightRange as ZinderBlockHeightRange, BlockSelector,
-    Capability, ChainEpochPin, ChainEventCursor, ChainEventStream, ChainEventStreamFamily,
-    ChainIndex, ChainValuePoolsAtTip, CompactBlock, CompactBlockNullifiers, CompactRangeQuery,
-    ErrorReason, EventStreamStart, HistoryAnchor, IndexStream, IndexerError, MempoolEventCursor,
-    MempoolEventStream, MempoolSnapshotRequest, MempoolSnapshotView, NetworkUpgradeActivations,
+    Capability, ChainEventCursor, ChainEventStream, ChainEventStreamFamily, ChainIndex,
+    ChainValuePoolsAtTip, CompactBlock, CompactBlockNullifiers, CompactRangeQuery, ErrorReason,
+    EventStreamStart, HistoryAnchor, IndexStream, IndexerError, MempoolEventCursor,
+    MempoolEventStream, MempoolSnapshotRequest, MempoolSnapshotView, NetworkUpgradeSchedule,
     RawTransactionBytes, RetryPolicy, ServerInfo, StandardFee, SubtreeRootArtifact,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIdsQuery, TransparentAddressTxIdsStream,
     TransparentAddressUnspentOutputsQuery, TransparentAddressUnspentOutputsStream,
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatuses, TreeStateArtifact,
-    TxStatus, VerifiedTreeState,
+    TxStatus, VerifiedTreeState, VisibleTipPin,
 };
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash as ZinderBlockHash, BlockHeight as ZinderBlockHeight,
@@ -498,7 +498,6 @@ async fn expired_wallet_epoch_restarts_the_birthday_read() -> Result<(), ChainSo
 async fn authenticated_scans_require_witnesses_and_never_downgrade_on_pin_loss()
 -> Result<(), ChainSourceError> {
     let mut capabilities = BIRTHDAY_CAPABILITIES.to_vec();
-    capabilities.push(Capability::CompactBlockScan);
     let limited = Arc::new(FakeChainIndex::serving(&capabilities, tree_state_rejected));
     let source = limited
         .chain_source()
@@ -729,8 +728,8 @@ fn regtest_epoch() -> Option<ChainEpoch> {
     )
 }
 
-fn wallet_pin(chain_epoch: ChainEpoch) -> ChainEpochPin {
-    ChainEpochPin::new(
+fn wallet_pin(chain_epoch: ChainEpoch) -> VisibleTipPin {
+    VisibleTipPin::new(
         ZinderBlockHeight::new(chain_epoch.visible_tip().height.as_u32()),
         ZinderBlockHash::from_bytes(*chain_epoch.visible_tip().hash.as_bytes()),
     )
@@ -760,14 +759,14 @@ fn not_served() -> IndexerError {
 struct VerifiedRead {
     height: ZinderBlockHeight,
     anchor: ZinderBlockId,
-    at_epoch: Option<ChainEpochPin>,
+    at_epoch: Option<VisibleTipPin>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BatchRead {
     heights: Vec<ZinderBlockHeight>,
     anchor: ZinderBlockId,
-    at_epoch: Option<ChainEpochPin>,
+    at_epoch: Option<VisibleTipPin>,
 }
 
 /// How the fake answers a batch of verified tree-state reads.
@@ -856,7 +855,7 @@ impl ChainIndex for FakeChainIndex {
         &self,
         range: ZinderBlockHeightRange,
         anchor: &HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<zinder_client::AuthenticatedScan, IndexerError> {
         assert_eq!(at_epoch, Some(Self::epoch().pin()));
         assert_eq!(anchor.block(), zinder_anchor());
@@ -872,7 +871,7 @@ impl ChainIndex for FakeChainIndex {
         &self,
         height: ZinderBlockHeight,
         anchor: &HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<VerifiedTreeState, IndexerError> {
         if let Ok(mut reads) = self.verified_reads.lock() {
             reads.push(VerifiedRead {
@@ -888,7 +887,7 @@ impl ChainIndex for FakeChainIndex {
         &self,
         heights: &[ZinderBlockHeight],
         anchor: &HistoryAnchor,
-        at_epoch: Option<ChainEpochPin>,
+        at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<VerifiedTreeState>, IndexerError> {
         if let Ok(mut reads) = self.batch_reads.lock() {
             reads.push(BatchRead {
@@ -906,27 +905,27 @@ impl ChainIndex for FakeChainIndex {
     async fn tree_state_at(
         &self,
         _height: ZinderBlockHeight,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<TreeStateArtifact, IndexerError> {
         self.unverified_tree_state_reads
             .fetch_add(1, Ordering::SeqCst);
         Err(not_served())
     }
 
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
         Err(not_served())
     }
 
     async fn visible_tip_block(
         &self,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<ZinderBlockId, IndexerError> {
         Err(not_served())
     }
 
     async fn settled_tip_block(
         &self,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<ZinderBlockId, IndexerError> {
         Err(not_served())
     }
@@ -934,7 +933,7 @@ impl ChainIndex for FakeChainIndex {
     async fn block_id_by_selector(
         &self,
         _selector: BlockSelector,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<ZinderBlockId, IndexerError> {
         Err(not_served())
     }
@@ -942,7 +941,7 @@ impl ChainIndex for FakeChainIndex {
     async fn block_header_by_selector(
         &self,
         _selector: BlockSelector,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockHeader, IndexerError> {
         Err(not_served())
     }
@@ -950,7 +949,7 @@ impl ChainIndex for FakeChainIndex {
     async fn compact_block_at(
         &self,
         _height: ZinderBlockHeight,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<CompactBlock, IndexerError> {
         Err(not_served())
     }
@@ -958,7 +957,7 @@ impl ChainIndex for FakeChainIndex {
     async fn compact_blocks_in_range(
         &self,
         _block_range: ZinderBlockHeightRange,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         Err(not_served())
     }
@@ -966,7 +965,7 @@ impl ChainIndex for FakeChainIndex {
     async fn full_block_at(
         &self,
         _height: ZinderBlockHeight,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<BlockBlobArtifact, IndexerError> {
         Err(not_served())
     }
@@ -974,14 +973,14 @@ impl ChainIndex for FakeChainIndex {
     async fn full_blocks_in_range(
         &self,
         _block_range: ZinderBlockHeightRange,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
         Err(not_served())
     }
 
     async fn latest_tree_state_checkpoint(
         &self,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<TreeStateArtifact, IndexerError> {
         Err(not_served())
     }
@@ -989,7 +988,7 @@ impl ChainIndex for FakeChainIndex {
     async fn subtree_roots_in_range(
         &self,
         _subtree_root_range: SubtreeRootRange,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
         Err(not_served())
     }
@@ -997,7 +996,7 @@ impl ChainIndex for FakeChainIndex {
     async fn transaction_by_id(
         &self,
         _transaction_id: TransactionId,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<TxStatus, IndexerError> {
         Err(not_served())
     }
@@ -1012,7 +1011,7 @@ impl ChainIndex for FakeChainIndex {
     async fn transparent_address_balances(
         &self,
         _addresses: &[TransparentLockHash],
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentAddressBalance, IndexerError> {
         Err(not_served())
     }
@@ -1021,7 +1020,7 @@ impl ChainIndex for FakeChainIndex {
         &self,
         _addresses: &[TransparentLockHash],
         _start_height: ZinderBlockHeight,
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
         Err(not_served())
     }
@@ -1043,7 +1042,7 @@ impl ChainIndex for FakeChainIndex {
     async fn transparent_outpoint_spend_status(
         &self,
         _outpoints: &[TransparentOutPoint],
-        _at_epoch: Option<ChainEpochPin>,
+        _at_epoch: Option<VisibleTipPin>,
     ) -> Result<TransparentOutpointSpendStatuses, IndexerError> {
         Err(not_served())
     }

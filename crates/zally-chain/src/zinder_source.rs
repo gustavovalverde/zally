@@ -34,10 +34,11 @@ use zinder_client::{
 };
 use zinder_core::{
     BlockHeight as ZinderBlockHeight, BlockHeightRange as ZinderBlockHeightRange,
-    ChainEpochPin as ZinderChainEpochPin, Network as ZinderNetwork,
-    ShieldedProtocol as ZinderShieldedProtocol, SubtreeRootIndex as ZinderSubtreeRootIndex,
-    SubtreeRootRange as ZinderSubtreeRootRange, TransactionId as ZinderTransactionId,
-    TransparentLockHash, TreeStateArtifact as ZinderTreeStateArtifact, TxStatus as ZinderTxStatus,
+    Network as ZinderNetwork, ShieldedProtocol as ZinderShieldedProtocol,
+    SubtreeRootIndex as ZinderSubtreeRootIndex, SubtreeRootRange as ZinderSubtreeRootRange,
+    TransactionId as ZinderTransactionId, TransparentLockHash,
+    TreeStateArtifact as ZinderTreeStateArtifact, TxStatus as ZinderTxStatus,
+    VisibleTipPin as ZinderVisibleTipPin,
 };
 
 use crate::error::ChainSourceError;
@@ -302,7 +303,7 @@ impl ZinderChainSource {
     fn pinned_epoch(
         &self,
         chain_epoch: ChainEpoch,
-    ) -> Result<ZinderChainEpochPin, ChainSourceError> {
+    ) -> Result<ZinderVisibleTipPin, ChainSourceError> {
         if chain_epoch.network() != self.network {
             return Err(ChainSourceError::NetworkMismatch {
                 chain_source_network: self.network,
@@ -310,7 +311,7 @@ impl ZinderChainSource {
             });
         }
         let visible_tip = chain_epoch.visible_tip();
-        Ok(ZinderChainEpochPin::new(
+        Ok(ZinderVisibleTipPin::new(
             ZinderBlockHeight::new(visible_tip.height.as_u32()),
             zinder_core::BlockHash::from_bytes(*visible_tip.hash.as_bytes()),
         ))
@@ -356,7 +357,7 @@ impl ZinderChainSource {
     /// # use zally_core::Network;
     /// # fn sources(checkpoint: BlockId) -> Result<(), ChainSourceError> {
     /// let chain = ZinderChainSource::connect_remote(ZinderRemoteOptions {
-    ///     endpoint: "https://zinder.zfnd.org".to_owned(),
+    ///     endpoint: "https://wallet.zfnd.org".to_owned(),
     ///     network: Network::Mainnet,
     /// })?;
     /// let birthday_chain = chain.clone().with_history_anchor(checkpoint)?;
@@ -399,7 +400,7 @@ impl ZinderChainSource {
 
     async fn require_authenticated_scans(&self) -> Result<(), ChainSourceError> {
         self.ensure_capabilities(&[
-            Capability::CompactBlockScan,
+            Capability::CompactBlockRange,
             Capability::CompactBlockWitnesses,
         ])
         .await
@@ -489,7 +490,7 @@ impl ZinderChainSource {
         &self,
         anchor: &zinder_client::HistoryAnchor,
         block_height: BlockHeight,
-        at_epoch: Option<ZinderChainEpochPin>,
+        at_epoch: Option<ZinderVisibleTipPin>,
     ) -> Result<TreeStateArtifact, ChainSourceError> {
         Self::require_provable_height(anchor, block_height)?;
         self.ensure_capabilities(&REQUIRED_VERIFIED_TREE_STATE_CAPABILITIES)
@@ -511,7 +512,7 @@ impl ZinderChainSource {
         &self,
         anchor: &zinder_client::HistoryAnchor,
         [prior_height, end_height]: [BlockHeight; 2],
-        at_epoch: ZinderChainEpochPin,
+        at_epoch: ZinderVisibleTipPin,
     ) -> Result<(TreeStateArtifact, TreeStateArtifact), ChainSourceError> {
         Self::require_provable_height(anchor, prior_height)?;
         Self::require_provable_height(anchor, end_height)?;

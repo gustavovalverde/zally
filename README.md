@@ -45,11 +45,11 @@ can write.
 
 Use the same [Git release tag](https://github.com/gustavovalverde/zally/releases)
 for each Zally crate in your application's `Cargo.toml`. Enable `zinder` on
-`zally-wallet` for the native Zinder wallet transport. Cargo pulls the Zinder 0.42.0 SDK
-from crates.io. The [live Testnet
-probe](docs/runbooks/live-test-setup.md#public-testnet) syncs an unfunded wallet
-and reads a settled tree state from a native `WalletQuery` endpoint that you
-supply. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
+`zally-wallet` for the native Zinder wallet transport. Cargo pulls the Zinder 1.0.0-beta.1
+SDK from crates.io, and the endpoint must run Zinder 1.0.0-beta.1 or later. The [live
+Testnet probe](docs/runbooks/live-test-setup.md#public-testnet) syncs an unfunded
+wallet and reads a settled tree state from the Zcash Foundation's public native
+server or an endpoint that you supply. Its [source](crates/zally-wallet/examples/live-zinder-probe/main.rs)
 shows how to open the chain source, use age sealing and SQLite, and create and
 sync a wallet.
 
@@ -116,7 +116,7 @@ explains which Zcash crates move together.
 
 The optional [live Testnet reads](docs/runbooks/live-test-setup.md#public-testnet)
 run only when the repository Actions variable `ZINDER_TESTNET_ENDPOINT` is set.
-Use a public native `WalletQuery` address without credentials.
+Use a public native Zinder address without credentials.
 
 See [AGENTS.md](AGENTS.md) for pull request conventions and the
 [changelog](CHANGELOG.md) for changes and upgrade instructions by tag.

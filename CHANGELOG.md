@@ -9,13 +9,24 @@ range. The endpoint must retain full blocks and history proofs. A failed
 verification stops the scan without recording progress. Ordinary sync is
 unchanged.
 
-Zally uses the Zinder 0.42.0 SDK from crates.io for native `ChainIndex` reads.
-A Zinder endpoint must support native contract revision 20 or later. The chain source refuses an
-older endpoint before its first sync read. Hosts that pass their own handle to
+Zally uses the Zinder 1.0.0-beta.1 SDK from crates.io for native `ChainIndex` reads.
+The endpoint must run Zinder 1.0.0-beta.1 or later. Move the endpoint and Zally
+together: the chain source refuses a Zinder 0.x endpoint with
+`ChainSourceError::CapabilitiesUnavailable` before its first sync read, and Zally
+0.3.0 cannot connect to a Zinder 1.0 endpoint. The Zcash Foundation serves the
+native API at `https://wallet.zfnd.org` for Mainnet and
+`https://testnet.wallet.zfnd.org` for Testnet. Hosts that pass their own handle to
 `ZinderChainSource::from_chain_index` or `ZinderSubmitter::from_chain_index`
-now pass an `Arc<dyn zinder_client::ChainIndex>` from `zinder-client = "=0.42.0"`.
+now pass an `Arc<dyn zinder_client::ChainIndex>` from `zinder-client = "=1.0.0-beta.1"`.
 Hosts that connect with
 `ZinderChainSource::connect_remote` need no code change.
+
+Existing wallet databases need no migration or rescan. The chain-event cursor
+that a wallet saved from a Zinder 0.x endpoint is not valid on a 1.0 endpoint. The sync driver
+discards it, replays the events the endpoint retains, and rewinds only blocks
+that left the chain. Hosts that read chain events and store the cursor
+themselves receive `ChainSourceError::ChainEventCursorInvalid`. Discard the
+cursor and subscribe from `ChainEventStreamStart::EarliestRetained`.
 
 A new wallet can start from a tree state proven against a block you trust,
 such as a checkpoint your host ships. Enable the new `zinder-history-proofs`

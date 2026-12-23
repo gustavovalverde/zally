@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run only against a disposable, funded Regtest node and native WalletQuery endpoint.
+# Run only against a disposable, funded Regtest node and native Zinder endpoint.
 set -euo pipefail
-: "${ZINDER_ENDPOINT:?set the native WalletQuery URI}"
+: "${ZINDER_ENDPOINT:?set the native Zinder URI}"
 : "${ZALLY_TEST_NODE_JSON_RPC_ADDR:?set the disposable Regtest node JSON-RPC URI}"
 export ZALLY_TEST_LIVE=1 ZALLY_NETWORK=regtest
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
